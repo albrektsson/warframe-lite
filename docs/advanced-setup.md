@@ -6,13 +6,24 @@ configuration reference.
 
 ## Desktop launcher
 
-Install the desktop shortcut so `wf-lite` (tray mode) appears in your
-application launcher:
+`packaging/install.sh` (see the README) already installs the desktop
+shortcut and icon, so `wf-lite` (tray mode) appears in your application
+launcher. To do it by hand instead:
 
 ```
 install -Dm644 packaging/warframe-lite.desktop ~/.local/share/applications/warframe-lite.desktop
 install -Dm644 packaging/warframe-lite.svg ~/.local/share/icons/hicolor/scalable/apps/warframe-lite.svg
 ```
+
+Two pitfalls the script handles for you:
+
+- **"Could not find the program 'wf-lite'"**: desktop sessions such as
+  Plasma often don't have `~/.local/bin` on `PATH`. Change the installed
+  file's `Exec=wf-lite` to the full path, e.g. `Exec=/home/you/.local/bin/wf-lite`.
+- **Grey placeholder icon**: a stale `~/.local/share/icons/hicolor/icon-theme.cache`
+  (often left by Wine/Steam) hides the new icon. Rebuild it with
+  `gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor`, then
+  `kbuildsycoca6` on KDE.
 
 ## Running without the tray
 

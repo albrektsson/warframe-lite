@@ -51,9 +51,14 @@ package names.
 ```
 git clone https://github.com/albrektsson/warframe-lite.git
 cd warframe-lite
-cargo build --release
-install -Dm755 target/release/wf-lite ~/.local/bin/wf-lite
+packaging/install.sh
 ```
+
+That builds a release binary, installs it to `~/.local/bin/wf-lite`, and
+adds a **warframe-lite** entry with an icon to your application menu. Re-run
+it after pulling changes to update; `packaging/install.sh --uninstall` removes
+it again. (Manual equivalent: `cargo build --release` then
+`install -Dm755 target/release/wf-lite ~/.local/bin/wf-lite`.)
 
 Run it:
 
