@@ -1250,6 +1250,18 @@ struct DemoFrames {
     /// When these frames were computed — cycling is timed off this rather
     /// than a frame counter, so it stays correct regardless of render cadence.
     started: std::time::Instant,
+    /// When the last `demo-on` arrived. Demo mode is a lease (#125, see
+    /// [`wf_config::control::DEMO_LEASE`]): `make_frame` drops it once this is
+    /// older than the lease.
+    renewed: std::time::Instant,
+}
+
+impl DemoFrames {
+    /// Whether the demo lease has run out at `now` (no `demo-on` within
+    /// [`wf_config::control::DEMO_LEASE`]).
+    fn lease_expired(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.renewed) > wf_config::control::DEMO_LEASE
+    }
 }
 
 /// Build [`DemoFrames`]: [`DEMO_REWARD_NAMES`] run through the real eval
@@ -1275,6 +1287,7 @@ async fn build_demo_frames(config: &Config, client: &reqwest::Client) -> Result<
         reward_rows: reward_rows(&evals, &mastery, &owned_parts, &wishlist),
         fissures: demo_fissures(),
         started: std::time::Instant::now(),
+        renewed: std::time::Instant::now(),
     })
 }
 
@@ -1492,9 +1505,10 @@ fn current_reward_rows(reward: &RewardState) -> Option<Vec<wf_overlay::RewardRow
 type RelicScanStatus = std::sync::Arc<std::sync::Mutex<Option<wf_overlay::ScanProgress>>>;
 
 /// The current [`DemoFrames`], if demo mode is on — set by `demo-on` (once
-/// [`build_demo_frames`] finishes fetching) and cleared by `demo-off` (see
-/// [`spawn_control_listener`]). Takes top priority in `make_frame` over
-/// [`crate::run_overlay`]'s normal reward/relic-scan/fissures panels.
+/// [`build_demo_frames`] finishes fetching), renewed by each later `demo-on`,
+/// and cleared by `demo-off` (see [`spawn_control_listener`]) or by
+/// `make_frame` once the lease runs out (#125). Shown ahead of everything in
+/// [`crate::run_overlay`]'s `make_frame` except a live reward screen.
 type DemoState = std::sync::Arc<std::sync::Mutex<Option<DemoFrames>>>;
 
 /// One step of the mission-state machine (issue #89's design): a
@@ -1659,9 +1673,10 @@ async fn run_overlay(config: Config) -> Result<()> {
     // Build one overlay frame from the current state, honoring reward-only mode,
     // the visibility toggle, and opacity. A hidden or empty frame is a fully
     // transparent (click-through) canvas.
-    // Panel priority when shown: demo mode (a settings UI is previewing
-    // placement/opacity — see `spawn_control_listener`'s `demo-on`/`demo-off`)
-    // → reward screen (time-critical, ~20s) → an in-progress relic scan's live
+    // Panel priority when shown: reward screen (time-critical, ~20s; also
+    // pre-empts demo mode, since it means real gameplay) → demo mode (a
+    // settings UI is previewing placement/opacity — see
+    // `spawn_control_listener`'s `demo-on`/`demo-off`) → an in-progress relic scan's live
     // status → live fissures (only once logged in and outside a mission —
     // see `mission_watch_loop`) → blank. The ranked owned-relic guide
     // (`wf-lite relic-guide-png`'s `render_relic_panel`) isn't shown live
@@ -1683,9 +1698,18 @@ async fn run_overlay(config: Config) -> Result<()> {
                 (live.fissures, live.opacity, live.fissure_filter.clone())
             };
             let blank = || wf_overlay::Canvas::new(OVERLAY_W, OVERLAY_H);
+            let mut demo = demo.lock().unwrap();
+            if demo.as_ref().is_some_and(|f| f.lease_expired(std::time::Instant::now())) {
+                *demo = None;
+                tracing::info!("demo mode lease expired (no demo-on refresh) — back to live content");
+            }
             let mut c = if !shown {
                 blank()
-            } else if let Some(frames) = demo.lock().unwrap().as_ref() {
+            } else if let Some(rows) = current_reward_rows(&reward) {
+                // A real reward screen beats demo mode: it's time-critical,
+                // and means the player is in the game, not previewing.
+                wf_overlay::render_reward_panel(&rows, &font).embed(OVERLAY_W, OVERLAY_H)
+            } else if let Some(frames) = demo.as_ref() {
                 // Alternate between the reward panel and the fissures panel
                 // every `DEMO_CYCLE`, timed off when the frames were built
                 // rather than a render-frame counter.
@@ -1699,8 +1723,6 @@ async fn run_overlay(config: Config) -> Result<()> {
                     wf_overlay::render_panel(&frames.fissures, &font, &Default::default(), false)
                         .embed(OVERLAY_W, OVERLAY_H)
                 }
-            } else if let Some(rows) = current_reward_rows(&reward) {
-                wf_overlay::render_reward_panel(&rows, &font).embed(OVERLAY_W, OVERLAY_H)
             } else if let Some(progress) = *relic_scan_status.lock().unwrap() {
                 wf_overlay::render_relic_scanning_panel(progress, &font).embed(OVERLAY_W, OVERLAY_H)
             } else if show_fissures
@@ -1766,7 +1788,7 @@ async fn run_overlay(config: Config) -> Result<()> {
         reward.clone(),
         live.clone(),
         demo.clone(),
-        placement_tx,
+        placement_tx.clone(),
         config.clone(),
         client.clone(),
     );
@@ -1853,6 +1875,8 @@ async fn run_overlay(config: Config) -> Result<()> {
         config.overlay.margin_y,
     );
 
+    spawn_window_tracker(window, live.clone(), placement_tx);
+
     // The Wayland event loop is blocking and uses non-Send types; run it on a
     // dedicated blocking thread.
     tokio::task::spawn_blocking(move || {
@@ -1862,14 +1886,56 @@ async fn run_overlay(config: Config) -> Result<()> {
     .context("overlay thread panicked")?
 }
 
+/// How often [`spawn_window_tracker`] re-reads the game window's rectangle.
+const WINDOW_TRACK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Keep the overlay hugging the game window after startup. The rectangle
+/// [`wait_for_window`] returns is only a snapshot: the overlay starts early, often
+/// while the game is still on its loading-sized window, before it goes
+/// fullscreen, or before it has a window at all (then the overlay falls back to
+/// the compositor's default monitor). Left alone, a restart would place the panel
+/// against that stale rectangle rather than where the saved anchor/margins say.
+/// This polls the window's rectangle and, whenever it changes, re-sends the
+/// current live placement together with the new rectangle. A missing window
+/// (game closed or not up yet) sends nothing, so the panel stays where it was.
+fn spawn_window_tracker(
+    initial: Option<wf_overlay::layer::WindowRect>,
+    live: std::sync::Arc<std::sync::Mutex<wf_config::control::LiveOverlaySettings>>,
+    placement_tx: std::sync::mpsc::Sender<wf_overlay::layer::PlacementUpdate>,
+) {
+    tokio::spawn(async move {
+        let mut last = initial;
+        loop {
+            tokio::time::sleep(WINDOW_TRACK_INTERVAL).await;
+            let current = tokio::task::spawn_blocking(|| wf_capture::warframe_geometry().ok())
+                .await
+                .ok()
+                .flatten();
+            if current.is_none() || current == last {
+                continue;
+            }
+            tracing::info!("game window changed from {last:?} to {current:?}; re-placing overlay");
+            last = current;
+            let placement = {
+                let live = live.lock().unwrap();
+                wf_overlay::layer::Placement::parse(&live.anchor, live.margin_x, live.margin_y)
+            };
+            if placement_tx.send((placement, current)).is_err() {
+                break; // overlay closed
+            }
+        }
+    });
+}
+
 /// Listen on the control socket for `toggle` / `show` / `hide` / `copy` /
 /// `apply-settings ...` / `demo-on` / `demo-off` lines and act on the shared
 /// `visible` flag / `reward` state / `live` settings (re-anchoring the layer
 /// surface live via `placement_tx` for `apply-settings`) / `demo` state.
 /// `demo-on` fetches [`build_demo_frames`] on its own task rather than
 /// blocking this accept loop — it hits the network (item catalogue, market,
-/// mastery) — so `demo` only flips once the fetch completes; `demo-off` clears
-/// it immediately. A stale socket file from a previous run is removed first.
+/// mastery) — so `demo` only flips once the fetch completes; a `demo-on` while
+/// demo mode is already on only renews its lease (#125); `demo-off` clears it
+/// immediately. A stale socket file from a previous run is removed first.
 /// Runs for the life of the overlay.
 fn spawn_control_listener(
     visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1885,6 +1951,7 @@ fn spawn_control_listener(
 
     let path = wf_config::control::socket_path();
     let _ = std::fs::remove_file(&path);
+    let demo_building = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listener = match tokio::net::UnixListener::bind(&path) {
         Ok(l) => l,
         Err(e) => {
@@ -1911,7 +1978,19 @@ fn spawn_control_listener(
                 "hide" => visible.store(false, Ordering::Relaxed),
                 "copy" => copy_best_reward(&reward),
                 wf_config::control::DEMO_ON_CMD => {
+                    // Already on: just renew the lease (#125) — a settings UI
+                    // re-sends this every second, so never refetch here.
+                    if let Some(frames) = demo.lock().unwrap().as_mut() {
+                        frames.renewed = std::time::Instant::now();
+                        continue;
+                    }
+                    // One build at a time: renewals arriving while the first
+                    // build is still fetching mustn't start more.
+                    if demo_building.swap(true, Ordering::SeqCst) {
+                        continue;
+                    }
                     let demo = demo.clone();
+                    let demo_building = demo_building.clone();
                     let config = config.clone();
                     let client = client.clone();
                     tokio::spawn(async move {
@@ -1922,6 +2001,7 @@ fn spawn_control_listener(
                             }
                             Err(e) => tracing::warn!("demo mode: building demo frames failed: {e:#}"),
                         }
+                        demo_building.store(false, Ordering::SeqCst);
                     });
                 }
                 wf_config::control::DEMO_OFF_CMD => {
@@ -2113,6 +2193,34 @@ mod clipboard_tests {
     #[test]
     fn falls_back_to_name_when_plat_unresolved() {
         assert_eq!(clipboard_text(&row("Volnus Prime Blueprint", None)), "Volnus Prime Blueprint");
+    }
+}
+
+#[cfg(test)]
+mod demo_lease_tests {
+    use super::{demo_fissures, DemoFrames};
+    use std::time::{Duration, Instant};
+    use wf_config::control::DEMO_LEASE;
+
+    fn frames_renewed_at(renewed: Instant) -> DemoFrames {
+        DemoFrames { reward_rows: Vec::new(), fissures: demo_fissures(), started: renewed, renewed }
+    }
+
+    #[test]
+    fn lease_holds_within_the_window_and_expires_after() {
+        let t0 = Instant::now();
+        let f = frames_renewed_at(t0);
+        assert!(!f.lease_expired(t0));
+        assert!(!f.lease_expired(t0 + DEMO_LEASE));
+        assert!(f.lease_expired(t0 + DEMO_LEASE + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn renewing_extends_the_lease() {
+        let t0 = Instant::now();
+        let mut f = frames_renewed_at(t0);
+        f.renewed = t0 + Duration::from_secs(2);
+        assert!(!f.lease_expired(t0 + DEMO_LEASE + Duration::from_secs(1)));
     }
 }
 

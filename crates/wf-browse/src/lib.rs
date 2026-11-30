@@ -2129,6 +2129,11 @@ struct BrowseApp {
     /// [`Self::sync_demo_mode`]) — drives the Home tab's drag-to-place
     /// preview into showing curated content on a running overlay.
     demo_active: bool,
+    /// When the last `demo-on` landed — demo mode is a lease the overlay drops
+    /// after [`wf_config::control::DEMO_LEASE`] without a refresh (#125), so
+    /// [`Self::sync_demo_mode`] re-sends it every
+    /// [`wf_config::control::DEMO_RENEW`] while the preview is wanted.
+    demo_renewed: Option<std::time::Instant>,
     /// Set once we've fired an auto-launch attempt for the current "trying
     /// to reach demo mode" stretch, so a still-starting overlay's control
     /// socket not existing yet doesn't spawn a second overlay process on
@@ -2237,6 +2242,7 @@ impl BrowseApp {
             scanning: false,
             scan_status: Arc::new(Mutex::new(None)),
             demo_active: false,
+            demo_renewed: None,
             overlay_launch_tried: false,
             dragging_placement: false,
             drag_offset: egui::Vec2::ZERO,
@@ -3879,6 +3885,12 @@ impl BrowseApp {
     /// per "trying to reach demo mode" stretch, not once per failed frame)
     /// and keeps retrying — covers both "no overlay at all" and "overlay
     /// still starting, control socket not bound yet".
+    ///
+    /// The overlay holds demo mode only as a lease (#125): while it's wanted,
+    /// `demo-on` is re-sent every [`wf_config::control::DEMO_RENEW`] and a
+    /// repaint is scheduled so this keeps running. If this app stops
+    /// rendering (hidden window, crash, kill), the renewals stop and the
+    /// overlay falls back to live content by itself.
     fn sync_demo_mode(&mut self, ctx: &egui::Context) {
         // `None` (focus unknown on this backend) defaults to "not focused"
         // rather than "focused" — if we can't tell, err toward not
@@ -3886,14 +3898,27 @@ impl BrowseApp {
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
         let want_active =
             self.tab == Tab::Home && self.home_sub_tab == HomeSubTab::Placement && focused;
-        if want_active == self.demo_active {
+        if want_active {
+            ctx.request_repaint_after(wf_config::control::DEMO_RENEW);
+        }
+        let renew_due = self
+            .demo_renewed
+            .is_none_or(|t| t.elapsed() >= wf_config::control::DEMO_RENEW);
+        if want_active == self.demo_active && !(want_active && renew_due) {
             return;
         }
         if want_active {
             match wf_config::control::send_command(wf_config::control::DEMO_ON_CMD) {
                 Ok(()) => {
                     self.demo_active = true;
+                    self.demo_renewed = Some(std::time::Instant::now());
                     self.overlay_launch_tried = false;
+                }
+                // A renewal failing means the overlay went away: fall back
+                // to the "not reached yet" path so it gets relaunched.
+                Err(_) if self.demo_active => {
+                    self.demo_active = false;
+                    self.demo_renewed = None;
                 }
                 Err(_) if !self.overlay_launch_tried => {
                     self.overlay_launch_tried = true;
@@ -3904,6 +3929,7 @@ impl BrowseApp {
         } else {
             let _ = wf_config::control::send_command(wf_config::control::DEMO_OFF_CMD);
             self.demo_active = false;
+            self.demo_renewed = None;
             self.overlay_launch_tried = false;
         }
     }

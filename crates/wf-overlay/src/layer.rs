@@ -105,11 +105,11 @@ impl Placement {
 /// window's corner even when the game is borderless-windowed rather than
 /// fullscreen. `None` lets the compositor choose the output and uses plain insets.
 ///
-/// Every [`Placement`] received on `placement_rx` thereafter re-anchors the
-/// already-committed layer surface in place — `set_anchor`/`set_margin`/
-/// `set_size` again, then another `commit()` — with no teardown or
-/// reconnection, so a settings UI can drive placement live (see
-/// [`State::apply_placement`]).
+/// Every [`PlacementUpdate`] received on `placement_rx` thereafter re-anchors
+/// the layer surface against the update's placement and window rectangle — in
+/// place when the window is still on the same monitor, by recreating the
+/// surface on the window's monitor otherwise — so both a settings UI and a
+/// window tracker can drive placement live (see [`State::apply_placement`]).
 pub fn run(
     initial: Canvas,
     rx: Receiver<Canvas>,
@@ -141,50 +141,24 @@ pub fn run(
         rx,
         placement_rx,
         window,
+        placement,
+        qh: qh.clone(),
+        compositor: None,
+        layer_shell: None,
+        chosen_output: None,
         chosen_geom: None,
         configured: false,
         closed: false,
     };
 
     // Learn the output layout (needs a couple of roundtrips for xdg-output info),
-    // then pick the monitor containing `target`.
+    // then pick the monitor containing the game window and create the surface.
     for _ in 0..2 {
         event_queue.roundtrip(&mut state).context("output roundtrip")?;
     }
-    let centre = window.map(|(x, y, w, h)| (x + w as i32 / 2, y + h as i32 / 2));
-    let chosen = centre.and_then(|(tx, ty)| pick_output(&state.output_state, tx, ty));
-    let chosen_geom = chosen
-        .as_ref()
-        .and_then(|o| state.output_state.info(o))
-        .and_then(|i| Some((i.logical_position?, i.logical_size?)));
-    if chosen.is_some() {
-        tracing::info!("overlay placed on the monitor containing {centre:?}");
-    }
-    state.chosen_geom = chosen_geom;
-
-    let (top, right, bottom, left) = edge_margins(placement, window, chosen_geom, (width, height));
-
-    let surface = compositor.create_surface(&qh);
-    let layer = layer_shell.create_layer_surface(
-        &qh,
-        surface,
-        Layer::Overlay,
-        Some("warframe-lite"),
-        chosen.as_ref(),
-    );
-    layer.set_anchor(placement.anchor);
-    layer.set_size(width, height);
-    layer.set_margin(top, right, bottom, left);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    layer.set_exclusive_zone(0); // don't reserve desktop space
-
-    // Empty input region → fully click-through (input passes to the game).
-    if let Ok(region) = Region::new(&compositor) {
-        layer.wl_surface().set_input_region(Some(region.wl_region()));
-        region.wl_region().destroy();
-    }
-    layer.commit(); // triggers the initial configure
-    state.layer = Some(layer);
+    state.create_layer(&compositor, &layer_shell);
+    state.compositor = Some(compositor);
+    state.layer_shell = Some(layer_shell);
 
     let mut event_loop: EventLoop<State> =
         EventLoop::try_new().context("creating calloop event loop")?;
@@ -256,8 +230,18 @@ struct State {
     /// rendered overlay sat near screen-center, traced to exactly this
     /// staleness).
     window: Option<WindowRect>,
-    /// The chosen output's logical geometry, captured once at startup — see
-    /// `window`'s docs.
+    /// The placement currently applied, kept so a surface recreated on another
+    /// monitor (see [`Self::apply_placement`]) keeps the same anchor/margins.
+    placement: Placement,
+    qh: QueueHandle<State>,
+    /// Bound once in [`run`]; `None` only before the first surface exists.
+    compositor: Option<CompositorState>,
+    layer_shell: Option<LayerShell>,
+    /// The output the layer surface was created on (`None`: compositor's
+    /// choice, because the game window wasn't found or sat on no known output).
+    chosen_output: Option<wl_output::WlOutput>,
+    /// `chosen_output`'s logical geometry, re-read whenever the surface is
+    /// (re)created.
     chosen_geom: Option<((i32, i32), (i32, i32))>,
     configured: bool,
     closed: bool,
@@ -296,18 +280,87 @@ impl State {
         surface.commit();
     }
 
-    /// Re-anchor the already-committed layer surface to a new [`Placement`]
-    /// pushed live over the control socket — no teardown, just
-    /// `set_anchor`/`set_margin`/`set_size` again and a fresh `commit()`
-    /// (see [`run`]'s docs). `window` is the caller's freshly re-queried
-    /// game window rectangle, replacing `self.window` before recomputing
-    /// margins — see [`State::window`]'s docs for why the startup snapshot
-    /// alone goes stale.
+    /// The output containing the centre of `self.window`, if any.
+    fn output_for_window(&self) -> Option<wl_output::WlOutput> {
+        let (x, y, w, h) = self.window?;
+        pick_output(&self.output_state, x + w as i32 / 2, y + h as i32 / 2)
+    }
+
+    /// Create the layer surface on the monitor holding `self.window` (or the
+    /// compositor's choice when that's unknown) at `self.placement`.
+    fn create_layer(&mut self, compositor: &CompositorState, layer_shell: &LayerShell) {
+        let chosen = self.output_for_window();
+        self.chosen_geom = chosen
+            .as_ref()
+            .and_then(|o| self.output_state.info(o))
+            .and_then(|i| Some((i.logical_position?, i.logical_size?)));
+        if chosen.is_some() {
+            tracing::info!("overlay placed on the monitor containing the game window {:?}", self.window);
+        }
+        let (top, right, bottom, left) =
+            edge_margins(self.placement, self.window, self.chosen_geom, (self.width, self.height));
+
+        let surface = compositor.create_surface(&self.qh);
+        let layer = layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some("warframe-lite"),
+            chosen.as_ref(),
+        );
+        layer.set_anchor(self.placement.anchor);
+        layer.set_size(self.width, self.height);
+        layer.set_margin(top, right, bottom, left);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_exclusive_zone(0); // don't reserve desktop space
+
+        // Empty input region → fully click-through (input passes to the game).
+        if let Ok(region) = Region::new(compositor) {
+            layer.wl_surface().set_input_region(Some(region.wl_region()));
+            region.wl_region().destroy();
+        }
+        layer.commit(); // triggers the initial configure
+        self.chosen_output = chosen;
+        self.configured = false;
+        self.layer = Some(layer);
+    }
+
+    /// Re-anchor the layer surface to a new [`Placement`] and/or a freshly
+    /// re-queried game `window` — pushed both by a settings UI over the
+    /// control socket and by the caller's window tracker whenever the game
+    /// window moves or resizes. The startup snapshot alone isn't safe to keep
+    /// (see [`State::window`]'s docs).
+    ///
+    /// A `None` window (game closed or briefly not found) keeps the last known
+    /// rectangle rather than snapping the panel to the output's corner. When
+    /// the window now sits on a different monitor than the surface — or the
+    /// surface was created on the compositor's default output because the game
+    /// wasn't up yet — the surface is recreated on the right monitor, since a
+    /// layer surface's output is fixed at creation. Otherwise it's re-anchored
+    /// in place with `set_anchor`/`set_margin`/`set_size` and a `commit()`.
     fn apply_placement(&mut self, placement: Placement, window: Option<WindowRect>) {
-        let Some(layer) = &self.layer else {
+        if self.layer.is_none() {
             return;
-        };
-        self.window = window;
+        }
+        self.placement = placement;
+        if window.is_some() {
+            self.window = window;
+        }
+        let target = self.output_for_window();
+        if target.is_some() && target != self.chosen_output {
+            if let (Some(compositor), Some(layer_shell)) =
+                (self.compositor.take(), self.layer_shell.take())
+            {
+                // Dropping the old LayerSurface destroys it.
+                self.layer = None;
+                self.create_layer(&compositor, &layer_shell);
+                self.compositor = Some(compositor);
+                self.layer_shell = Some(layer_shell);
+                tracing::info!("overlay moved to the game window's monitor");
+                return;
+            }
+        }
+        let layer = self.layer.as_ref().unwrap();
         let (top, right, bottom, left) =
             edge_margins(placement, self.window, self.chosen_geom, (self.width, self.height));
         layer.set_anchor(placement.anchor);

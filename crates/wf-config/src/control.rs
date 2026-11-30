@@ -30,8 +30,23 @@ pub const APPLY_SETTINGS_CMD: &str = "apply-settings";
 /// showing whatever the overlay's background eval/poll loop has been
 /// computing the whole time (that loop keeps running underneath demo mode).
 /// Bare words, no payload, matching `toggle`/`show`/`hide`/`copy`'s style.
+///
+/// Demo mode is a lease, not a latch (#125): the overlay drops it on its own
+/// once no `demo-on` has arrived for [`DEMO_LEASE`], so a settings UI must
+/// keep re-sending `demo-on` every [`DEMO_RENEW`] for as long as it wants the
+/// preview. A settings UI that crashes, is killed, or simply stops rendering
+/// (hidden/occluded window getting no frame callbacks) therefore can't leave
+/// the overlay stuck on curated content during real gameplay. `demo-off` still
+/// ends it immediately.
 pub const DEMO_ON_CMD: &str = "demo-on";
 pub const DEMO_OFF_CMD: &str = "demo-off";
+
+/// How long one `demo-on` keeps the overlay in demo mode (see [`DEMO_ON_CMD`]).
+pub const DEMO_LEASE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How often a settings UI re-sends `demo-on` while it wants demo mode held —
+/// well inside [`DEMO_LEASE`] so one late frame doesn't drop the preview.
+pub const DEMO_RENEW: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Filesystem path of the overlay's control socket. Placed in the per-user
 /// runtime dir when available, falling back to the temp dir.
