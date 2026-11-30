@@ -900,15 +900,18 @@ struct RelicScanBody {
     relic_index: Arc<wf_relic::RelicIndex>,
     relic_regions: wf_relic::RelicGridRegions,
     scan_status: RelicScanStatus,
-    // `relic_owned` is the cumulative, disk-persisted owned set, keyed per
-    // (code, refinement) (see ADR-0005) — it survives restarts and
+    // The cumulative owned set, keyed per (code, refinement) (see ADR-0005),
+    // lives only on disk in `owned-relics.json` — it survives restarts and
     // Relics-screen visits, so the mastery planner (`wf-lite mastery-plan`)
-    // has data even outside a live scan. Within the *current* continuous scan
-    // (cleared each fresh open), `tally` votes across frames and only
-    // confirms a count once enough frames agree, and `session_applied`
-    // records which confirmed value we've already written this session so a
-    // stable count refreshes its last-seen stamp once, not on every frame.
-    relic_owned: wf_relic::OwnedRelics,
+    // has data even outside a live scan. It is deliberately *not* held here:
+    // `wf-mem`'s mem-scan rewrites the same file while the overlay runs, so
+    // each tick re-reads it via `wf_cache::update_blob` rather than saving a
+    // startup-time copy over the mem-scan's result. Within the *current*
+    // continuous scan (cleared each fresh open), `tally` votes across frames
+    // and only confirms a count once enough frames agree, and
+    // `session_applied` records which confirmed value we've already written
+    // this session so a stable count refreshes its last-seen stamp once, not
+    // on every frame.
     tally: wf_ocr::Tally<(String, wf_relic::Refinement)>,
     session_applied: HashMap<(String, wf_relic::Refinement), u32>,
     identity_reads: HashMap<(String, wf_relic::Refinement), u32>,
@@ -926,7 +929,8 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
         *self.scan_status.lock().unwrap() = Some(wf_overlay::ScanProgress::default());
         tracing::info!(
             "relics screen opened — scanning as you scroll ({} relics known from before)",
-            self.relic_owned.len()
+            wf_cache::load_blob::<wf_relic::OwnedRelics>(wf_relic::OWNED_RELICS_FILE)
+                .map_or(0, |s| s.value.len())
         );
     }
 
@@ -953,50 +957,58 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
             return false;
         };
 
-        let mut changed = false;
-        for obs in found {
-            let key = (obs.display.clone(), obs.refinement);
-            // Any cleanly-resolved identity marks Seen, independent of count (ADR-0009).
-            match obs.kind {
-                ObsKind::Count(n) => {
-                    if mark_seen_if_agreed(&mut self.identity_reads, &mut self.relic_owned, &key) {
-                        changed = true;
-                        self.session_seen_count += 1;
+        let Self { tally, session_applied, identity_reads, session_seen_count, .. } = self;
+        let mut owned_len = 0;
+        let changed = wf_cache::update_blob::<wf_relic::OwnedRelics>(wf_relic::OWNED_RELICS_FILE, |relic_owned| {
+            let mut changed = false;
+            for obs in found {
+                let key = (obs.display.clone(), obs.refinement);
+                // Any cleanly-resolved identity marks Seen, independent of count (ADR-0009).
+                match obs.kind {
+                    ObsKind::Count(n) => {
+                        if mark_seen_if_agreed(identity_reads, relic_owned, &key) {
+                            changed = true;
+                            *session_seen_count += 1;
+                        }
+                        tally.record(key.clone(), n);
                     }
-                    self.tally.record(key.clone(), n);
+                    ObsKind::Unowned => tally.record(key.clone(), 0), // 0 = confirmed unowned
+                    ObsKind::Abstain => {
+                        if mark_seen_if_agreed(identity_reads, relic_owned, &key) {
+                            changed = true;
+                            *session_seen_count += 1;
+                        }
+                        continue;
+                    }
                 }
-                ObsKind::Unowned => self.tally.record(key.clone(), 0), // 0 = confirmed unowned
-                ObsKind::Abstain => {
-                    if mark_seen_if_agreed(&mut self.identity_reads, &mut self.relic_owned, &key) {
-                        changed = true;
-                        self.session_seen_count += 1;
-                    }
-                    continue;
+                // A count last written by mem-scan needs a much higher agreement
+                // bar to overwrite (ADR-0009's revision) — see
+                // RELIC_AGREEMENT_MEMSCAN_OVERRIDE.
+                let required_agreement =
+                    if wf_relic::count_source(relic_owned, &key.0, key.1) == Some(wf_relic::Source::MemScan) {
+                        RELIC_AGREEMENT_MEMSCAN_OVERRIDE
+                    } else {
+                        RELIC_AGREEMENT
+                    };
+                if wf_gridscan::confirm_once(tally, session_applied, &key, required_agreement, |confirmed| {
+                    wf_relic::apply_confirmed_count(relic_owned, &key.0, key.1, confirmed, wf_relic::Source::Ocr);
+                }) {
+                    changed = true;
                 }
             }
-            // A count last written by mem-scan needs a much higher agreement
-            // bar to overwrite (ADR-0009's revision) — see
-            // RELIC_AGREEMENT_MEMSCAN_OVERRIDE.
-            let required_agreement =
-                if wf_relic::count_source(&self.relic_owned, &key.0, key.1) == Some(wf_relic::Source::MemScan) {
-                    RELIC_AGREEMENT_MEMSCAN_OVERRIDE
-                } else {
-                    RELIC_AGREEMENT
-                };
-            let relic_owned = &mut self.relic_owned;
-            if wf_gridscan::confirm_once(&self.tally, &mut self.session_applied, &key, required_agreement, |confirmed| {
-                wf_relic::apply_confirmed_count(relic_owned, &key.0, key.1, confirmed, wf_relic::Source::Ocr);
-            }) {
-                changed = true;
-            }
-        }
+            owned_len = relic_owned.len();
+            changed
+        })
+        .unwrap_or_else(|e| {
+            tracing::warn!("failed to write {}: {e}", wf_relic::OWNED_RELICS_FILE);
+            false
+        });
         if changed {
             *self.scan_status.lock().unwrap() = Some(wf_overlay::ScanProgress {
                 seen: self.session_seen_count,
                 confirmed: self.session_applied.len(),
             });
-            let _ = wf_cache::save_blob(wf_relic::OWNED_RELICS_FILE, &self.relic_owned);
-            tracing::info!("relic scan: {} relics owned", self.relic_owned.len());
+            tracing::info!("relic scan: {owned_len} relics owned");
         }
         changed
     }
@@ -1009,16 +1021,14 @@ async fn relic_scan_loop(
     relic_regions: wf_relic::RelicGridRegions,
     scan_status: RelicScanStatus,
 ) {
-    // Absent, or a legacy/foreign format we can no longer trust — back up any
-    // existing file and start clean (ADR-0005).
-    let relic_owned: wf_relic::OwnedRelics = wf_cache::load_blob_or_reset(wf_relic::OWNED_RELICS_FILE);
-
+    // No startup load: each tick re-reads `owned-relics.json` (see
+    // `RelicScanBody`), and `wf_cache::update_blob` backs up and resets an
+    // absent or legacy/foreign file the same way (ADR-0005).
     let body = RelicScanBody {
         ocr,
         relic_index,
         relic_regions,
         scan_status,
-        relic_owned,
         tally: wf_ocr::Tally::new(),
         session_applied: HashMap::new(),
         identity_reads: HashMap::new(),
@@ -1050,7 +1060,10 @@ struct InventoryScanBody {
     ocr: Arc<wf_ocr::Ocr>,
     quantities: Arc<wf_relic::PartQuantities>,
     inventory_regions: wf_relic::InventoryGridRegions,
-    owned: wf_relic::OwnedPrimeParts,
+    // No in-memory owned set: `owned-prime-parts.json` is also rewritten by
+    // `wf-mem`'s mem-scan while the overlay runs, so each tick re-reads it via
+    // `wf_cache::update_blob` (see `RelicScanBody`'s identical note). Holding a
+    // startup copy here is what let an OCR read silently undo a mem-scan.
     tally: wf_ocr::Tally<wf_relic::PrimePart>,
     session_applied: HashMap<wf_relic::PrimePart, u32>,
 }
@@ -1061,7 +1074,8 @@ impl wf_gridscan::ScanLoopBody for InventoryScanBody {
         self.session_applied.clear();
         tracing::info!(
             "inventory/sell screen opened — scanning as you scroll ({} parts known from before)",
-            self.owned.values().map(|m| m.len()).sum::<usize>()
+            wf_cache::load_blob::<wf_relic::OwnedPrimeParts>(wf_relic::OWNED_PRIME_PARTS_FILE)
+                .map_or(0, |s| s.value.values().map(|m| m.len()).sum::<usize>())
         );
     }
 
@@ -1084,38 +1098,40 @@ impl wf_gridscan::ScanLoopBody for InventoryScanBody {
             return false;
         };
 
-        let mut changed = false;
-        for obs in found {
-            let ObsKind::Count(n) = obs.kind else {
-                continue; // abstain — no vote (Unowned never occurs on this screen)
-            };
-            self.tally.record(obs.part.clone(), n);
-            // A count last written by mem-scan needs a much higher agreement
-            // bar to overwrite (ADR-0009's revision) — see
-            // INVENTORY_AGREEMENT_MEMSCAN_OVERRIDE.
-            let required_agreement =
-                if wf_relic::owned_parts::source(&self.owned, &obs.part) == Some(wf_relic::Source::MemScan) {
-                    INVENTORY_AGREEMENT_MEMSCAN_OVERRIDE
-                } else {
-                    INVENTORY_AGREEMENT
-                };
-            let owned = &mut self.owned;
-            if wf_gridscan::confirm_once(
-                &self.tally,
-                &mut self.session_applied,
-                &obs.part,
-                required_agreement,
-                |confirmed| wf_relic::owned_parts::apply_count(owned, &obs.part, confirmed, wf_relic::Source::Ocr),
-            ) {
-                changed = true;
-            }
-        }
+        let Self { tally, session_applied, .. } = self;
+        let mut owned_len = 0;
+        let changed =
+            wf_cache::update_blob::<wf_relic::OwnedPrimeParts>(wf_relic::OWNED_PRIME_PARTS_FILE, |owned| {
+                let mut changed = false;
+                for obs in found {
+                    let ObsKind::Count(n) = obs.kind else {
+                        continue; // abstain — no vote (Unowned never occurs on this screen)
+                    };
+                    tally.record(obs.part.clone(), n);
+                    // A count last written by mem-scan needs a much higher agreement
+                    // bar to overwrite (ADR-0009's revision) — see
+                    // INVENTORY_AGREEMENT_MEMSCAN_OVERRIDE.
+                    let required_agreement =
+                        if wf_relic::owned_parts::source(owned, &obs.part) == Some(wf_relic::Source::MemScan) {
+                            INVENTORY_AGREEMENT_MEMSCAN_OVERRIDE
+                        } else {
+                            INVENTORY_AGREEMENT
+                        };
+                    if wf_gridscan::confirm_once(tally, session_applied, &obs.part, required_agreement, |confirmed| {
+                        wf_relic::owned_parts::apply_count(owned, &obs.part, confirmed, wf_relic::Source::Ocr)
+                    }) {
+                        changed = true;
+                    }
+                }
+                owned_len = owned.values().map(|m| m.len()).sum::<usize>();
+                changed
+            })
+            .unwrap_or_else(|e| {
+                tracing::warn!("failed to write {}: {e}", wf_relic::OWNED_PRIME_PARTS_FILE);
+                false
+            });
         if changed {
-            let _ = wf_cache::save_blob(wf_relic::OWNED_PRIME_PARTS_FILE, &self.owned);
-            tracing::info!(
-                "inventory scan: {} parts owned",
-                self.owned.values().map(|m| m.len()).sum::<usize>()
-            );
+            tracing::info!("inventory scan: {owned_len} parts owned");
         }
         changed
     }
@@ -1131,15 +1147,13 @@ async fn inventory_scan_loop(
     quantities: Arc<wf_relic::PartQuantities>,
     inventory_regions: wf_relic::InventoryGridRegions,
 ) {
-    // Absent, or a legacy/foreign format we can no longer trust — back up any
-    // existing file and start clean (ADR-0005).
-    let owned: wf_relic::OwnedPrimeParts = wf_cache::load_blob_or_reset(wf_relic::OWNED_PRIME_PARTS_FILE);
-
+    // No startup load: each tick re-reads `owned-prime-parts.json` (see
+    // `InventoryScanBody`), and `wf_cache::update_blob` backs up and resets an
+    // absent or legacy/foreign file the same way (ADR-0005).
     let body = InventoryScanBody {
         ocr,
         quantities,
         inventory_regions,
-        owned,
         tally: wf_ocr::Tally::new(),
         session_applied: HashMap::new(),
     };

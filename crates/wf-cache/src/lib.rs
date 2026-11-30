@@ -108,6 +108,29 @@ pub fn load_blob_or_reset<V: DeserializeOwned + Default>(name: &str) -> V {
     V::default()
 }
 
+/// Read-modify-write `<cache_dir>/<name>`: load what's on disk *now* (via
+/// [`load_blob_or_reset`]), let `f` change it, and save only if `f` returns
+/// `true`. Returns whether a save happened.
+///
+/// For any long-running writer of a file another process also writes (the
+/// overlay's OCR scanners vs. `wf-mem`'s mem-scan, both writing
+/// `owned-relics.json`/`owned-prime-parts.json`): holding a copy loaded at
+/// startup and saving it wholesale silently discards every write made in
+/// between. Not a lock — two writers racing inside the same few
+/// milliseconds can still lose one update — but it narrows the window from
+/// "the overlay's whole uptime" to a single load→save.
+pub fn update_blob<V: Serialize + DeserializeOwned + Default>(
+    name: &str,
+    f: impl FnOnce(&mut V) -> bool,
+) -> Result<bool> {
+    let mut value: V = load_blob_or_reset(name);
+    if !f(&mut value) {
+        return Ok(false);
+    }
+    save_blob(name, &value)?;
+    Ok(true)
+}
+
 /// A persisted `key → timestamped value` map.
 pub struct KeyedCache<V> {
     path: PathBuf,
@@ -193,6 +216,45 @@ mod tests {
         assert!(c2.get("missing").is_none());
 
         // cleanup
+        if let Ok(dir) = cache_dir() {
+            let _ = std::fs::remove_file(dir.join(&name));
+        }
+    }
+
+    #[test]
+    fn update_blob_preserves_a_write_made_after_the_updater_started() {
+        // Regression: the overlay's OCR scanners used to load their owned set
+        // once at startup and save that copy wholesale on every change, so a
+        // mem-scan written to the same file in between was silently
+        // overwritten. `update_blob` must build on what's on disk *now*.
+        let name = format!("wf-cache-test-update-{}.json", std::process::id());
+        save_blob(&name, &HashMap::from([("stale".to_string(), 1u32)])).unwrap();
+
+        // Another writer (mem-scan) replaces the file wholesale.
+        save_blob(&name, &HashMap::from([("memscan".to_string(), 2u32)])).unwrap();
+
+        // The long-running scanner now applies its own reading.
+        let saved = update_blob::<HashMap<String, u32>>(&name, |m| {
+            m.insert("ocr".to_string(), 3);
+            true
+        })
+        .unwrap();
+        assert!(saved);
+
+        let on_disk = load_blob::<HashMap<String, u32>>(&name).unwrap().value;
+        assert_eq!(on_disk.get("memscan"), Some(&2), "mem-scan write was clobbered");
+        assert_eq!(on_disk.get("ocr"), Some(&3));
+        assert_eq!(on_disk.get("stale"), None);
+
+        // An updater reporting no change doesn't write.
+        let saved = update_blob::<HashMap<String, u32>>(&name, |m| {
+            m.insert("discarded".to_string(), 4);
+            false
+        })
+        .unwrap();
+        assert!(!saved);
+        assert_eq!(load_blob::<HashMap<String, u32>>(&name).unwrap().value.get("discarded"), None);
+
         if let Ok(dir) = cache_dir() {
             let _ = std::fs::remove_file(dir.join(&name));
         }
