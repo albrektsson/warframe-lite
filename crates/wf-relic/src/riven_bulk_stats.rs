@@ -123,25 +123,15 @@ impl RivenBulkStats {
     /// Fetch + cache (weekly TTL, stale-served on failure), mirroring
     /// [`crate::riven_catalogue::RivenCatalogue::load_cached`].
     pub async fn load_cached(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<Self> {
-        if let Some(cached) = wf_cache::load_blob::<BulkStatsData>(CACHE_FILE) {
-            if cached.age() < ttl {
-                tracing::info!("riven bulk stats from cache ({} entries)", cached.value.entries.len());
-                return Ok(Self::new(cached.value));
-            }
-            match fetch(client).await {
-                Ok(data) => {
-                    let _ = wf_cache::save_blob(CACHE_FILE, &data);
-                    return Ok(Self::new(data));
-                }
-                Err(e) => {
-                    tracing::warn!("riven bulk stats refresh failed ({e}); using stale cache");
-                    return Ok(Self::new(cached.value));
-                }
-            }
-        }
-        let data = fetch(client).await?;
-        let _ = wf_cache::save_blob(CACHE_FILE, &data);
-        Ok(Self::new(data))
+        Ok(Self::load_cached_with_origin(client, ttl).await?.0)
+    }
+
+    /// [`Self::load_cached`], also reporting whether the data came from the
+    /// local cache or a download (see [`wf_cache::load_or_fetch`]).
+    pub async fn load_cached_with_origin(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<(Self, wf_cache::Origin)> {
+        let (data, origin) = wf_cache::load_or_fetch::<BulkStatsData, _>(CACHE_FILE, ttl, || fetch(client)).await?;
+        tracing::info!("riven bulk stats: {}", origin.describe());
+        Ok((Self::new(data), origin))
     }
 }
 

@@ -131,6 +131,72 @@ pub fn update_blob<V: Serialize + DeserializeOwned + Default>(
     Ok(true)
 }
 
+/// Where a [`load_or_fetch`] value actually came from — so a UI can tell the
+/// player whether a step read a local file or went out to the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// A cached copy younger than the caller's TTL; no network request made.
+    Cache { age: Duration },
+    /// Freshly downloaded (no cache, or the cache was past its TTL).
+    Downloaded,
+    /// The cache was past its TTL, the refresh download failed, and the old
+    /// copy was used anyway.
+    StaleCache { age: Duration, error: String },
+}
+
+impl Origin {
+    /// Short human-readable form, e.g. `"from cache (2h old)"`.
+    pub fn describe(&self) -> String {
+        match self {
+            Origin::Cache { age } => format!("from cache ({} old)", format_age(*age).trim_end_matches(" ago")),
+            Origin::Downloaded => "downloaded".to_string(),
+            Origin::StaleCache { age, error } => format!(
+                "download failed ({error}) — using cache ({} old)",
+                format_age(*age).trim_end_matches(" ago")
+            ),
+        }
+    }
+}
+
+/// The "fresh cache, else download, else stale cache" load every catalogue in
+/// this app uses, reporting which path it took ([`Origin`]):
+///
+/// - `<cache_dir>/<name>` younger than `ttl` → returned as-is, no fetch;
+/// - otherwise `fetch()` runs; on success the result is saved and returned;
+/// - on failure, a stale cached copy is returned if there is one, else the
+///   fetch error.
+pub async fn load_or_fetch<V, Fut>(
+    name: &str,
+    ttl: Duration,
+    fetch: impl FnOnce() -> Fut,
+) -> Result<(V, Origin)>
+where
+    V: Serialize + DeserializeOwned,
+    Fut: std::future::Future<Output = Result<V>>,
+{
+    let cached = load_blob::<V>(name);
+    if let Some(c) = &cached {
+        if c.age() < ttl {
+            let age = c.age();
+            return Ok((cached.unwrap().value, Origin::Cache { age }));
+        }
+    }
+    match fetch().await {
+        Ok(v) => {
+            let _ = save_blob(name, &v);
+            Ok((v, Origin::Downloaded))
+        }
+        Err(e) => match cached {
+            Some(c) => {
+                tracing::warn!("{name} refresh failed ({e:#}); using stale cache");
+                let age = c.age();
+                Ok((c.value, Origin::StaleCache { age, error: format!("{e:#}") }))
+            }
+            None => Err(e),
+        },
+    }
+}
+
 /// A persisted `key → timestamped value` map.
 pub struct KeyedCache<V> {
     path: PathBuf,
@@ -258,6 +324,90 @@ mod tests {
         if let Ok(dir) = cache_dir() {
             let _ = std::fs::remove_file(dir.join(&name));
         }
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        // No tokio here: `load_or_fetch`'s futures never actually suspend in
+        // these tests, so a minimal poll-to-completion executor is enough.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut f = std::pin::pin!(f);
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    fn origin_test_file(tag: &str) -> String {
+        let name = format!("wf-cache-test-origin-{tag}-{}.json", std::process::id());
+        if let Ok(dir) = cache_dir() {
+            let _ = std::fs::remove_file(dir.join(&name));
+        }
+        name
+    }
+
+    #[test]
+    fn load_or_fetch_reports_a_fresh_cache_hit_without_fetching() {
+        let name = origin_test_file("fresh");
+        save_blob(&name, &7u32).unwrap();
+        let (v, origin) = run(load_or_fetch::<u32, _>(&name, Duration::from_secs(60), || async {
+            panic!("must not fetch while the cache is fresh")
+        }))
+        .unwrap();
+        assert_eq!(v, 7);
+        assert!(matches!(origin, Origin::Cache { .. }), "{origin:?}");
+    }
+
+    #[test]
+    fn load_or_fetch_downloads_and_saves_when_there_is_no_cache() {
+        let name = origin_test_file("missing");
+        let (v, origin) =
+            run(load_or_fetch::<u32, _>(&name, Duration::from_secs(60), || async { Ok(9) })).unwrap();
+        assert_eq!((v, origin), (9, Origin::Downloaded));
+        assert_eq!(load_blob::<u32>(&name).unwrap().value, 9);
+    }
+
+    #[test]
+    fn load_or_fetch_refreshes_a_stale_cache() {
+        let name = origin_test_file("stale-ok");
+        save_blob(&name, &1u32).unwrap();
+        let (v, origin) = run(load_or_fetch::<u32, _>(&name, Duration::ZERO, || async { Ok(2) })).unwrap();
+        assert_eq!((v, origin), (2, Origin::Downloaded));
+    }
+
+    #[test]
+    fn load_or_fetch_falls_back_to_a_stale_cache_and_says_why() {
+        let name = origin_test_file("stale-fail");
+        save_blob(&name, &1u32).unwrap();
+        let (v, origin) = run(load_or_fetch::<u32, _>(&name, Duration::ZERO, || async {
+            anyhow::bail!("HTTP 503")
+        }))
+        .unwrap();
+        assert_eq!(v, 1);
+        match origin {
+            Origin::StaleCache { error, .. } => assert!(error.contains("503"), "{error}"),
+            other => panic!("expected StaleCache, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_or_fetch_errors_with_neither_cache_nor_network() {
+        let name = origin_test_file("none");
+        let r = run(load_or_fetch::<u32, _>(&name, Duration::from_secs(60), || async {
+            anyhow::bail!("offline")
+        }));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn origin_describes_itself_for_a_status_line() {
+        assert_eq!(Origin::Cache { age: Duration::from_secs(7200) }.describe(), "from cache (2h old)");
+        assert_eq!(Origin::Downloaded.describe(), "downloaded");
+        assert_eq!(
+            Origin::StaleCache { age: Duration::from_secs(90), error: "HTTP 503".into() }.describe(),
+            "download failed (HTTP 503) — using cache (1m old)"
+        );
     }
 
     #[test]

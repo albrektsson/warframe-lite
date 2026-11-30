@@ -41,7 +41,7 @@ mod riven;
 
 pub use equipment::{parse_owned_equipment, EquipmentCategory, OwnedEquipment, OwnedItem};
 pub use foundry::{parse_foundry, FoundryState, OwnedRecipe, PendingBuild};
-pub use inventory::fetch_inventory;
+pub use inventory::{fetch_inventory, fetch_inventory_reporting};
 pub use level_keys::{parse_level_keys, LevelKey, LevelKeyState};
 pub use owned_parts::{parse_owned_parts, OwnedPartRaw, OwnedPartsState};
 pub use persist::{
@@ -69,6 +69,13 @@ fn cooldown_remaining(marker_file: &str) -> Option<Duration> {
     SCAN_COOLDOWN.checked_sub(cached.age())
 }
 
+/// How long ago the last inventory request to DE went out (the
+/// [`SCAN_COOLDOWN`] marker), if one ever has — e.g. for a "last memory scan
+/// 2h ago" readout.
+pub fn last_scan_age() -> Option<Duration> {
+    wf_cache::load_blob::<()>(COOLDOWN_MARKER_FILE).map(|s| s.age())
+}
+
 fn record_scan(marker_file: &str) {
     let _ = wf_cache::save_blob(marker_file, &());
 }
@@ -77,6 +84,26 @@ fn record_scan(marker_file: &str) {
 /// and fetch the raw inventory JSON body. Field parsing is a separate,
 /// later ticket (#57) — this only proves the plumbing works.
 pub async fn scan_and_fetch(client: &reqwest::Client) -> Result<String> {
+    scan_and_fetch_reporting(client, &|_| {}).await
+}
+
+/// One stage of [`scan_and_fetch_reporting`], reported as it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanStage {
+    /// Looking for a running Warframe process (local, `/proc`).
+    FindingGame,
+    /// Reading the session token out of process `pid`'s memory (local).
+    ReadingMemory { pid: i32 },
+    /// Asking DE's `host` for the inventory (network).
+    Downloading { host: &'static str },
+}
+
+/// [`scan_and_fetch`], calling `on_stage` as each [`ScanStage`] starts — so a
+/// UI can show which step is running, and which are local vs. network.
+pub async fn scan_and_fetch_reporting(
+    client: &reqwest::Client,
+    on_stage: &(dyn Fn(ScanStage) + Send + Sync),
+) -> Result<String> {
     if let Some(remaining) = cooldown_remaining(COOLDOWN_MARKER_FILE) {
         let mins = remaining.as_secs().div_ceil(60);
         anyhow::bail!(
@@ -87,9 +114,11 @@ pub async fn scan_and_fetch(client: &reqwest::Client) -> Result<String> {
         );
     }
 
+    on_stage(ScanStage::FindingGame);
     let pids = process::find_pids()?;
     let mut last_err: Option<anyhow::Error> = None;
     for pid in pids {
+        on_stage(ScanStage::ReadingMemory { pid });
         match process::scan_authz(pid) {
             Ok(authz) => {
                 // Arm the cooldown the moment a request actually goes out to
@@ -97,7 +126,10 @@ pub async fn scan_and_fetch(client: &reqwest::Client) -> Result<String> {
                 // clearest possible sign we're already being rate-limited or
                 // flagged, so it must block retries at least as hard as a
                 // plain success does, not less.
-                let result = inventory::fetch_inventory(client, &authz).await;
+                let result = inventory::fetch_inventory_reporting(client, &authz, &|host| {
+                    on_stage(ScanStage::Downloading { host })
+                })
+                .await;
                 record_scan(COOLDOWN_MARKER_FILE);
                 return result;
             }

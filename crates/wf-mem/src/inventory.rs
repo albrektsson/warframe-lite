@@ -19,10 +19,21 @@ const HOSTS: &[&str] = &["api.warframe.com", "mobile.warframe.com"];
 /// walks [`HOSTS`] in order, moving to the next host only on an empty or
 /// failed response, and returns the first non-empty body it gets.
 pub async fn fetch_inventory(client: &reqwest::Client, authz: &Authz) -> Result<String> {
+    fetch_inventory_reporting(client, authz, &|_| {}).await
+}
+
+/// [`fetch_inventory`], calling `on_host` with each DE host just before it
+/// is asked (so a UI can name which server a request is going to).
+pub async fn fetch_inventory_reporting(
+    client: &reqwest::Client,
+    authz: &Authz,
+    on_host: &(dyn Fn(&'static str) + Send + Sync),
+) -> Result<String> {
     let qs = authz.query_string();
     let mut last_err: Option<anyhow::Error> = None;
 
     for host in HOSTS {
+        on_host(host);
         let url = format!("https://{host}/api/inventory.php{qs}");
         let outcome = async {
             // Spoofed browser UA, not this app's own honest one — see

@@ -40,28 +40,20 @@ impl ItemIndex {
         ttl: std::time::Duration,
         platform: &str,
     ) -> anyhow::Result<Self> {
-        const FILE: &str = "items.json";
-        if let Some(cached) = wf_cache::load_blob::<Vec<Item>>(FILE) {
-            if cached.age() < ttl {
-                tracing::info!("item catalogue from cache ({} items)", cached.value.len());
-                return Ok(Self::new(cached.value));
-            }
-            // Stale: try to refresh, but keep the stale copy if the network fails.
-            match fetch_items(client, platform).await {
-                Ok(items) => {
-                    let _ = wf_cache::save_blob(FILE, &items);
-                    tracing::info!("item catalogue refreshed ({} items)", items.len());
-                    return Ok(Self::new(items));
-                }
-                Err(e) => {
-                    tracing::warn!("catalogue refresh failed ({e}); using stale cache");
-                    return Ok(Self::new(cached.value));
-                }
-            }
-        }
-        let items = fetch_items(client, platform).await?;
-        let _ = wf_cache::save_blob(FILE, &items);
-        Ok(Self::new(items))
+        Ok(Self::load_cached_with_origin(client, ttl, platform).await?.0)
+    }
+
+    /// [`Self::load_cached`], also reporting whether the catalogue came from
+    /// the local cache or a download (see [`wf_cache::load_or_fetch`]).
+    pub async fn load_cached_with_origin(
+        client: &reqwest::Client,
+        ttl: std::time::Duration,
+        platform: &str,
+    ) -> anyhow::Result<(Self, wf_cache::Origin)> {
+        let (items, origin) =
+            wf_cache::load_or_fetch::<Vec<Item>, _>("items.json", ttl, || fetch_items(client, platform)).await?;
+        tracing::info!("item catalogue: {} ({} items)", origin.describe(), items.len());
+        Ok((Self::new(items), origin))
     }
 
     /// Number of catalogue entries.

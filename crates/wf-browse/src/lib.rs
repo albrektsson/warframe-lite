@@ -21,14 +21,18 @@
 //! The relic catalogue, mastery, and Sell/Farm-tab prices are loaded once, but
 //! never block the window from opening: [`run`] shows it immediately and
 //! runs [`load_data`] on a background task, so every tab that depends on it
-//! (Mastery, Relics & Plan, Buy or Farm, Sell, Farm) renders a "Loading…"
-//! placeholder until it lands.
+//! (Mastery, Relics & Plan, Buy or Farm, Sell, Farm) shows the load's step
+//! list until it lands — each step naming whether it reads a local file or
+//! which website it asks (see [`progress`]). The same list, and the last Scan
+//! Memory's, stay under the Home tab's "Data sources" afterwards.
 //!
 //! The Relics & Plan, Sell, and Farm tabs' Owned relic counts and
 //! active-Fissure flag stay live after that: the same background task
 //! ([`poll`]) re-reads `owned-relics.json` and re-fetches world state every
 //! [`POLL_INTERVAL`] while the window is open, so they catch up with a scan
 //! happening in another window without a restart.
+
+mod progress;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -37,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use futures::stream::{self, StreamExt};
+use progress::{Progress, StepLog, StepState};
 use wf_config::Config;
 use wf_relic::{
     DecodedRiven, DucatPick, EquipmentCategory, EvRefinement, FarmPick, ItemIndex, MasteryEntry,
@@ -491,12 +496,18 @@ pub fn run() -> eframe::Result<()> {
     // Memory run lands fresh data, instead of leaving tabs stale for up to
     // `POLL_INTERVAL` — see `PollArgs::scan_notify`'s docs.
     let scan_notify = Arc::new(tokio::sync::Notify::new());
+    // The startup load's and the latest Scan Memory's step lists (see
+    // `progress`): written by the background tasks, rendered by the UI.
+    let load_progress = startup_progress();
+    let scan_progress: SharedScanProgress = Arc::new(Mutex::new(None));
     rt_handle.spawn(load_and_poll(
         loaded.clone(),
         config,
         relic_prices.clone(),
         set_prices.clone(),
         scan_notify.clone(),
+        load_progress.clone(),
+        scan_progress.clone(),
     ));
 
     let options = eframe::NativeOptions {
@@ -534,6 +545,8 @@ pub fn run() -> eframe::Result<()> {
                 settings_config,
                 config_path,
                 scan_notify,
+                load_progress,
+                scan_progress,
             )))
         }),
     )
@@ -1180,6 +1193,8 @@ async fn load_and_poll(
     relic_prices: LazyPriceMap,
     set_prices: LazyPriceMap,
     scan_notify: Arc<tokio::sync::Notify>,
+    load_progress: Progress,
+    scan_progress: SharedScanProgress,
 ) {
     let LoadedData {
         index,
@@ -1194,7 +1209,7 @@ async fn load_and_poll(
         part_market,
         item_index,
         riven_slug_by_weapon,
-    } = load_data(&config).await;
+    } = load_data(&config, &load_progress).await;
     let quantities = Arc::new(quantities);
     let part_market = Arc::new(part_market);
     let index = Arc::new(index);
@@ -1238,6 +1253,7 @@ async fn load_and_poll(
         set_prices,
         platform: config.platform,
         scan_notify,
+        scan_progress,
     })
     .await;
 }
@@ -1263,6 +1279,9 @@ struct PollArgs {
     /// the Rivens/Relics & Plan/Sell/Farm/Mastery tabs showing stale (often
     /// empty) data for up to [`POLL_INTERVAL`] after a scan completes.
     scan_notify: Arc<tokio::sync::Notify>,
+    /// The latest Scan Memory's step list — its last step ("Refresh tabs")
+    /// is this loop's to run and mark, on the tick `scan_notify` wakes.
+    scan_progress: SharedScanProgress,
 }
 
 /// Re-read `owned-relics.json` and re-fetch world state every [`POLL_INTERVAL`]
@@ -1285,6 +1304,7 @@ async fn poll(args: PollArgs) {
         set_prices,
         platform,
         scan_notify,
+        scan_progress,
     } = args;
     let client = wf_data::http_client();
     // Consecutive world-state fetch failures — backs off the poll cadence
@@ -1297,9 +1317,16 @@ async fn poll(args: PollArgs) {
             wf_data::poll::backoff_interval(POLL_INTERVAL, consecutive_failures, POLL_RETRY_CAP),
             POLL_JITTER,
         );
-        tokio::select! {
-            () = tokio::time::sleep(interval) => {}
-            () = scan_notify.notified() => {}
+        let woken_by_scan = tokio::select! {
+            () = tokio::time::sleep(interval) => false,
+            () = scan_notify.notified() => true,
+        };
+        // The scan's own "Refresh tabs" step, run by this tick.
+        let scan_step = woken_by_scan
+            .then(|| scan_progress.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            .flatten();
+        if let Some(p) = &scan_step {
+            p.start(scan_step::REFRESH);
         }
         let owned = wf_cache::load_blob::<wf_relic::OwnedRelics>(wf_relic::OWNED_RELICS_FILE);
         let owned_parts =
@@ -1346,6 +1373,83 @@ async fn poll(args: PollArgs) {
         if let Some(l) = lock_loaded(&loaded).as_mut() {
             l.live = fresh;
         }
+        if let Some(p) = scan_step {
+            if consecutive_failures == 0 {
+                p.done(scan_step::REFRESH, "tabs now show the new scan");
+            } else {
+                p.warn(scan_step::REFRESH, "tabs show the new scan; fissure refresh failed");
+            }
+            p.finish();
+        }
+    }
+}
+
+/// The startup load's steps, in order — indices into [`startup_progress`]'s
+/// step list (see [`load_data`]).
+mod startup_step {
+    pub const DELAY: usize = 0;
+    pub const RELICS: usize = 1;
+    pub const MASTERY: usize = 2;
+    pub const QUANTITIES: usize = 3;
+    pub const OWNED: usize = 4;
+    pub const FISSURES: usize = 5;
+    pub const ITEMS: usize = 6;
+    pub const FARM_PRICES: usize = 7;
+    pub const PART_PRICES: usize = 8;
+    pub const RIVEN_SLUGS: usize = 9;
+}
+
+/// A fresh step list for [`load_data`] — each step names where its data can
+/// come from, so the player can see which steps touch the network and which
+/// host they talk to.
+fn startup_progress() -> Progress {
+    Progress::new(
+        "Startup data load",
+        &[
+            ("Short random delay", "none — spreads out requests when many installs start at once"),
+            ("Relic drop tables", "local cache (weekly), else WFCD on raw.githubusercontent.com"),
+            ("Mastery for your account", "local cache (daily), else DE's profile API (api.warframe.com)"),
+            ("Prime Part build quantities", "local cache (weekly), else WFCD on raw.githubusercontent.com"),
+            ("Your owned relics, parts & rivens", "local files in ~/.cache/warframe-lite (from scans)"),
+            ("Active fissures", "api.warframestat.us"),
+            ("Item catalogue", "local cache (weekly), else api.warframe.market"),
+            ("Prices for owned relics' rewards", "local price cache (30 min), else api.warframe.market"),
+            ("Prices for your owned Prime Parts", "local price cache (30 min), else api.warframe.market"),
+            ("Riven weapon list", "local cache (weekly), else api.warframe.market"),
+        ],
+    )
+}
+
+/// How many of `slugs` already have a price fresh enough to skip the network
+/// (see [`wf_relic::PriceOpts::fresh_ttl`]).
+fn count_fresh_prices<'a>(cache: &wf_relic::PriceCache, slugs: impl Iterator<Item = &'a str>) -> usize {
+    let ttl = wf_relic::PriceOpts::default().fresh_ttl;
+    slugs.filter(|slug| cache.get(slug).is_some_and(|s| s.age() < ttl)).count()
+}
+
+/// End a price-batch step with how many prices came from the cache vs.
+/// warframe.market, and how many failed.
+fn progress_prices(
+    progress: &Progress,
+    step: usize,
+    total: usize,
+    fresh: usize,
+    fetched: &HashMap<String, (Option<u32>, wf_relic::FetchStatus)>,
+) {
+    if total == 0 {
+        progress.done(step, "nothing to price");
+        return;
+    }
+    let failed = fetched.values().filter(|(_, st)| *st == wf_relic::FetchStatus::Failed).count();
+    let detail = format!(
+        "{total} items — {fresh} from cache, {} requested from api.warframe.market{}",
+        total.saturating_sub(fresh),
+        if failed > 0 { format!(", {failed} failed") } else { String::new() }
+    );
+    if failed > 0 {
+        progress.warn(step, detail);
+    } else {
+        progress.done(step, detail);
     }
 }
 
@@ -1404,11 +1508,29 @@ async fn fetch_prices<T>(
 where
     T: Send,
 {
+    fetch_prices_reporting(inputs, cache, market, key_and_slug, &|_, _| {}).await
+}
+
+/// [`fetch_prices`], calling `on_progress(finished, total)` as each lookup
+/// completes — for the startup load's step list (see [`progress`]).
+async fn fetch_prices_reporting<T>(
+    inputs: Vec<T>,
+    cache: &wf_relic::PriceCache,
+    market: &wf_data::market::MarketClient,
+    key_and_slug: impl Fn(T) -> (String, String),
+    on_progress: &(dyn Fn(usize, usize) + Send + Sync),
+) -> HashMap<String, (Option<u32>, wf_relic::FetchStatus)>
+where
+    T: Send,
+{
     let mut pending: Vec<(String, String)> = inputs.into_iter().map(key_and_slug).collect();
+    let total = pending.len();
     let mut resolved: HashMap<String, (Option<u32>, wf_relic::FetchStatus)> = HashMap::new();
     let mut attempt: u32 = 0;
     loop {
         let batch = std::mem::take(&mut pending);
+        let already = resolved.len();
+        let mut finished_in_batch = 0usize;
         let results: Vec<(String, String, Option<u32>, wf_relic::FetchStatus)> = stream::iter(batch)
             .map(|(key, slug)| async move {
                 let (plat, status) =
@@ -1417,6 +1539,10 @@ where
                 (key, slug, plat, status)
             })
             .buffer_unordered(PRICE_FETCH_CONCURRENCY)
+            .inspect(|_| {
+                finished_in_batch += 1;
+                on_progress(already + finished_in_batch, total);
+            })
             .collect()
             .await;
         for (key, slug, plat, status) in results {
@@ -1507,29 +1633,65 @@ async fn fetch_riven_verdicts(
 /// blocking the GUI from opening at all. Relic-level sell prices and Set
 /// prices are fetched lazily instead (see ADR-0012), so `prices.sell`/`.set`
 /// on the returned [`LoadedData`] always start empty.
-async fn load_data(config: &Config) -> LoadedData {
+async fn load_data(config: &Config, progress: &Progress) -> LoadedData {
+    use startup_step as st;
     // A small random delay before the very first network call (issue #100):
     // many independent installs launching around the same real-world moment
     // (a patch drop, a scheduled restart), or all waking up to a
     // cache-format bump that invalidates every cache at once, would
     // otherwise all fire their first request in the same instant. The
-    // window already opens immediately with a "Loading…" placeholder (see
+    // window already opens immediately with the startup step list (see
     // this module's docs), so a couple of extra seconds here is invisible.
-    tokio::time::sleep(wf_data::poll::startup_delay(STARTUP_JITTER_MAX)).await;
+    progress.start(st::DELAY);
+    let delay = wf_data::poll::startup_delay(STARTUP_JITTER_MAX);
+    tokio::time::sleep(delay).await;
+    progress.done(st::DELAY, format!("waited {}", progress::format_took(delay)));
 
     let client = wf_data::http_client();
-    let index = RelicIndex::load_cached(&client, CATALOGUE_TTL).await.unwrap_or_else(|e| {
-        tracing::warn!("relic catalogue load failed: {e:#}");
-        RelicIndex::new(Vec::new())
-    });
-    let mastery = match &config.account_id {
-        Some(id) => wf_relic::mastery::load_cached(&client, id, MASTERY_TTL).await,
-        None => MasterySet::default(),
+
+    progress.start(st::RELICS);
+    let index = match RelicIndex::load_cached_with_origin(&client, CATALOGUE_TTL).await {
+        Ok((index, origin)) => {
+            progress.origin(st::RELICS, &origin, &format!("{} relics", index.all().len()));
+            index
+        }
+        Err(e) => {
+            tracing::warn!("relic catalogue load failed: {e:#}");
+            progress.fail(st::RELICS, format!("{e:#}"));
+            RelicIndex::new(Vec::new())
+        }
     };
-    let quantities = PartQuantities::load_cached(&client, CATALOGUE_TTL).await.unwrap_or_else(|e| {
-        tracing::warn!("part quantity load failed: {e:#}");
-        PartQuantities::empty()
-    });
+
+    progress.start(st::MASTERY);
+    let mastery = match &config.account_id {
+        Some(id) => {
+            let (set, origin) = wf_relic::mastery::load_cached_with_origin(&client, id, MASTERY_TTL).await;
+            match origin {
+                Ok(origin) => progress.origin(st::MASTERY, &origin, &format!("{} items", set.len())),
+                Err(e) => progress.fail(st::MASTERY, format!("{e} — mastery unknown, nothing shown as mastered")),
+            }
+            set
+        }
+        None => {
+            progress.skip(st::MASTERY, "no account id set (Home tab) — nothing shown as mastered");
+            MasterySet::default()
+        }
+    };
+
+    progress.start(st::QUANTITIES);
+    let quantities = match PartQuantities::load_cached_with_origin(&client, CATALOGUE_TTL).await {
+        Ok((q, origin)) => {
+            progress.origin(st::QUANTITIES, &origin, &format!("{} Primes", q.primes().len()));
+            q
+        }
+        Err(e) => {
+            tracing::warn!("part quantity load failed: {e:#}");
+            progress.fail(st::QUANTITIES, format!("{e:#}"));
+            PartQuantities::empty()
+        }
+    };
+
+    progress.start(st::OWNED);
     let owned = wf_cache::load_blob::<wf_relic::OwnedRelics>(wf_relic::OWNED_RELICS_FILE);
     let owned_parts =
         wf_cache::load_blob::<wf_relic::OwnedPrimeParts>(wf_relic::OWNED_PRIME_PARTS_FILE)
@@ -1541,19 +1703,48 @@ async fn load_data(config: &Config) -> LoadedData {
     let owned_rivens: OwnedRivens = wf_cache::load_blob::<OwnedRivens>(wf_relic::OWNED_RIVENS_FILE)
         .map(|s| s.value)
         .unwrap_or_default();
-    let active_tiers = wf_data::worldstate::fetch(&client, &config.platform)
-        .await
-        .map(|ws| ws.active_fissure_tiers())
-        .unwrap_or_default();
+    progress.done(
+        st::OWNED,
+        format!(
+            "{} relics, {} Prime Parts, {} rivens{}",
+            owned.as_ref().map_or(0, |o| o.value.len()),
+            owned_parts.values().map(|m| m.len()).sum::<usize>(),
+            owned_rivens.len(),
+            match wf_mem::last_scan_age() {
+                Some(age) => format!(" — last memory scan {}", wf_cache::format_age(age)),
+                None => " — never memory-scanned".to_string(),
+            }
+        ),
+    );
+
+    progress.start(st::FISSURES);
+    let active_tiers = match wf_data::worldstate::fetch(&client, &config.platform).await {
+        Ok(ws) => {
+            let tiers = ws.active_fissure_tiers();
+            progress.done(st::FISSURES, format!("{} relic tiers active", tiers.len()));
+            tiers
+        }
+        Err(e) => {
+            progress.warn(st::FISSURES, format!("{e:#} — no fissures flagged as active"));
+            HashSet::default()
+        }
+    };
 
     let market = wf_data::market::MarketClient::new(client.clone(), config.market_platform.clone());
     let cache = wf_relic::price_cache();
-    let item_index = ItemIndex::load_cached(&client, CATALOGUE_TTL, &config.market_platform)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("item catalogue load failed: {e:#}");
-            ItemIndex::new(Vec::new())
-        });
+    progress.start(st::ITEMS);
+    let item_index =
+        match ItemIndex::load_cached_with_origin(&client, CATALOGUE_TTL, &config.market_platform).await {
+            Ok((items, origin)) => {
+                progress.origin(st::ITEMS, &origin, &format!("{} items", items.len()));
+                items
+            }
+            Err(e) => {
+                tracing::warn!("item catalogue load failed: {e:#}");
+                progress.fail(st::ITEMS, format!("{e:#} — prices unavailable"));
+                ItemIndex::new(Vec::new())
+            }
+        };
 
     // Relic-level sell prices (Relics & Plan/Sell tabs) and Set prices
     // (Relics & Plan/Buy or Farm tabs) are no longer fetched here: both are
@@ -1561,6 +1752,7 @@ async fn load_data(config: &Config) -> LoadedData {
     // automatic per-item retry (see ADR-0012 and
     // `BrowseApp::ensure_lazy_prices`) rather than once, eagerly, with no
     // retry if a lookup times out.
+    progress.start(st::FARM_PRICES);
     let mut farm_prices = HashMap::new();
     if let Some(owned) = &owned {
         // Prices are only needed for relics with a confirmed count (what the
@@ -1571,11 +1763,16 @@ async fn load_data(config: &Config) -> LoadedData {
             .into_iter()
             .filter_map(|name| item_index.best_match(&name).map(|m| (name, m.item.slug.clone())))
             .collect();
-        farm_prices = fetch_prices(resolved, &cache, &market, |(name, slug)| (name, slug))
-            .await
-            .into_iter()
-            .map(|(k, (plat, _))| (k, plat))
-            .collect();
+        let fresh = count_fresh_prices(&cache, resolved.iter().map(|(_, slug)| slug.as_str()));
+        let total = resolved.len();
+        let fetched = fetch_prices_reporting(resolved, &cache, &market, |(name, slug)| (name, slug), &|n, t| {
+            progress.detail(st::FARM_PRICES, format!("{n} / {t}"))
+        })
+        .await;
+        progress_prices(progress, st::FARM_PRICES, total, fresh, &fetched);
+        farm_prices = fetched.into_iter().map(|(k, (plat, _))| (k, plat)).collect();
+    } else {
+        progress.skip(st::FARM_PRICES, "no owned relics yet");
     }
 
     // Ducats-tab pricing: every owned Prime Part's plat price, resolved once
@@ -1583,6 +1780,7 @@ async fn load_data(config: &Config) -> LoadedData {
     // its ducat value immediately (`part_market_info` below is catalogue-wide,
     // not owned-driven) but waits for its plat price until the next launch,
     // same as every other owned-driven price in this app.
+    progress.start(st::PART_PRICES);
     let owned_part_names: Vec<String> = owned_parts
         .iter()
         .flat_map(|(prime, parts)| {
@@ -1595,11 +1793,15 @@ async fn load_data(config: &Config) -> LoadedData {
         .into_iter()
         .filter_map(|name| item_index.best_match(&name).map(|m| (name, m.item.slug.clone())))
         .collect();
-    let ducat_prices = fetch_prices(resolved_owned_parts, &cache, &market, |(name, slug)| (name, slug))
-        .await
-        .into_iter()
-        .map(|(k, (plat, _))| (k, plat))
-        .collect();
+    let fresh = count_fresh_prices(&cache, resolved_owned_parts.iter().map(|(_, slug)| slug.as_str()));
+    let total = resolved_owned_parts.len();
+    let fetched =
+        fetch_prices_reporting(resolved_owned_parts, &cache, &market, |(name, slug)| (name, slug), &|n, t| {
+            progress.detail(st::PART_PRICES, format!("{n} / {t}"))
+        })
+        .await;
+    progress_prices(progress, st::PART_PRICES, total, fresh, &fetched);
+    let ducat_prices = fetched.into_iter().map(|(k, (plat, _))| (k, plat)).collect();
 
     cache.save();
 
@@ -1614,15 +1816,27 @@ async fn load_data(config: &Config) -> LoadedData {
     // limiter, and with nothing to fall back on, one rate-limited launch
     // silently disabled every live Verdict for the whole session (see
     // `wf_relic::riven_weapon_slugs`'s doc).
-    let riven_slug_by_weapon =
-        wf_relic::riven_weapon_slugs::load_cached(&client, &config.market_platform, CATALOGUE_TTL)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("riven weapon slug catalogue load failed: {e:#}");
-                HashMap::new()
-            });
+    progress.start(st::RIVEN_SLUGS);
+    let riven_slug_by_weapon = match wf_relic::riven_weapon_slugs::load_cached_with_origin(
+        &client,
+        &config.market_platform,
+        CATALOGUE_TTL,
+    )
+    .await
+    {
+        Ok((map, origin)) => {
+            progress.origin(st::RIVEN_SLUGS, &origin, &format!("{} weapons", map.len()));
+            map
+        }
+        Err(e) => {
+            tracing::warn!("riven weapon slug catalogue load failed: {e:#}");
+            progress.fail(st::RIVEN_SLUGS, format!("{e:#} — riven verdicts unavailable"));
+            HashMap::new()
+        }
+    };
 
     let part_market = wf_relic::part_market_info(&quantities, &item_index);
+    progress.finish();
 
     LoadedData {
         index,
@@ -1960,7 +2174,16 @@ struct BrowseApp {
     /// after a Scan Memory run — see [`spawn_scan`](Self::spawn_scan) and
     /// `PollArgs::scan_notify`'s docs.
     scan_notify: Arc<tokio::sync::Notify>,
+    /// The startup data load's step list (see [`load_data`]) — shown in
+    /// place of a bare "Loading…" and kept on the Home tab afterwards.
+    load_progress: Progress,
+    /// The latest Scan Memory run's step list, if one has run this session.
+    scan_progress: SharedScanProgress,
 }
+
+/// The latest Scan Memory run's step list, shared between the UI (which
+/// starts a run and renders it) and [`poll`] (which runs its last step).
+type SharedScanProgress = Arc<Mutex<Option<Progress>>>;
 
 impl BrowseApp {
     #[allow(clippy::too_many_arguments)]
@@ -1976,6 +2199,8 @@ impl BrowseApp {
         config: Config,
         config_path: PathBuf,
         scan_notify: Arc<tokio::sync::Notify>,
+        load_progress: Progress,
+        scan_progress: SharedScanProgress,
     ) -> Self {
         let account_id = config.account_id.clone().unwrap_or_default();
         let config_mtime = config_modified(&config_path);
@@ -2024,6 +2249,8 @@ impl BrowseApp {
             riven_type_filter: HashSet::new(),
             riven_filter: String::new(),
             scan_notify,
+            load_progress,
+            scan_progress,
         }
     }
 
@@ -2040,7 +2267,18 @@ impl BrowseApp {
     fn loaded_or_placeholder<T>(&self, ui: &mut egui::Ui, f: impl FnOnce(&Loaded) -> T) -> Option<T> {
         let result = lock_loaded(&self.loaded).as_ref().map(f);
         if result.is_none() {
-            ui.label("Loading…");
+            let log = self.load_progress.snapshot();
+            let (done, total) = log.counts();
+            ui.heading(format!("Loading your data… ({done} of {total} steps)"));
+            ui.label(
+                egui::RichText::new(
+                    "Every data tab waits for these steps. Each line says where its data comes from: \
+                     a local file, or a request to the named website.",
+                )
+                .weak(),
+            );
+            ui.add_space(6.0);
+            progress_grid(ui, &log);
         }
         result
     }
@@ -2296,18 +2534,31 @@ impl BrowseApp {
         }
         ui.add_space(6.0);
 
-        let line = if self.scanning {
-            "scanning…".to_string()
-        } else {
-            match &current {
-                None => "idle — click Scan Memory to read Foundry/Rivens/owned relics from the \
-                          running game"
-                    .to_string(),
-                Some(Ok(summary)) => format!("done: {summary}"),
-                Some(Err(e)) => format!("failed: {e}"),
+        let scan_log = self.scan_progress.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(Progress::snapshot);
+        match &scan_log {
+            Some(log) => {
+                if let Some(Ok(summary)) = &current {
+                    ui.label(format!("done: {summary}"));
+                }
+                progress_grid(ui, log);
             }
-        };
-        ui.label(line);
+            None => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Reads your inventory from the running game: finds the game process and reads \
+                         its session token from memory (local, read-only), then sends one request to \
+                         DE's inventory API (api.warframe.com) and saves your owned relics, Prime Parts \
+                         and rivens locally. Item names are looked up from WFCD on GitHub if not \
+                         already cached. {}-minute cooldown between scans.",
+                        wf_mem::SCAN_COOLDOWN.as_secs() / 60
+                    ))
+                    .weak(),
+                );
+                if let Some(age) = wf_mem::last_scan_age() {
+                    ui.label(format!("Last scan: {}", wf_cache::format_age(age)));
+                }
+            }
+        }
 
         ui.add_space(14.0);
         ui.separator();
@@ -2365,6 +2616,19 @@ impl BrowseApp {
                 self.save_settings();
             }
             ui.label(egui::RichText::new(&self.settings_status).weak());
+        });
+
+        ui.add_space(14.0);
+        ui.separator();
+        egui::CollapsingHeader::new("Data sources").default_open(false).show(ui, |ui| {
+            let load = self.load_progress.snapshot();
+            ui.label(egui::RichText::new(log_heading(&load)).strong());
+            progress_grid(ui, &load);
+            if let Some(scan) = &scan_log {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(log_heading(scan)).strong());
+                progress_grid(ui, scan);
+            }
         });
     }
 
@@ -2439,12 +2703,14 @@ impl BrowseApp {
     fn spawn_scan(&mut self) {
         self.scanning = true;
         *self.scan_status.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let progress = scan_progress_steps();
+        *self.scan_progress.lock().unwrap_or_else(|p| p.into_inner()) = Some(progress.clone());
 
         let scan_status = self.scan_status.clone();
         let client = self.client.clone();
         let scan_notify = self.scan_notify.clone();
         self.rt_handle.spawn(async move {
-            let result = run_memory_scan(&client).await;
+            let result = run_memory_scan(&client, &progress).await;
             *scan_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
             // Wake the background poll loop now rather than leaving the
             // Rivens/Relics & Plan/Sell/Farm/Mastery tabs showing whatever
@@ -3793,65 +4059,164 @@ fn open_kde_shortcuts(status: &mut String) {
 /// each builds its own status line instead of erroring, so a `rivens.json`
 /// or `owned-prime-parts.json` write hiccup doesn't discard an otherwise-
 /// successful relic write.
-async fn run_memory_scan(client: &reqwest::Client) -> Result<String, String> {
-    let raw = wf_mem::scan_and_fetch(client).await.map_err(|e| format!("{e:#}"))?;
+/// Scan Memory's steps, in order — indices into [`scan_progress_steps`]'s
+/// step list (see [`run_memory_scan`]; the last one is run by [`poll`]).
+mod scan_step {
+    pub const FIND_GAME: usize = 0;
+    pub const READ_TOKEN: usize = 1;
+    pub const DOWNLOAD: usize = 2;
+    pub const RIVENS: usize = 3;
+    pub const RELICS: usize = 4;
+    pub const PARTS: usize = 5;
+    pub const REFRESH: usize = 6;
+}
 
-    let rivens = wf_mem::parse_rivens(&raw).map_err(|e| format!("{e:#}"))?;
-    let riven_catalogue = wf_relic::RivenCatalogue::load_cached(client, CATALOGUE_TTL)
+/// A fresh step list for one Scan Memory run.
+fn scan_progress_steps() -> Progress {
+    Progress::new(
+        "Memory scan",
+        &[
+            ("Find the running game", "local — process list"),
+            ("Read session token", "local — the game's memory, read-only; never written"),
+            ("Download your inventory", "DE's inventory API (api.warframe.com, else mobile.warframe.com)"),
+            ("Decode & save rivens", "riven catalogue: local cache, else WFCD on raw.githubusercontent.com"),
+            ("Decode & save owned relics", "relic names: local cache, else WFCD on raw.githubusercontent.com"),
+            ("Decode & save Prime Parts", "part quantities: local cache, else WFCD on raw.githubusercontent.com"),
+            ("Refresh tabs", "re-read local files + fissures from api.warframestat.us"),
+        ],
+    )
+}
+
+/// Move `progress` along as `wf_mem` reports each [`wf_mem::ScanStage`].
+fn apply_scan_stage(progress: &Progress, stage: wf_mem::ScanStage) {
+    use scan_step as sc;
+    match stage {
+        wf_mem::ScanStage::FindingGame => progress.start(sc::FIND_GAME),
+        wf_mem::ScanStage::ReadingMemory { pid } => {
+            progress.done(sc::FIND_GAME, format!("found process {pid}"));
+            progress.start(sc::READ_TOKEN);
+            progress.detail(sc::READ_TOKEN, format!("process {pid}"));
+        }
+        wf_mem::ScanStage::Downloading { host } => {
+            let snap = progress.snapshot();
+            if snap.steps[sc::READ_TOKEN].state.is_running() {
+                progress.done(sc::READ_TOKEN, "token found");
+            }
+            if snap.steps[sc::DOWNLOAD].state.is_running() {
+                // A second host: the first returned nothing usable.
+                progress.detail(sc::DOWNLOAD, format!("first host failed — trying {host}"));
+            } else {
+                progress.start(sc::DOWNLOAD);
+                progress.detail(sc::DOWNLOAD, format!("requesting from {host}"));
+            }
+        }
+    }
+}
+
+/// Run one Scan Memory (#72) the same way `wf-lite mem-scan` does —
+/// `wf_mem::scan_and_fetch` → decode → write each cache file — reporting
+/// every stage to `progress`. Returns a one-line summary, or the first
+/// error (every `wf_mem` error is passed through verbatim, e.g. the exact
+/// `sudo setcap` hint). On error the failing step is marked and the run
+/// finished; on success the last step ("Refresh tabs") is left for [`poll`].
+async fn run_memory_scan(client: &reqwest::Client, progress: &Progress) -> Result<String, String> {
+    let result = run_memory_scan_steps(client, progress).await;
+    if let Err(e) = &result {
+        progress.fail_current(e.clone());
+        progress.finish();
+    }
+    result
+}
+
+async fn run_memory_scan_steps(client: &reqwest::Client, progress: &Progress) -> Result<String, String> {
+    use scan_step as sc;
+    let raw = wf_mem::scan_and_fetch_reporting(client, &|stage| apply_scan_stage(progress, stage))
         .await
-        .unwrap_or_else(|e| {
+        .map_err(|e| format!("{e:#}"))?;
+    progress.done(sc::DOWNLOAD, format!("{} KB received", raw.len().div_ceil(1024)));
+
+    progress.start(sc::RIVENS);
+    let rivens = wf_mem::parse_rivens(&raw).map_err(|e| format!("{e:#}"))?;
+    let (riven_catalogue, origin) = match wf_relic::RivenCatalogue::load_cached_with_origin(client, CATALOGUE_TTL).await {
+        Ok((c, o)) => (c, Some(o)),
+        Err(e) => {
             tracing::warn!("riven catalogue load failed ({e:#}); owned rivens shown undecoded");
-            wf_relic::RivenCatalogue::empty()
-        });
+            (wf_relic::RivenCatalogue::empty(), None)
+        }
+    };
     let rivens_report = wf_mem::write_owned_rivens(&rivens, &riven_catalogue);
     let rivens_line = if rivens_report.saved {
         format!(
-            "wrote {} riven entries to {} ({} unrecognized weapon, undecoded)",
+            "{} rivens{}",
             rivens_report.written,
-            wf_relic::OWNED_RIVENS_FILE,
-            rivens_report.undecoded
+            if rivens_report.undecoded > 0 { format!(" ({} undecoded)", rivens_report.undecoded) } else { String::new() }
         )
     } else {
         format!("failed to write {}", wf_relic::OWNED_RIVENS_FILE)
     };
+    finish_scan_write(progress, sc::RIVENS, rivens_report.saved, origin, &rivens_line, wf_relic::OWNED_RIVENS_FILE);
 
+    progress.start(sc::RELICS);
     let relics = wf_mem::parse_owned_relics(&raw).map_err(|e| format!("{e:#}"))?;
-    let relic_names = wf_relic::RelicNameIndex::load_cached(client, CATALOGUE_TTL)
-        .await
-        .unwrap_or_else(|e| {
+    let (relic_names, origin) = match wf_relic::RelicNameIndex::load_cached_with_origin(client, CATALOGUE_TTL).await {
+        Ok((n, o)) => (n, Some(o)),
+        Err(e) => {
             tracing::warn!("relic name index load failed ({e:#}); owned relics shown undecoded");
-            wf_relic::RelicNameIndex::empty()
-        });
+            (wf_relic::RelicNameIndex::empty(), None)
+        }
+    };
     let relics_report = wf_mem::write_owned_relics(&relics, &relic_names);
     if !relics_report.saved {
         return Err(format!("scanned successfully but failed to write {}", wf_relic::OWNED_RELICS_FILE));
     }
+    let relics_line = format!(
+        "{} relic entries{}",
+        relics_report.written,
+        if relics_report.undecoded > 0 { format!(" ({} undecoded)", relics_report.undecoded) } else { String::new() }
+    );
+    finish_scan_write(progress, sc::RELICS, true, origin, &relics_line, wf_relic::OWNED_RELICS_FILE);
 
+    progress.start(sc::PARTS);
     let parts = wf_mem::parse_owned_parts(&raw).map_err(|e| format!("{e:#}"))?;
-    let quantities = wf_relic::PartQuantities::load_cached(client, CATALOGUE_TTL)
-        .await
-        .unwrap_or_else(|e| {
+    let (quantities, origin) = match wf_relic::PartQuantities::load_cached_with_origin(client, CATALOGUE_TTL).await {
+        Ok((q, o)) => (q, Some(o)),
+        Err(e) => {
             tracing::warn!("part quantities load failed ({e:#}); owned parts shown undecoded");
-            wf_relic::PartQuantities::empty()
-        });
+            (wf_relic::PartQuantities::empty(), None)
+        }
+    };
     let parts_report = wf_mem::write_owned_parts(&parts, &quantities);
     let parts_line = if parts_report.saved {
-        format!(
-            "; wrote {} part entries to {} ({} non-Prime/unrecognized, skipped)",
-            parts_report.written,
-            wf_relic::OWNED_PRIME_PARTS_FILE,
-            parts_report.skipped
-        )
+        format!("{} Prime Parts ({} non-Prime items skipped)", parts_report.written, parts_report.skipped)
     } else {
-        format!("; failed to write {}", wf_relic::OWNED_PRIME_PARTS_FILE)
+        format!("failed to write {}", wf_relic::OWNED_PRIME_PARTS_FILE)
     };
+    finish_scan_write(progress, sc::PARTS, parts_report.saved, origin, &parts_line, wf_relic::OWNED_PRIME_PARTS_FILE);
 
-    Ok(format!(
-        "{rivens_line}; wrote {} relic entries to {} ({} undecoded, skipped){parts_line}",
-        relics_report.written,
-        wf_relic::OWNED_RELICS_FILE,
-        relics_report.undecoded
-    ))
+    Ok(format!("{rivens_line}; {relics_line}; {parts_line}"))
+}
+
+/// End one Scan Memory decode-and-save step: what was written where, plus
+/// where its name catalogue came from (`None` = it failed to load, so
+/// entries were saved undecoded — a warning).
+fn finish_scan_write(
+    progress: &Progress,
+    step: usize,
+    saved: bool,
+    origin: Option<wf_cache::Origin>,
+    line: &str,
+    file: &str,
+) {
+    if !saved {
+        progress.fail(step, line);
+        return;
+    }
+    let detail = format!("{line} → {file}");
+    match origin {
+        Some(o @ wf_cache::Origin::StaleCache { .. }) => progress.warn(step, format!("{detail}; catalogue {}", o.describe())),
+        Some(o) => progress.done(step, format!("{detail}; catalogue {}", o.describe())),
+        None => progress.warn(step, format!("{detail}; catalogue unavailable, saved undecoded")),
+    }
 }
 
 /// Order refinements display in: Intact first, Radiant last.
@@ -4228,6 +4593,78 @@ fn show_if_filtered_empty<T>(ui: &mut egui::Ui, picks: &[T]) -> bool {
     empty
 }
 
+/// "Startup data load — finished 3m ago, took 8.2s" / "… — running".
+fn log_heading(log: &StepLog) -> String {
+    match (log.total(), log.finished_ago()) {
+        (Some(took), Some(ago)) => format!(
+            "{} — finished {}, took {}",
+            log.title,
+            wf_cache::format_age(ago),
+            progress::format_took(took)
+        ),
+        _ => format!("{} — running", log.title),
+    }
+}
+
+/// Render a [`StepLog`] as a 4-column grid: status, step, source (where the
+/// data can come from) and what actually happened / how long it took.
+fn progress_grid(ui: &mut egui::Ui, log: &StepLog) {
+    let ok = egui::Color32::from_rgb(110, 200, 130);
+    let warn = ui.visuals().warn_fg_color;
+    let err = ui.visuals().error_fg_color;
+    egui::Grid::new(format!("progress_{}", log.title)).num_columns(4).spacing([12.0, 4.0]).striped(true).show(
+        ui,
+        |ui| {
+            for step in &log.steps {
+                match &step.state {
+                    StepState::Running { .. } => {
+                        ui.add(egui::Spinner::new());
+                    }
+                    StepState::Pending => {
+                        ui.weak("·");
+                    }
+                    StepState::Done { .. } => {
+                        ui.colored_label(ok, "✔");
+                    }
+                    StepState::Warn { .. } => {
+                        ui.colored_label(warn, "⚠");
+                    }
+                    StepState::Failed { .. } => {
+                        ui.colored_label(err, "✖");
+                    }
+                    StepState::Skipped { .. } => {
+                        ui.weak("–");
+                    }
+                }
+                ui.label(&step.label);
+                ui.weak(&step.source);
+                let took = step.took.map(|t| format!("  ({})", progress::format_took(t))).unwrap_or_default();
+                match &step.state {
+                    StepState::Pending => {
+                        ui.weak("waiting");
+                    }
+                    StepState::Running { detail } => {
+                        ui.label(detail.clone().unwrap_or_else(|| "working…".to_string()));
+                    }
+                    StepState::Done { detail } => {
+                        ui.label(format!("{detail}{took}"));
+                    }
+                    StepState::Warn { detail } => {
+                        ui.colored_label(warn, format!("{detail}{took}"));
+                    }
+                    StepState::Failed { detail } => {
+                        ui.colored_label(err, format!("{detail}{took}"));
+                    }
+                    StepState::Skipped { detail } => {
+                        ui.weak(detail);
+                    }
+                }
+                ui.end_row();
+            }
+        },
+    );
+}
+
 impl eframe::App for BrowseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Keep repainting at the poll cadence even with no user input, so the
@@ -4236,7 +4673,13 @@ impl eframe::App for BrowseApp {
         // initial background load hasn't landed yet, repaint much faster so
         // the "Loading…" placeholders resolve promptly instead of waiting out
         // a full POLL_INTERVAL.
-        let still_loading = lock_loaded(&self.loaded).is_none();
+        let still_loading = lock_loaded(&self.loaded).is_none()
+            || self
+                .scan_progress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|p| !p.snapshot().is_finished());
         ui.ctx().request_repaint_after(if still_loading { LOADING_REPAINT } else { POLL_INTERVAL });
 
         self.sync_demo_mode(ui.ctx());
@@ -4312,6 +4755,50 @@ impl eframe::App for BrowseApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn step_index_constants_match_the_step_tables() {
+        let load = startup_progress().snapshot();
+        assert_eq!(load.steps.len(), startup_step::RIVEN_SLUGS + 1);
+        assert_eq!(load.steps[startup_step::PART_PRICES].label, "Prices for your owned Prime Parts");
+        let scan = scan_progress_steps().snapshot();
+        assert_eq!(scan.steps.len(), scan_step::REFRESH + 1);
+        assert_eq!(scan.steps[scan_step::DOWNLOAD].label, "Download your inventory");
+    }
+
+    #[test]
+    fn scan_stages_walk_the_checklist_and_name_the_host() {
+        let p = scan_progress_steps();
+        apply_scan_stage(&p, wf_mem::ScanStage::FindingGame);
+        assert!(p.snapshot().steps[scan_step::FIND_GAME].state.is_running());
+
+        apply_scan_stage(&p, wf_mem::ScanStage::ReadingMemory { pid: 4242 });
+        let s = p.snapshot();
+        assert_eq!(s.steps[scan_step::FIND_GAME].state, StepState::Done { detail: "found process 4242".into() });
+        assert!(s.steps[scan_step::READ_TOKEN].state.is_running());
+
+        apply_scan_stage(&p, wf_mem::ScanStage::Downloading { host: "api.warframe.com" });
+        let s = p.snapshot();
+        assert_eq!(s.steps[scan_step::READ_TOKEN].state, StepState::Done { detail: "token found".into() });
+        assert_eq!(
+            s.steps[scan_step::DOWNLOAD].state,
+            StepState::Running { detail: Some("requesting from api.warframe.com".into()) }
+        );
+
+        // Falling back to the second host keeps the same step running.
+        apply_scan_stage(&p, wf_mem::ScanStage::Downloading { host: "mobile.warframe.com" });
+        assert_eq!(
+            p.snapshot().steps[scan_step::DOWNLOAD].state,
+            StepState::Running { detail: Some("first host failed — trying mobile.warframe.com".into()) }
+        );
+
+        // An error lands on the running step; the rest are "not reached".
+        p.fail_current("HTTP 403");
+        p.finish();
+        let s = p.snapshot();
+        assert_eq!(s.steps[scan_step::DOWNLOAD].state, StepState::Failed { detail: "HTTP 403".into() });
+        assert_eq!(s.steps[scan_step::REFRESH].state, StepState::Skipped { detail: "not reached".into() });
+    }
+
     use super::*;
 
     #[test]
@@ -4351,6 +4838,8 @@ mod tests {
             Config::default(),
             PathBuf::from("config.toml"),
             Arc::new(tokio::sync::Notify::new()),
+            startup_progress(),
+            Arc::new(Mutex::new(None)),
         );
         app.set_wishlisted("Ember Prime Systems", true);
         let on_disk = wf_cache::load_blob::<wf_relic::Wishlist>(wf_relic::WISHLIST_FILE)

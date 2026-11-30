@@ -107,25 +107,15 @@ impl RelicNameIndex {
     /// Fetch + cache (weekly TTL, stale-served on failure), mirroring
     /// [`crate::RelicIndex::load_cached`].
     pub async fn load_cached(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<Self> {
-        if let Some(cached) = wf_cache::load_blob::<Vec<Entry>>(CACHE_FILE) {
-            if cached.age() < ttl {
-                tracing::info!("relic name index from cache ({} entries)", cached.value.len());
-                return Ok(Self::new(cached.value));
-            }
-            match fetch(client).await {
-                Ok(entries) => {
-                    let _ = wf_cache::save_blob(CACHE_FILE, &entries);
-                    return Ok(Self::new(entries));
-                }
-                Err(e) => {
-                    tracing::warn!("relic name index refresh failed ({e}); using stale cache");
-                    return Ok(Self::new(cached.value));
-                }
-            }
-        }
-        let entries = fetch(client).await?;
-        let _ = wf_cache::save_blob(CACHE_FILE, &entries);
-        Ok(Self::new(entries))
+        Ok(Self::load_cached_with_origin(client, ttl).await?.0)
+    }
+
+    /// [`Self::load_cached`], also reporting whether the data came from the
+    /// local cache or a download (see [`wf_cache::load_or_fetch`]).
+    pub async fn load_cached_with_origin(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<(Self, wf_cache::Origin)> {
+        let (data, origin) = wf_cache::load_or_fetch::<Vec<Entry>, _>(CACHE_FILE, ttl, || fetch(client)).await?;
+        tracing::info!("relic name index: {}", origin.describe());
+        Ok((Self::new(data), origin))
     }
 }
 

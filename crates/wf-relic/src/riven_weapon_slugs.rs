@@ -32,23 +32,18 @@ pub async fn load_cached(
     platform: &str,
     ttl: Duration,
 ) -> anyhow::Result<HashMap<String, String>> {
-    if let Some(cached) = wf_cache::load_blob::<HashMap<String, String>>(CACHE_FILE) {
-        if cached.age() < ttl {
-            tracing::info!("riven market weapon slugs from cache ({} weapons)", cached.value.len());
-            return Ok(cached.value);
-        }
-        match fetch(client, platform).await {
-            Ok(map) => {
-                let _ = wf_cache::save_blob(CACHE_FILE, &map);
-                return Ok(map);
-            }
-            Err(e) => {
-                tracing::warn!("riven market weapon slug refresh failed ({e}); using stale cache");
-                return Ok(cached.value);
-            }
-        }
-    }
-    let map = fetch(client, platform).await?;
-    let _ = wf_cache::save_blob(CACHE_FILE, &map);
-    Ok(map)
+    Ok(load_cached_with_origin(client, platform, ttl).await?.0)
+}
+
+/// [`load_cached`], also reporting whether the map came from the local cache
+/// or a download (see [`wf_cache::load_or_fetch`]).
+pub async fn load_cached_with_origin(
+    client: &reqwest::Client,
+    platform: &str,
+    ttl: Duration,
+) -> anyhow::Result<(HashMap<String, String>, wf_cache::Origin)> {
+    let (map, origin) =
+        wf_cache::load_or_fetch::<HashMap<String, String>, _>(CACHE_FILE, ttl, || fetch(client, platform)).await?;
+    tracing::info!("riven market weapon slugs: {} ({} weapons)", origin.describe(), map.len());
+    Ok((map, origin))
 }

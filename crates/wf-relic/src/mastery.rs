@@ -239,6 +239,19 @@ pub async fn load_cached(
     account_id: &str,
     ttl: std::time::Duration,
 ) -> MasterySet {
+    load_cached_with_origin(client, account_id, ttl).await.0
+}
+
+/// [`load_cached`], also reporting where the set came from: `Ok(origin)` when
+/// it came from the cache or a download (see [`wf_cache::Origin`]), or
+/// `Err(reason)` when neither was available and the returned set is empty.
+/// The retry cooldown after a failed fetch counts as a stale-cache fallback
+/// (no request is sent while it runs).
+pub async fn load_cached_with_origin(
+    client: &reqwest::Client,
+    account_id: &str,
+    ttl: std::time::Duration,
+) -> (MasterySet, Result<wf_cache::Origin, String>) {
     // `-v3`: the on-disk set stores normalized keys, and the normalization
     // (see `canonical`) changed — bump the name so old caches are ignored.
     // `-v4`: matching moved from a canonical-key set to substring containment
@@ -252,25 +265,33 @@ pub async fn load_cached(
     if let Some(cached) = &cached {
         if cached.age() < ttl {
             tracing::info!("mastery from cache ({} items)", cached.value.len());
-            return cached.value.clone();
+            return (cached.value.clone(), Ok(wf_cache::Origin::Cache { age: cached.age() }));
         }
     }
+    let stale = |cached: Option<wf_cache::Stamped<MasterySet>>, error: String| match cached {
+        Some(c) => {
+            let age = c.age();
+            (c.value, Ok(wf_cache::Origin::StaleCache { age, error }))
+        }
+        None => (MasterySet::default(), Err(error)),
+    };
 
     if let Some(wait) = retry_cooldown_remaining(account_id) {
         tracing::info!("mastery refresh skipped (retrying in {wait:?}); using stale cache");
-        return cached.map(|c| c.value).unwrap_or_default();
+        let mins = wait.as_secs().div_ceil(60);
+        return stale(cached, format!("last download failed; next retry in {mins} min"));
     }
 
     match fetch(client, account_id).await {
         Ok(set) => {
             let _ = wf_cache::save_blob(&file, &set);
             clear_retry_state(account_id);
-            set
+            (set, Ok(wf_cache::Origin::Downloaded))
         }
         Err(e) => {
             let failures = record_retry_failure(account_id);
             tracing::warn!("mastery refresh failed (failure #{failures}: {e:#}); using stale cache");
-            cached.map(|c| c.value).unwrap_or_default()
+            stale(cached, format!("{e:#}"))
         }
     }
 }
