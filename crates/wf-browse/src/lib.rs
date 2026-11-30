@@ -2744,6 +2744,9 @@ impl BrowseApp {
                             ui.label(owned_count_cell(g.owned));
                             ui.label(need_count_cell(g.build_quantity));
                             ui.horizontal_wrapped(|ui| {
+                                if g.relics.is_empty() {
+                                    ui.weak("none of your relics drop this (see Buy or Farm)");
+                                }
                                 for (i, r) in g.relics.iter().take(RELIC_LIST_MAX_VISIBLE).enumerate() {
                                     if i > 0 {
                                         ui.label(",");

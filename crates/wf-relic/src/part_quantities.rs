@@ -11,11 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::mastery::PrimePart;
 
 const BASE: &str = "https://raw.githubusercontent.com/WFCD/warframe-items/master/data/json";
-// `-v3`: non-tradable resource components (Orokin Cell and the like) are no
-// longer fetched into entries at all — bump so a stale v2 cache, which still
-// has those bogus rows baked in, isn't served for up to a week before this
-// fix takes effect.
-const CACHE_FILE: &str = "part-quantities-v3.json";
+// `-v4`: entries now carry each part's WFCD `uniqueName` (see
+// `PartQuantities::part_for_item_type`) — bump so a v3 cache, which has none,
+// isn't served for up to a week with mem-scan blueprint decoding silently
+// falling back to the camelCase heuristic. (`-v3` dropped non-tradable
+// resource components like Orokin Cell.)
+const CACHE_FILE: &str = "part-quantities-v4.json";
 
 /// Per-category files that carry Prime items today. Fetched individually
 /// rather than the much larger combined `All.json` (~54.5MB vs a few MB per
@@ -109,6 +110,13 @@ struct Entry {
     part: String,
     quantity: u32,
     category: EquipmentCategory,
+    /// DE's internal name for this part as WFCD lists it — the built
+    /// component (`…/WarframeRecipes/CitrinePrimeHelmetComponent`), the
+    /// weapon part (`…/WeaponParts/PrimeBoHandle`), or the main blueprint
+    /// (`…/WarframeRecipes/CitrinePrimeBlueprint`). `None` for test entries
+    /// and the older inline WFCD shape that carried no `uniqueName`.
+    #[serde(default)]
+    unique_name: Option<String>,
 }
 
 /// Build-quantity lookup for Prime Parts, plus each Prime's WFinfo-style
@@ -118,19 +126,27 @@ struct Entry {
 pub struct PartQuantities {
     map: HashMap<(String, String), u32>,
     categories: HashMap<String, EquipmentCategory>,
+    by_unique_name: HashMap<String, PrimePart>,
 }
 
 impl PartQuantities {
     fn new(entries: Vec<Entry>) -> Self {
         let categories = entries.iter().map(|e| (e.prime.clone(), e.category)).collect();
+        let by_unique_name = entries
+            .iter()
+            .filter_map(|e| {
+                let u = e.unique_name.clone()?;
+                Some((u, PrimePart { prime: e.prime.clone(), part: e.part.clone() }))
+            })
+            .collect();
         let map = entries.into_iter().map(|e| ((e.prime, e.part), e.quantity)).collect();
-        Self { map, categories }
+        Self { map, categories, by_unique_name }
     }
 
     /// An empty lookup — every [`Self::get`] call returns `None`. For tests
     /// and callers with no quantity data available yet.
     pub fn empty() -> Self {
-        Self { map: HashMap::new(), categories: HashMap::new() }
+        Self { map: HashMap::new(), categories: HashMap::new(), by_unique_name: HashMap::new() }
     }
 
     /// Build a lookup directly from `(prime, part, quantity)` triples, for
@@ -147,6 +163,7 @@ impl PartQuantities {
                     part,
                     quantity,
                     category: EquipmentCategory::Other,
+                    unique_name: None,
                 })
                 .collect(),
         )
@@ -160,7 +177,31 @@ impl PartQuantities {
         Self::new(
             entries
                 .into_iter()
-                .map(|(prime, part, quantity, category)| Entry { prime, part, quantity, category })
+                .map(|(prime, part, quantity, category)| Entry {
+                    prime,
+                    part,
+                    quantity,
+                    category,
+                    unique_name: None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Like [`Self::from_entries_for_test`], but each entry also carries its
+    /// WFCD `uniqueName` — for tests exercising
+    /// [`Self::part_for_item_type`]'s exact internal-name lookup.
+    pub fn from_unique_entries_for_test(entries: Vec<(&str, &str, &str, u32)>) -> Self {
+        Self::new(
+            entries
+                .into_iter()
+                .map(|(unique_name, prime, part, quantity)| Entry {
+                    prime: prime.to_string(),
+                    part: part.to_string(),
+                    quantity,
+                    category: EquipmentCategory::Other,
+                    unique_name: Some(unique_name.to_string()),
+                })
                 .collect(),
         )
     }
@@ -168,6 +209,32 @@ impl PartQuantities {
     /// How many of `part` a full build requires, if known.
     pub fn get(&self, part: &PrimePart) -> Option<u32> {
         self.map.get(&(part.prime.clone(), part.part.clone())).copied()
+    }
+
+    /// Resolve an owned inventory entry's internal `item_type` to the
+    /// [`PrimePart`] it is, by exact match against WFCD's `uniqueName`s —
+    /// `None` for anything that isn't a known Prime Part (never guessed).
+    ///
+    /// Owning a part's blueprint counts as owning the part (the app doesn't
+    /// model crafting), so each part is matched in both forms the inventory
+    /// holds it in. Verified against DE's public `ExportRecipes` and every
+    /// Prime in WFCD (1020/1020 forms, no collisions):
+    ///
+    /// - built (`MiscItems[]`) or main blueprint (`Recipes[]`): the WFCD
+    ///   `uniqueName` itself;
+    /// - unbuilt Warframe/Archwing part blueprint: `…Component` →
+    ///   `…Blueprint` (`CitrinePrimeSystemsBlueprint`);
+    /// - unbuilt weapon/Sentinel part blueprint: `uniqueName` + `Blueprint`
+    ///   (`PrimeBoHandleBlueprint`).
+    pub fn part_for_item_type(&self, item_type: &str) -> Option<PrimePart> {
+        if let Some(pp) = self.by_unique_name.get(item_type) {
+            return Some(pp.clone());
+        }
+        let stem = item_type.strip_suffix("Blueprint")?;
+        self.by_unique_name
+            .get(stem)
+            .or_else(|| self.by_unique_name.get(&format!("{stem}Component")))
+            .cloned()
     }
 
     /// Every known `(part label, build quantity)` pair for `prime` — the full
@@ -311,6 +378,7 @@ fn parse_category(
                     part,
                     quantity: c.item_count,
                     category,
+                    unique_name: c.unique_name,
                 })
             })
         })
@@ -380,6 +448,7 @@ mod tests {
             part: "Chassis".to_string(),
             quantity: 1,
             category: EquipmentCategory::Warframe,
+            unique_name: None,
         }));
         assert!(!entries.iter().any(|e| e.prime == "Ash"));
     }
@@ -458,6 +527,54 @@ mod tests {
         let mut parts: Vec<&str> = entries.iter().map(|e| e.part.as_str()).collect();
         parts.sort_unstable();
         assert_eq!(parts, vec!["Blueprint", "Chassis"]);
+    }
+
+    fn citrine_quantities() -> PartQuantities {
+        let defs = parse_component_defs(
+            r#"[
+                {"uniqueName": "/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeBlueprint", "name": "Blueprint", "tradable": true},
+                {"uniqueName": "/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeHelmetComponent", "name": "Neuroptics", "tradable": true},
+                {"uniqueName": "/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeSystemsComponent", "name": "Systems", "tradable": true},
+                {"uniqueName": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBoHandle", "name": "Handle", "tradable": true}
+            ]"#,
+        )
+        .unwrap();
+        let frames = r#"[{"name": "Citrine Prime", "isPrime": true, "components": [
+            {"uniqueName": "/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeBlueprint", "itemCount": 1},
+            {"uniqueName": "/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeHelmetComponent", "itemCount": 1},
+            {"uniqueName": "/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeSystemsComponent", "itemCount": 1}
+        ]}]"#;
+        let melee = r#"[{"name": "Bo Prime", "isPrime": true, "components": [
+            {"uniqueName": "/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBoHandle", "itemCount": 1}
+        ]}]"#;
+        let mut entries = parse_category(frames, EquipmentCategory::Warframe, &defs).unwrap();
+        entries.extend(parse_category(melee, EquipmentCategory::Melee, &defs).unwrap());
+        PartQuantities::new(entries)
+    }
+
+    fn pp(prime: &str, part: &str) -> Option<PrimePart> {
+        Some(PrimePart { prime: prime.to_string(), part: part.to_string() })
+    }
+
+    #[test]
+    fn part_for_item_type_resolves_built_components_and_their_blueprints_exactly() {
+        let q = citrine_quantities();
+        let r = |t: &str| q.part_for_item_type(&format!("/Lotus/Types/Recipes/{t}"));
+        // Built component (`MiscItems[]`) — WFCD's own uniqueName.
+        assert_eq!(r("WarframeRecipes/CitrinePrimeSystemsComponent"), pp("Citrine Prime", "Systems"));
+        // Unbuilt component blueprint (`Recipes[]`): DE swaps `Component` for
+        // `Blueprint` (verified against DE's public ExportRecipes).
+        assert_eq!(r("WarframeRecipes/CitrinePrimeSystemsBlueprint"), pp("Citrine Prime", "Systems"));
+        // DE's `Helmet` comes back as WFCD's `Neuroptics` with no rename step.
+        assert_eq!(r("WarframeRecipes/CitrinePrimeHelmetBlueprint"), pp("Citrine Prime", "Neuroptics"));
+        // The main blueprint is itself the WFCD component uniqueName.
+        assert_eq!(r("WarframeRecipes/CitrinePrimeBlueprint"), pp("Citrine Prime", "Blueprint"));
+        // Weapon part blueprints append `Blueprint`; a `Prime`-first internal
+        // name the camelCase heuristic can't decode still resolves.
+        assert_eq!(r("Weapons/WeaponParts/PrimeBoHandle"), pp("Bo Prime", "Handle"));
+        assert_eq!(r("Weapons/WeaponParts/PrimeBoHandleBlueprint"), pp("Bo Prime", "Handle"));
+        // Unknown — never guessed.
+        assert_eq!(r("WarframeRecipes/AshChassisBlueprint"), None);
     }
 
     #[test]

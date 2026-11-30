@@ -21,6 +21,17 @@
 //!   suffix list, which #79 already caught being incomplete) avoids
 //!   silently dropping genuinely-owned entries.
 //!
+//! **Unbuilt blueprints count too.** A part (or a Prime's main blueprint)
+//! the player holds as an unbuilt blueprint is a `Recipes[]` entry instead
+//! (`…/WarframeRecipes/CitrinePrimeSystemsBlueprint`,
+//! `…/WeaponParts/PrimeBoHandleBlueprint`), and the app treats owning the
+//! blueprint as owning the part — it doesn't model crafting. So every
+//! `Recipes[]` entry under `/Lotus/Types/Recipes/` ending in `Blueprint` is
+//! surfaced as well; [`wf_relic::owned_part_from_item_type`] later maps each
+//! to its Prime Part (or drops it as non-Prime). Without these, a mem-scan's
+//! exact snapshot would treat every unbuilt blueprint as a confirmed zero.
+//! `PendingRecipes[]` (currently building in the Foundry) is still ignored.
+//!
 //! This is **raw exposure only**, mirroring #64's `parse_owned_relics`
 //! pattern: `item_type` is not split into a `(FrameOrWeapon, Part)` pair, the
 //! `Helmet -> Neuroptics` rename isn't applied, and no cross-reference
@@ -52,6 +63,8 @@ pub struct OwnedPartsState {
 struct RawInventory {
     #[serde(default, rename = "MiscItems")]
     misc_items: Vec<RawEntry>,
+    #[serde(default, rename = "Recipes")]
+    recipes: Vec<RawEntry>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -64,28 +77,40 @@ struct RawEntry {
 
 const WARFRAME_PART_PREFIX: &str = "/Lotus/Types/Recipes/WarframeRecipes/";
 const WEAPON_PART_PREFIX: &str = "/Lotus/Types/Recipes/Weapons/WeaponParts/";
+const RECIPE_PREFIX: &str = "/Lotus/Types/Recipes/";
 
 /// Parse raw owned-part state out of a raw `inventory.php` JSON response
 /// body. Entries missing `ItemType` are skipped (mirrors `parse_foundry`'s
 /// convention) rather than erroring the whole parse; `MiscItems[]` entries
 /// matching neither built-component naming pattern (Endo, Ducats, relics,
 /// Forma, etc.) are dropped, not surfaced. All other top-level inventory
-/// fields (`Recipes`, `LevelKeys`, `RegularCredits`, etc.) are ignored —
-/// this only ever looks at `MiscItems`.
+/// fields (`LevelKeys`, `PendingRecipes`, `RegularCredits`, etc.) are
+/// ignored — this only looks at `MiscItems` and, for unbuilt blueprints,
+/// `Recipes` (see the module doc).
 pub fn parse_owned_parts(raw_json: &str) -> anyhow::Result<OwnedPartsState> {
     let raw: RawInventory = serde_json::from_str(raw_json)?;
 
-    let parts = raw
-        .misc_items
-        .into_iter()
-        .filter_map(|e| {
+    let built = raw.misc_items.into_iter().map(|e| (e, is_owned_part as fn(&str) -> bool));
+    let blueprints = raw.recipes.into_iter().map(|e| (e, is_blueprint as fn(&str) -> bool));
+    let parts = built
+        .chain(blueprints)
+        .filter_map(|(e, keep)| {
             let item_type = e.item_type?;
-            is_owned_part(&item_type)
+            keep(&item_type)
                 .then(|| OwnedPartRaw { item_type, item_count: item_count_or_default(e.item_count) })
         })
         .collect();
 
     Ok(OwnedPartsState { parts })
+}
+
+/// A `Recipes[]` entry that could be a Prime Part's (or main) blueprint —
+/// deliberately broad; non-Prime blueprints are dropped downstream.
+fn is_blueprint(item_type: &str) -> bool {
+    item_type
+        .strip_prefix(RECIPE_PREFIX)
+        .and_then(|rest| rest.strip_suffix("Blueprint"))
+        .is_some_and(|mid| !mid.is_empty())
 }
 
 fn item_count_or_default(count: Option<i64>) -> u32 {
@@ -194,10 +219,33 @@ mod tests {
 
     #[test]
     fn ignores_unrelated_top_level_inventory_fields() {
-        let json = r#"{"Recipes":[{"ItemType":"/Lotus/Types/Recipes/Weapons/LatoPrimeBlueprint"}],
-                        "LevelKeys":[{"ItemType":"/Lotus/Types/Game/Projections/MesoA1RelicItem"}]}"#;
+        let json = r#"{"LevelKeys":[{"ItemType":"/Lotus/Types/Game/Projections/MesoA1RelicItem"}],
+                        "PendingRecipes":[{"ItemType":"/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeSystemsBlueprint"}]}"#;
         let state = parse_owned_parts(json).unwrap();
         assert!(state.parts.is_empty());
+    }
+
+    #[test]
+    fn surfaces_unbuilt_blueprints_from_recipes() {
+        // An unbuilt part blueprint (or a main blueprint) is a `Recipes[]`
+        // entry, not a `MiscItems[]` one — and owning it counts as owning the
+        // part. Non-blueprint `Recipes[]` entries are dropped.
+        let json = r#"{"Recipes":[
+            {"ItemType":"/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeSystemsBlueprint","ItemCount":1},
+            {"ItemType":"/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeBlueprint"},
+            {"ItemType":"/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBoHandleBlueprint","ItemCount":2},
+            {"ItemType":"/Lotus/Types/Items/MiscItems/NotARecipe","ItemCount":1}
+        ]}"#;
+        let state = parse_owned_parts(json).unwrap();
+        let got: Vec<(&str, u32)> = state.parts.iter().map(|p| (p.item_type.as_str(), p.item_count)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeSystemsBlueprint", 1),
+                ("/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeBlueprint", 1),
+                ("/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBoHandleBlueprint", 2),
+            ]
+        );
     }
 
     #[test]

@@ -569,8 +569,9 @@ pub struct PrimePartGroup {
     /// [`crate::owned_parts::get_or_confirmed_zero`]) — that scan's own
     /// snapshot semantics already treat absence as proof, not silence.
     pub owned: Option<u32>,
-    /// Owned relics that can drop this part, cheapest first (unresolved prices
-    /// last) so a plentiful cheap relic is never overlooked in favor of a
+    /// Owned relics that can drop this part — empty when none of the player's
+    /// relics can (the part is still listed; see [`mastery_plan`]) — cheapest
+    /// first (unresolved prices last) so a plentiful cheap relic is never overlooked in favor of a
     /// pricier — often vaulted — one that happens to be owned too; ties broken
     /// by most-owned, then relic display.
     pub relics: Vec<PrimeRelicSource>,
@@ -703,6 +704,12 @@ pub(crate) fn all_relic_sources(
 /// [`PrimePartGroup::owned`] — it plays no role in which primes/parts appear
 /// or how they're ranked (that's still driven entirely by `owned`, the
 /// owned-*relic* evidence).
+///
+/// Which *primes* appear is driven by relic evidence, but once a prime is in
+/// the plan every part its recipe needs (per `ctx.quantities`) is listed —
+/// a part none of the player's relics can drop gets an empty
+/// [`PrimePartGroup::relics`] rather than being left out, which would make
+/// the prime look like it needs fewer parts than it does.
 pub fn mastery_plan(
     owned: &HashMap<String, RelicEvidence>,
     prices: &HashMap<String, Option<u32>>,
@@ -731,6 +738,14 @@ pub fn mastery_plan(
                     PrimePartGroup { part: pp, build_quantity, owned, relics }
                 })
                 .collect();
+            for (part_label, quantity) in ctx.quantities.parts_for(&prime) {
+                if parts.iter().any(|g| g.part.part == part_label) {
+                    continue;
+                }
+                let pp = PrimePart { prime: prime.clone(), part: part_label };
+                let owned = crate::owned_parts::get_or_confirmed_zero(ctx.owned_parts, &pp, ctx.mem_scanned_parts);
+                parts.push(PrimePartGroup { part: pp, build_quantity: Some(quantity), owned, relics: Vec::new() });
+            }
             parts.sort_by(|a, b| a.part.part.cmp(&b.part.part));
             let total_owned = prime_relic_evidence
                 .get(&prime)
@@ -1385,6 +1400,51 @@ mod tests {
 
         // A fully-mastered relic (Ember Prime) contributes no plan entries at all.
         assert!(!plans.iter().any(|p| p.prime == "Ember Prime"));
+    }
+
+    #[test]
+    fn mastery_plan_lists_every_recipe_part_even_one_no_owned_relic_drops() {
+        // The user-reported case: Citrine Prime's Neuroptics only drops from
+        // Axi C12, which isn't owned — the plan must still list it (with no
+        // relics) rather than implying Citrine Prime needs only 3 parts.
+        let idx = RelicIndex::new(vec![
+            relic("Meso C11", &["Citrine Prime Blueprint"]),
+            relic("Neo C11", &["Citrine Prime Chassis Blueprint"]),
+            relic("Lith S19", &["Citrine Prime Systems Blueprint"]),
+            relic("Axi C12", &["Citrine Prime Neuroptics Blueprint"]),
+        ]);
+        let owned = HashMap::from([
+            ("Meso C11".to_string(), RelicEvidence::Confirmed(1)),
+            ("Neo C11".to_string(), RelicEvidence::Confirmed(1)),
+            ("Lith S19".to_string(), RelicEvidence::Confirmed(1)),
+        ]);
+        let quantities = PartQuantities::from_entries_for_test(
+            ["Blueprint", "Chassis", "Neuroptics", "Systems"]
+                .iter()
+                .map(|p| ("Citrine Prime".to_string(), p.to_string(), 1))
+                .collect(),
+        );
+        let plans = mastery_plan(
+            &owned,
+            &HashMap::new(),
+            &HashMap::new(),
+            &RelicContext {
+                index: &idx,
+                mastery: &MasterySet::default(),
+                quantities: &quantities,
+                owned_parts: &crate::OwnedPrimeParts::new(),
+                mem_scanned_parts: true,
+            },
+        );
+        let citrine = plans.iter().find(|p| p.prime == "Citrine Prime").unwrap();
+        let parts: Vec<&str> = citrine.parts.iter().map(|g| g.part.part.as_str()).collect();
+        assert_eq!(parts, vec!["Blueprint", "Chassis", "Neuroptics", "Systems"]);
+        let neuroptics = citrine.parts.iter().find(|g| g.part.part == "Neuroptics").unwrap();
+        assert!(neuroptics.relics.is_empty());
+        assert_eq!(neuroptics.build_quantity, Some(1));
+        assert_eq!(neuroptics.owned, Some(0));
+        // A filled-in part adds nothing to the prime's relic budget.
+        assert_eq!(citrine.total_owned, 3);
     }
 
     #[test]

@@ -558,7 +558,18 @@ const WEAPON_PART_PREFIX: &str = "/Lotus/Types/Recipes/Weapons/WeaponParts/";
 /// `owned-prime-parts.json`: they're never looked up by any `PrimePart` key
 /// in the first place, so no explicit "is this a Prime" gate exists
 /// upstream of this function.
+///
+/// Tried first, though, is [`PartQuantities::part_for_item_type`]'s exact
+/// match against WFCD's own `uniqueName`s, which also resolves an unbuilt
+/// part or main *blueprint* (`Recipes[]`) to the part it builds — owning the
+/// blueprint counts as owning the part — and the `Prime`-first internal
+/// names (`PrimeBoHandle`, `PrimeCarrierSystems`) the camelCase split can't
+/// decode. The split stays as a fallback for a catalogue without
+/// `uniqueName`s.
 pub fn owned_part_from_item_type(item_type: &str, quantities: &PartQuantities) -> Option<PrimePart> {
+    if let Some(pp) = quantities.part_for_item_type(item_type) {
+        return Some(pp);
+    }
     let label = item_type_to_label(item_type)?;
     inventory_prime_part(&label, quantities)
 }
@@ -714,6 +725,32 @@ mod tests {
                 &quantities
             ),
             Some(PrimePart { prime: "Voruna Prime".to_string(), part: "Neuroptics".to_string() })
+        );
+    }
+
+    #[test]
+    fn owned_part_from_item_type_counts_an_unbuilt_blueprint_as_its_part() {
+        // The user-reported case: an unbuilt Citrine Prime Systems Blueprint
+        // (and the main blueprint) sit in `Recipes[]`, and owning one must
+        // count as owning the part.
+        let quantities = PartQuantities::from_unique_entries_for_test(vec![
+            ("/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeBlueprint", "Citrine Prime", "Blueprint", 1),
+            ("/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeSystemsComponent", "Citrine Prime", "Systems", 1),
+            ("/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBoHandle", "Bo Prime", "Handle", 1),
+        ]);
+        let decode = |t: &str| owned_part_from_item_type(t, &quantities);
+        assert_eq!(
+            decode("/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeSystemsBlueprint"),
+            Some(PrimePart { prime: "Citrine Prime".to_string(), part: "Systems".to_string() })
+        );
+        assert_eq!(
+            decode("/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeBlueprint"),
+            Some(PrimePart { prime: "Citrine Prime".to_string(), part: "Blueprint".to_string() })
+        );
+        // A `Prime`-first internal name the camelCase fallback can't decode.
+        assert_eq!(
+            decode("/Lotus/Types/Recipes/Weapons/WeaponParts/PrimeBoHandleBlueprint"),
+            Some(PrimePart { prime: "Bo Prime".to_string(), part: "Handle".to_string() })
         );
     }
 

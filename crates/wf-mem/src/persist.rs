@@ -127,14 +127,7 @@ pub fn write_owned_parts(
     state: &OwnedPartsState,
     quantities: &wf_relic::PartQuantities,
 ) -> PartsWriteReport {
-    let mut snapshot: Vec<(wf_relic::PrimePart, u32)> = Vec::new();
-    let mut skipped = 0usize;
-    for p in &state.parts {
-        match wf_relic::owned_part_from_item_type(&p.item_type, quantities) {
-            Some(pp) => snapshot.push((pp, p.item_count)),
-            None => skipped += 1,
-        }
-    }
+    let (snapshot, skipped) = parts_snapshot(state, quantities);
 
     let mut owned: wf_relic::OwnedPrimeParts = wf_cache::load_blob_or_reset(wf_relic::OWNED_PRIME_PARTS_FILE);
     wf_relic::owned_parts::apply_exact_snapshot(&mut owned, &snapshot);
@@ -161,6 +154,29 @@ pub fn write_owned_parts(
     }
 
     PartsWriteReport { written, skipped, saved }
+}
+
+/// Decode `state`'s raw entries into one `(PrimePart, count)` per distinct
+/// part, plus how many raw entries weren't a recognized Prime Part. Several
+/// raw entries can name the same part — a built Systems (`MiscItems[]`) and
+/// an unbuilt Systems Blueprint (`Recipes[]`) both count as owning Systems —
+/// so their counts are summed rather than letting the last one win.
+fn parts_snapshot(
+    state: &OwnedPartsState,
+    quantities: &wf_relic::PartQuantities,
+) -> (Vec<(wf_relic::PrimePart, u32)>, usize) {
+    let mut snapshot: Vec<(wf_relic::PrimePart, u32)> = Vec::new();
+    let mut skipped = 0usize;
+    for p in &state.parts {
+        match wf_relic::owned_part_from_item_type(&p.item_type, quantities) {
+            Some(pp) => match snapshot.iter_mut().find(|(q, _)| *q == pp) {
+                Some((_, n)) => *n = n.saturating_add(p.item_count),
+                None => snapshot.push((pp, p.item_count)),
+            },
+            None => skipped += 1,
+        }
+    }
+    (snapshot, skipped)
 }
 
 /// Outcome of [`write_owned_rivens`]: how many Unveiled rivens were decoded
@@ -237,4 +253,31 @@ pub fn write_owned_rivens(state: &RivenState, catalogue: &wf_relic::RivenCatalog
     };
 
     RivensWriteReport { written, undecoded, saved }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owned_parts::OwnedPartRaw;
+
+    #[test]
+    fn parts_snapshot_sums_a_built_part_and_its_unbuilt_blueprint() {
+        let quantities = wf_relic::PartQuantities::from_unique_entries_for_test(vec![
+            ("/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeBlueprint", "Citrine Prime", "Blueprint", 1),
+            ("/Lotus/Types/Recipes/WarframeRecipes/CitrinePrimeSystemsComponent", "Citrine Prime", "Systems", 1),
+        ]);
+        let raw = |t: &str, n| OwnedPartRaw { item_type: format!("/Lotus/Types/Recipes/WarframeRecipes/{t}"), item_count: n };
+        let state = OwnedPartsState {
+            parts: vec![
+                raw("CitrinePrimeSystemsComponent", 1),
+                raw("CitrinePrimeSystemsBlueprint", 2),
+                raw("CitrinePrimeBlueprint", 1),
+                raw("AshChassisBlueprint", 1),
+            ],
+        };
+        let (snapshot, skipped) = parts_snapshot(&state, &quantities);
+        let pp = |part: &str| wf_relic::PrimePart { prime: "Citrine Prime".to_string(), part: part.to_string() };
+        assert_eq!(snapshot, vec![(pp("Systems"), 3), (pp("Blueprint"), 1)]);
+        assert_eq!(skipped, 1);
+    }
 }
