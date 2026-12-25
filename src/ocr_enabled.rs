@@ -13,7 +13,10 @@ use anyhow::{Context, Result};
 use wf_config::Config;
 use wf_data::market::MarketClient;
 
+mod reward_watch;
 mod scan_session;
+
+use reward_watch::{read_rewards, RewardWatch, MIN_REWARDS};
 
 use crate::{load_mastery, print_reward_table, reward_rows, SharedScreen, CATALOGUE_TTL};
 
@@ -61,7 +64,7 @@ pub(crate) async fn relic_file(config: &Config) -> Result<()> {
     }
     let names = wf_relic::select_rewards(&slots, &index);
     println!("  selected {} rewards: {names:?}", names.len());
-    if names.len() < 2 {
+    if names.len() < MIN_REWARDS {
         return Ok(());
     }
 
@@ -386,7 +389,7 @@ pub(crate) async fn relic_scan(config: &Config) -> Result<()> {
 
     let slots = ocr_regions(&cap.image, &ocr, &regions);
     let names = wf_relic::select_rewards(&slots, &index);
-    if names.len() < 2 {
+    if names.len() < MIN_REWARDS {
         println!(
             "  only {} reward name(s) resolved — likely not on the Void Fissure reward screen",
             names.len()
@@ -503,147 +506,103 @@ pub(crate) async fn start_relic_watch(
     client: &reqwest::Client,
     screen: SharedScreen,
 ) -> Option<PrewarmCtx> {
-    match (wf_ocr::Ocr::new(), config.resolve_ee_log()) {
-        (Ok(ocr), Ok(ee_log)) => match wf_relic::ItemIndex::load_cached(
-            client,
-            CATALOGUE_TTL,
-            &config.market_platform,
-        )
-        .await
-        {
-            Ok(index) => {
-                let index = Arc::new(index);
-                let cache = Arc::new(wf_relic::price_cache());
-                let mastery = Arc::new(load_mastery(config, client).await);
-                // Relic drop tables for the owned-relic guide (best-effort).
-                let relic_index = wf_relic::RelicIndex::load_cached(client, CATALOGUE_TTL)
-                    .await
-                    .ok()
-                    .map(Arc::new);
-                // Reward-name → vaulted-status lookup (best-effort, empty if the
-                // relic drop tables above didn't load) — computed once here since
-                // it's a pure join over already-cached catalogues, not something
-                // to redo on every reward-screen detection.
-                let vaulted: Arc<HashMap<String, bool>> = Arc::new(
-                    relic_index
-                        .as_ref()
-                        .map(|ri| wf_relic::vaulted_rewards(ri, &index))
-                        .unwrap_or_default(),
-                );
-                // Prime Part build quantities, doubling as the Inventory/Sell
-                // scanner's catalog-matching authority (see
-                // `wf_relic::inventory_prime_part`) — best-effort, same as
-                // the relic catalogue above.
-                let part_quantities = wf_relic::PartQuantities::load_cached(client, CATALOGUE_TTL)
-                    .await
-                    .inspect_err(|e| tracing::warn!("Prime Part catalogue unavailable; owned-part scanning is off: {e:#}"))
-                    .ok()
-                    .map(Arc::new);
-                println!(
-                    "  relic auto-detect: ON ({} items; {} relics; {} cached prices; {} mastered; watching {})",
-                    index.len(),
-                    relic_index.as_ref().map_or(0, |r| r.len()),
-                    cache.len(),
-                    mastery.len(),
-                    ee_log.display()
-                );
-                let market = MarketClient::new(client.clone(), config.market_platform.clone());
-                let ocr = Arc::new(ocr);
-
-                // Background price pre-warm (see `prewarm_new_tiers` and
-                // `run_overlay`'s renderer loop): only possible once the relic
-                // drop tables have loaded, since it needs a relic's reward pool.
-                let prewarm_ctx = relic_index.clone().map(|relic_index| PrewarmCtx {
-                    market: market.clone(),
-                    cache: cache.clone(),
-                    relic_index,
-                    item_index: index.clone(),
-                });
-
-                // The owned-relic scan runs in its own tightly-looped task (see
-                // relic_scan_loop) so it isn't throttled by relic_watch_loop's
-                // POLL_INTERVAL or by how long a scan itself takes — the Relics
-                // list scrolls continuously, so sampling as fast as possible is
-                // what actually catches it, not waiting out a fixed interval.
-                let relic_deadline: Option<RelicDeadline> = if let Some(ridx) = relic_index.clone() {
-                    let deadline: RelicDeadline = Arc::new(Mutex::new(None));
-                    tokio::spawn(relic_scan_loop(
-                        deadline.clone(),
-                        ocr.clone(),
-                        ridx,
-                        wf_relic::RelicGridRegions::default_calibration(),
-                        screen.clone(),
-                        wf_relic::OwnedInventory::open(),
-                    ));
-                    Some(deadline)
-                } else {
-                    None
-                };
-
-                // The owned-Prime-Part scan mirrors the owned-relic scan
-                // above: its own tightly-looped task, armed by an EE.log
-                // event via `relic_watch_loop`, independent of both the
-                // relic scan and reward-screen detection.
-                let inventory_deadline: Option<InventoryDeadline> =
-                    if let Some(quantities) = part_quantities.clone() {
-                        let deadline: InventoryDeadline = Arc::new(Mutex::new(None));
-                        tokio::spawn(inventory_scan_loop(
-                            deadline.clone(),
-                            ocr.clone(),
-                            quantities,
-                            wf_relic::InventoryGridRegions::default_calibration(),
-                            wf_relic::OwnedInventory::open(),
-                        ));
-                        Some(deadline)
-                    } else {
-                        None
-                    };
-
-                let reward_regions = reward_regions(config);
-                tokio::spawn(async move {
-                    if let Err(e) = relic_watch_loop(
-                        ee_log,
-                        ocr,
-                        index,
-                        market,
-                        cache,
-                        mastery,
-                        vaulted,
-                        screen,
-                        reward_regions,
-                        relic_deadline,
-                        inventory_deadline,
-                    )
-                    .await
-                    {
-                        tracing::error!("relic watcher stopped: {e:#}");
-                    }
-                });
-
-                prewarm_ctx
-            }
-            Err(e) => {
-                println!("  relic auto-detect: OFF (item catalogue load failed: {e:#})");
-                None
-            }
-        },
-        (Err(e), _) => {
+    let ocr = match wf_ocr::Ocr::new() {
+        Ok(ocr) => Arc::new(ocr),
+        Err(e) => {
             println!("  relic auto-detect: OFF ({e})");
-            None
+            return None;
         }
-        (_, Err(e)) => {
+    };
+    let ee_log = match config.resolve_ee_log() {
+        Ok(ee_log) => ee_log,
+        Err(e) => {
             println!("  relic auto-detect: OFF (no EE.log: {e:#})");
-            None
+            return None;
         }
-    }
+    };
+    let index = match wf_relic::ItemIndex::load_cached(client, CATALOGUE_TTL, &config.market_platform).await {
+        Ok(index) => Arc::new(index),
+        Err(e) => {
+            println!("  relic auto-detect: OFF (item catalogue load failed: {e:#})");
+            return None;
+        }
+    };
+    let cache = Arc::new(wf_relic::price_cache());
+    let mastery = load_mastery(config, client).await;
+    // Relic drop tables, for the owned-relic scan, vaulted badges and price
+    // pre-warming; the reward screen is read without them.
+    let relic_index = wf_relic::RelicIndex::load_cached(client, CATALOGUE_TTL)
+        .await
+        .inspect_err(|e| tracing::warn!("relic drop tables unavailable; owned-relic scanning is off: {e:#}"))
+        .ok()
+        .map(Arc::new);
+    // Computed once here since it's a pure join over already-cached catalogues,
+    // not something to redo on every reward-screen detection.
+    let vaulted = relic_index.as_ref().map(|ri| wf_relic::vaulted_rewards(ri, &index)).unwrap_or_default();
+    // Prime Part build quantities, doubling as the Inventory/Sell scanner's
+    // catalog-matching authority (see `wf_relic::inventory_prime_part`).
+    let part_quantities = wf_relic::PartQuantities::load_cached(client, CATALOGUE_TTL)
+        .await
+        .inspect_err(|e| tracing::warn!("Prime Part catalogue unavailable; owned-part scanning is off: {e:#}"))
+        .ok()
+        .map(Arc::new);
+    println!(
+        "  relic auto-detect: ON ({} items; {} relics; {} cached prices; {} mastered; watching {})",
+        index.len(),
+        relic_index.as_ref().map_or(0, |r| r.len()),
+        cache.len(),
+        mastery.len(),
+        ee_log.display()
+    );
+    let market = MarketClient::new(client.clone(), config.market_platform.clone());
+
+    // Background price pre-warm (see `prewarm_new_tiers` and `run_overlay`'s
+    // renderer loop): needs a relic's reward pool.
+    let prewarm_ctx = relic_index.clone().map(|relic_index| PrewarmCtx {
+        market: market.clone(),
+        cache: cache.clone(),
+        relic_index,
+        item_index: index.clone(),
+    });
+
+    // The owned-relic scan runs in its own tightly-looped task (see
+    // relic_scan_loop) so it isn't throttled by relic_watch_loop's
+    // POLL_INTERVAL or by how long a scan itself takes — the Relics list
+    // scrolls continuously, so sampling as fast as possible is what actually
+    // catches it, not waiting out a fixed interval.
+    let relic_deadline = relic_index.map(|relic_index| {
+        let deadline: RelicDeadline = Arc::new(Mutex::new(None));
+        tokio::spawn(relic_scan_loop(
+            deadline.clone(),
+            ocr.clone(),
+            relic_index,
+            wf_relic::RelicGridRegions::default_calibration(),
+            screen.clone(),
+            wf_relic::OwnedInventory::open(),
+        ));
+        deadline
+    });
+
+    // The owned-Prime-Part scan mirrors it: its own task, armed by an EE.log
+    // event via `relic_watch_loop`.
+    let inventory_deadline = part_quantities.map(|quantities| {
+        let deadline: InventoryDeadline = Arc::new(Mutex::new(None));
+        tokio::spawn(inventory_scan_loop(
+            deadline.clone(),
+            ocr.clone(),
+            quantities,
+            wf_relic::InventoryGridRegions::default_calibration(),
+            wf_relic::OwnedInventory::open(),
+        ));
+        deadline
+    });
+
+    let rewards = RewardScanner { ocr, regions: reward_regions(config), index, market, cache, mastery, vaulted };
+    tokio::spawn(relic_watch_loop(ee_log, rewards, screen, relic_deadline, inventory_deadline));
+
+    prewarm_ctx
 }
 
-/// Load the current owned-relic set from disk and warm the price cache for
-/// every tradable reward of an owned relic whose tier is in `tiers` (see
-/// [`wf_relic::active_tier_reward_names`]) — the actual pre-warm work behind
-/// the renderer loop's newly-active-tier dispatch. Spawned as its own
-/// detached task each time new tiers appear, so a slow warframe.market
-/// response never delays the next rendered frame.
 /// [`wf_relic::PriceOpts::fetch_timeout`] used for pre-warming, well past
 /// [`wf_relic::PriceOpts::default`]'s 2.5s — that default is tuned for the
 /// ~15s reward-screen selection window, but a pre-warm runs minutes ahead of
@@ -652,6 +611,12 @@ pub(crate) async fn start_relic_watch(
 /// warm cold later anyway.
 const PREWARM_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// Load the current owned-relic set from disk and warm the price cache for
+/// every tradable reward of an owned relic whose tier is in `tiers` (see
+/// [`wf_relic::active_tier_reward_names`]) — the actual pre-warm work behind
+/// the renderer loop's newly-active-tier dispatch. Spawned as its own
+/// detached task each time new tiers appear, so a slow warframe.market
+/// response never delays the next rendered frame.
 pub(crate) async fn prewarm_new_tiers(ctx: PrewarmCtx, tiers: std::collections::HashSet<String>) {
     let owned = wf_relic::OwnedInventory::open().relics().map(|s| s.value).unwrap_or_default();
     let evidence = wf_relic::owned_evidence(&owned);
@@ -677,7 +642,7 @@ const INVENTORY_SCAN_WINDOW: std::time::Duration = std::time::Duration::from_sec
 
 /// Watch the EE.log for a relic **crack** / reward-screen line, which opens a
 /// poll window scanned until the 4-choice screen resolves (publishing the
-/// ranked reward to `reward`). A **Relics inventory** open
+/// ranked reward to `screen`). A **Relics inventory** open
 /// (`RelicInventoryOpen`) instead extends `relic_deadline`, and an
 /// **Inventory/Sell** open (`InventorySellOpen`) extends `inventory_deadline`
 /// the same way — the actual owned-relic/owned-Prime-Part scanning happens in
@@ -685,50 +650,32 @@ const INVENTORY_SCAN_WINDOW: std::time::Duration = std::time::Duration::from_sec
 /// [`inventory_scan_loop`]), so a slow or expensive scan never throttles
 /// reward-screen detection (and vice versa: reward-screen debounce logic
 /// never throttles either scan).
-#[allow(clippy::too_many_arguments)]
 async fn relic_watch_loop(
     ee_log: std::path::PathBuf,
-    ocr: Arc<wf_ocr::Ocr>,
-    index: Arc<wf_relic::ItemIndex>,
-    market: MarketClient,
-    cache: Arc<wf_relic::PriceCache>,
-    mastery: Arc<wf_relic::MasterySet>,
-    vaulted: Arc<HashMap<String, bool>>,
+    rewards: RewardScanner,
     screen: SharedScreen,
-    regions: wf_relic::RewardRegions,
     relic_deadline: Option<RelicDeadline>,
     inventory_deadline: Option<InventoryDeadline>,
-) -> Result<()> {
+) {
     use std::time::{Duration, Instant};
     use wf_log::Event;
 
-    // After a crack (or a reward-screen line), poll the screen for this long.
-    // Covers the ~1min crack→screen gap, log-flush lag, and the player bringing
-    // the screen up manually (Tab / progress).
-    const POLL_WINDOW: Duration = Duration::from_secs(150);
     // Also bounds how quickly a RelicInventoryOpen line arms relic_scan_loop's
     // deadline — kept short so opening the Relics screen registers almost
     // immediately. Cheap now that a reward-screen scan attempt (when active) is
     // a single in-process OCR pass rather than a CLI subprocess (ADR-0008).
     const POLL_INTERVAL: Duration = Duration::from_millis(500);
-    // Don't re-show the same 15s screen repeatedly.
-    const SHOW_DEBOUNCE: Duration = Duration::from_secs(20);
 
     let mut tailer = wf_log::LogTailer::from_end(&ee_log);
-    let mut scan_until: Option<Instant> = None;
-    let mut window_open = false; // whether we've logged the current window
-    let mut last_shown = Instant::now() - SHOW_DEBOUNCE;
+    let mut watch = RewardWatch::default();
 
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
 
-        // Fold new log lines into the polling-window state.
         for line in tailer.poll().unwrap_or_default() {
             match wf_log::event_from_line(&line) {
                 Some(Event::RelicCrack) | Some(Event::RelicRewardScreen) => {
-                    scan_until = Some(Instant::now() + POLL_WINDOW);
-                    if !window_open {
-                        window_open = true;
+                    if watch.relic_activity(Instant::now()) {
                         tracing::info!("relic activity — watching for the reward screen");
                     }
                 }
@@ -746,75 +693,61 @@ async fn relic_watch_loop(
             }
         }
 
-        // --- Reward screen scan -------------------------------------------
-        let active = scan_until.is_some_and(|t| Instant::now() < t);
-        if !active {
-            window_open = false;
+        if !watch.should_look(Instant::now()) {
             continue;
         }
-        if last_shown.elapsed() < SHOW_DEBOUNCE {
-            continue;
-        }
+        let Some(names) = read_rewards(|| rewards.read()).await else {
+            continue; // screen not up yet (or already gone) — keep polling
+        };
+        let rows = rewards.evaluate(&names).await;
+        screen.lock().show_reward(Instant::now(), rows);
+        watch.shown(Instant::now());
+    }
+}
 
-        // Scan the screen. If the reward screen is up, ≥2 slots resolve.
-        let (ocr2, regions2) = (ocr.clone(), regions.clone());
-        let slots = match tokio::task::spawn_blocking(move || capture_and_ocr(&ocr2, &regions2)).await
-        {
-            Ok(Ok(n)) => n,
+/// Reads the reward screen and turns what it says into overlay rows.
+struct RewardScanner {
+    ocr: Arc<wf_ocr::Ocr>,
+    regions: wf_relic::RewardRegions,
+    index: Arc<wf_relic::ItemIndex>,
+    market: MarketClient,
+    cache: Arc<wf_relic::PriceCache>,
+    mastery: wf_relic::MasterySet,
+    vaulted: HashMap<String, bool>,
+}
+
+impl RewardScanner {
+    /// The reward names on screen right now, or `None` if it can't be captured.
+    async fn read(&self) -> Option<Vec<String>> {
+        let (ocr, regions) = (self.ocr.clone(), self.regions.clone());
+        match tokio::task::spawn_blocking(move || capture_and_ocr(&ocr, &regions)).await {
+            Ok(Ok(slots)) => Some(wf_relic::select_rewards(&slots, &self.index)),
             Ok(Err(e)) => {
                 tracing::warn!("reward capture failed: {e:#}");
-                continue;
+                None
             }
             Err(e) => {
                 tracing::warn!("scan task join error: {e}");
-                continue;
-            }
-        };
-        let mut names = wf_relic::select_rewards(&slots, &index);
-        if names.len() < 2 {
-            continue; // screen not up yet (or already gone) — keep polling
-        }
-
-        // The reward cards fan in with a brief entrance animation, so this first
-        // hit can catch the screen mid-render with a card's text not yet legible
-        // (see the "only detected 3 of 4 parts" report). Resample a few times
-        // over the settle window and keep whichever pass resolved the most
-        // rewards, rather than locking in an incomplete first read.
-        for _ in 0..3 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let (ocr2, regions2) = (ocr.clone(), regions.clone());
-            let Ok(Ok(slots)) =
-                tokio::task::spawn_blocking(move || capture_and_ocr(&ocr2, &regions2)).await
-            else {
-                continue;
-            };
-            let found = wf_relic::select_rewards(&slots, &index);
-            if found.len() > names.len() {
-                names = found;
+                None
             }
         }
+    }
 
-        let evals = wf_relic::evaluate_cached(
-            &names,
-            &index,
-            &market,
-            &cache,
-            wf_relic::PriceOpts::default(),
-            &vaulted,
-        )
-        .await;
-        // Re-read fresh each time: the Inventory/Sell scanner (a separate
-        // task) can update this file independently of this loop's cadence.
+    /// Price and rank `names`.
+    async fn evaluate(&self, names: &[String]) -> Vec<wf_overlay::RewardRow> {
+        let opts = wf_relic::PriceOpts::default();
+        let evals =
+            wf_relic::evaluate_cached(names, &self.index, &self.market, &self.cache, opts, &self.vaulted).await;
+        // Both re-read fresh each time: the Inventory/Sell scanner, a memory
+        // scan or `wf-browse`'s wishlist checkboxes (ADR-0004) can change them
+        // while the overlay runs.
         let owned_parts = wf_relic::OwnedInventory::open().parts();
-        // Also re-read fresh: `wf-browse`'s Mastery tab can mark/unmark a
-        // wishlist entry directly (ADR-0004) while this loop keeps running.
         let wishlist = wf_relic::wishlist::load();
-        let rows = reward_rows(&evals, &mastery, &owned_parts, &wishlist);
-        if let Some(best) = wf_relic::best_pick(&evals, &mastery) {
+        let rows = reward_rows(&evals, &self.mastery, &owned_parts, &wishlist);
+        if let Some(best) = wf_relic::best_pick(&evals, &self.mastery) {
             tracing::info!("reward screen captured — best pick = {}", rows[best].name);
         }
-        screen.lock().show_reward(Instant::now(), rows);
-        last_shown = Instant::now();
+        rows
     }
 }
 

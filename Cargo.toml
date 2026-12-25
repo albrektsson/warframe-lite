@@ -167,3 +167,6 @@ image.workspace = true
 # `demo-on`/`demo-off` handling) — both unconditional now, so this is no
 # longer feature-gated.
 time.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
