@@ -1,4 +1,4 @@
-//! Live Void Fissures from the warframestat.us API.
+//! Live Void Fissures, from the world state DE publishes for the game itself.
 //!
 //! General world state (Void Trader, open-world cycles) is out of scope — see
 //! ADR-0007. This module keeps only the Fissure feed, which is a relic feature:
@@ -6,20 +6,20 @@
 //! crackable right now.
 //!
 //! We deserialize only the subset of fields warframe-lite currently uses;
-//! serde ignores the (very large) remainder of the payload.
-//!
-//! Note: warframestat does not send pre-formatted `eta` strings on these
-//! objects — only an `expiry` timestamp — so we compute remaining time
-//! ourselves from `expiry`.
+//! serde ignores the (very large) remainder of the payload. It has codes where
+//! players know names; [`crate::nodes`] translates them.
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-const BASE: &str = "https://api.warframestat.us";
+use crate::nodes::{self, NodeNames};
+
+/// One feed for every platform.
+const URL: &str = "https://api.warframe.com/cdn/worldState.php";
 
 /// A single active Void Fissure.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fissure {
     /// Human-readable node, e.g. "Hepit (Void)".
     pub node: String,
@@ -82,8 +82,7 @@ impl FissureFilter {
 
 /// The slice of world-state warframe-lite consumes: just the live Fissures
 /// (see ADR-0007 — general world state is out of scope).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorldState {
     pub fissures: Vec<Fissure>,
 }
@@ -97,18 +96,111 @@ impl WorldState {
     }
 }
 
-/// Fetch the current world-state for `platform` (e.g. "pc").
-pub async fn fetch(client: &reqwest::Client, platform: &str) -> anyhow::Result<WorldState> {
-    let url = format!("{BASE}/{platform}?language=en");
-    tracing::debug!("GET {url}");
-    let ws = client
-        .get(&url)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<WorldState>()
-        .await?;
-    Ok(ws)
+/// Fetch the current world-state.
+pub async fn fetch(client: &reqwest::Client) -> anyhow::Result<WorldState> {
+    tracing::debug!("GET {URL}");
+    let response = client.get(URL).header("User-Agent", crate::DE_USER_AGENT).send().await?;
+    let json = response.error_for_status()?.bytes().await?;
+    // Fissures are worth showing even if we can't say where they are.
+    let names = NodeNames::load(client).await.unwrap_or_else(|e| {
+        tracing::warn!("no names for fissure locations: {e:#}");
+        NodeNames::default()
+    });
+    parse(&json, &names, OffsetDateTime::now_utc())
+}
+
+/// The fissures in DE's world state that are open at `now`.
+fn parse(json: &[u8], names: &NodeNames, now: OffsetDateTime) -> anyhow::Result<WorldState> {
+    let feed: Feed = serde_json::from_slice(json).context("parsing DE's world state")?;
+    let missions = feed.active_missions.into_iter().filter(|m| m.open.contains(now)).map(|m| Fissure {
+        node: names.name(&m.node).to_string(),
+        mission_type: nodes::mission_type(&m.mission_type),
+        tier: nodes::tier(&m.modifier).to_string(),
+        is_hard: m.hard,
+        is_storm: false,
+        expiry: m.open.expiry(),
+    });
+    let storms = feed.void_storms.into_iter().filter(|s| s.open.contains(now)).map(|s| {
+        let (node, mission_type) = nodes::railjack(&s.node).unwrap_or((&s.node, "Railjack"));
+        Fissure {
+            node: node.to_string(),
+            mission_type: mission_type.to_string(),
+            tier: nodes::tier(&s.active_mission_tier).to_string(),
+            is_hard: false,
+            is_storm: true,
+            expiry: s.open.expiry(),
+        }
+    });
+    Ok(WorldState { fissures: missions.chain(storms).collect() })
+}
+
+/// The part of DE's world state we read. `active_missions` must be there: if DE
+/// ever renames it, that's an error, not a world without fissures.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Feed {
+    active_missions: Vec<ActiveMission>,
+    #[serde(default)]
+    void_storms: Vec<VoidStorm>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ActiveMission {
+    node: String,
+    mission_type: String,
+    /// The relic tier.
+    modifier: String,
+    /// Steel Path. Left out otherwise.
+    #[serde(default)]
+    hard: bool,
+    #[serde(flatten)]
+    open: Open,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct VoidStorm {
+    node: String,
+    active_mission_tier: String,
+    #[serde(flatten)]
+    open: Open,
+}
+
+/// When a fissure is open. The next ones are listed before they start.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Open {
+    #[serde(deserialize_with = "mongo_date")]
+    activation: OffsetDateTime,
+    #[serde(deserialize_with = "mongo_date")]
+    expiry: OffsetDateTime,
+}
+
+impl Open {
+    fn contains(&self, now: OffsetDateTime) -> bool {
+        self.activation <= now && now < self.expiry
+    }
+
+    fn expiry(&self) -> String {
+        self.expiry.format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
+    }
+}
+
+/// `{"$date":{"$numberLong":"<milliseconds since 1970>"}}`
+fn mongo_date<'de, D: serde::Deserializer<'de>>(date: D) -> Result<OffsetDateTime, D::Error> {
+    #[derive(Deserialize)]
+    struct Date {
+        #[serde(rename = "$date")]
+        date: Long,
+    }
+    #[derive(Deserialize)]
+    struct Long {
+        #[serde(rename = "$numberLong")]
+        millis: String,
+    }
+    let millis: i64 = Date::deserialize(date)?.date.millis.parse().map_err(serde::de::Error::custom)?;
+    OffsetDateTime::from_unix_timestamp(millis / 1000).map_err(serde::de::Error::custom)
 }
 
 /// Parse an RFC3339 timestamp, returning `None` on failure or empty input.
@@ -174,6 +266,52 @@ mod tests {
     fn empty_timestamp_is_not_expired_and_has_blank_eta() {
         assert!(!is_expired(""));
         assert_eq!(format_eta(""), "");
+    }
+
+    /// Shaped like the live feed on 2026-12-25.
+    #[test]
+    fn reads_the_open_fissures_from_the_feed() {
+        let open = |from: u32, to: u32| {
+            format!(
+                r#""Activation":{{"$date":{{"$numberLong":"{from}000"}}}},"Expiry":{{"$date":{{"$numberLong":"{to}000"}}}}"#
+            )
+        };
+        let (now_open, over, later) = (open(1000, 3000), open(1000, 2000), open(2500, 3000));
+        let mission = |node: &str, more: &str, open: &str| {
+            format!(r#"{{"_id":{{"$oid":"x"}},"Region":6,"Seed":1,{open},"Node":"{node}","MissionType":"MT_TERRITORY","Modifier":"VoidT2"{more}}}"#)
+        };
+        let json = format!(
+            r#"{{"WorldSeed":"x","ActiveMissions":[{},{},{},{}],"VoidStorms":[{{"_id":{{"$oid":"x"}},"Node":"CrewBattleNode535",{now_open},"ActiveMissionTier":"VoidT4"}}]}}"#,
+            mission("SolNode18", r#","Hard":true"#, &now_open),
+            mission("SolNode25", "", &now_open),
+            mission("SolNode25", "", &over),
+            mission("SolNode25", "", &later),
+        );
+        let now = OffsetDateTime::from_unix_timestamp(2000).unwrap();
+        let world = parse(json.as_bytes(), &NodeNames::default(), now).unwrap();
+        let expected = |node: &str, mission_type: &str, tier: &str, is_hard, is_storm| Fissure {
+            node: node.into(),
+            mission_type: mission_type.into(),
+            tier: tier.into(),
+            is_hard,
+            is_storm,
+            expiry: "1970-01-01T00:50:00Z".into(),
+        };
+        assert_eq!(
+            world.fissures,
+            [
+                expected("SolNode18", "Interception", "Meso", true, false),
+                expected("SolNode25", "Interception", "Meso", false, false),
+                expected("Vand Cluster (Saturn)", "Skirmish", "Axi", false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_feed_without_fissure_data_is_an_error() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        assert!(parse(br#"{"WorldSeed":"x"}"#, &NodeNames::default(), now).is_err());
+        assert!(parse(br#"{"ActiveMissions":[]}"#, &NodeNames::default(), now).unwrap().fissures.is_empty());
     }
 
     fn fissure(tier: &str, mission_type: &str, is_hard: bool, is_storm: bool) -> Fissure {

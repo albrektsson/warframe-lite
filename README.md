@@ -67,8 +67,9 @@ The code is in [`process.rs`](crates/wf-mem/src/process.rs) (reading memory) and
 
 | Server | Run by | Used for |
 |---|---|---|
-| `api.warframe.com`, `mobile.warframe.com` | Digital Extremes | Scan Memory, Detect account id, and mastery if the server below fails |
-| `api.warframestat.us` | Community (WFCD) | Fissures, riven statistics, and mastery (sends your account id) |
+| `api.warframe.com`, `mobile.warframe.com` | Digital Extremes | Fissures, Scan Memory, Detect account id, and mastery |
+| `origin.warframe.com`, `content.warframe.com` | Digital Extremes | Names of fissure locations |
+| `api.warframestat.us` | Community (WFCD) | Riven statistics |
 | `api.warframe.market` | warframe.market | Prices |
 | `raw.githubusercontent.com` | Community (WFCD), on GitHub | Item and relic data |
 

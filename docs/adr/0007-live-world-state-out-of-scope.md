@@ -52,3 +52,16 @@ from the world-state API, not general world state.
 - This is a scope decision, not a reversal of the observe-only rule
   ([ADR-0001](0001-observe-only-never-touch-game-process.md)); the retained
   fissure feed is still a one-directional read of a public API.
+
+## Revision: Fissures come from DE directly
+
+`warframestat.us` lost its copy of the world state on 2026-12-25, while the one
+DE publishes at `api.warframe.com/cdn/worldState.php` kept working. Fissures are
+now read from DE's and nowhere else: an official source is preferred whenever
+there is one, and as the only one rather than ahead of a fallback.
+
+DE's feed has codes for places and missions. Star chart names come from DE's
+Public Export. It leaves out Railjack nodes, where Void Storms are, so those and
+the mission type names are listed in `wf-data`'s `nodes.rs`. A code without a
+name is shown as it is. The `platform` setting is gone, as DE has one feed for
+all platforms.

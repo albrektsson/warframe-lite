@@ -10,7 +10,7 @@ use crate::*;
 /// once at launch. Matches the overlay's default
 /// `fissure_refresh_secs` (issue #100) — Fissures change on the order of
 /// minutes in-game, so the old fixed 15s bought no real freshness, just
-/// extra load on warframestat.us.
+/// extra load on DE's server.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Ceiling on the poll loop's failure backoff (see [`wf_data::poll::backoff_interval`]),
@@ -19,7 +19,7 @@ pub(crate) const POLL_RETRY_CAP: Duration = Duration::from_secs(600);
 
 /// Jitter fraction applied to the poll interval (issue #100), so relaunch
 /// clustering across independent installs doesn't line up into a
-/// synchronized burst against warframestat.us.
+/// synchronized burst against DE's server.
 pub(crate) const POLL_JITTER: f64 = 0.2;
 
 /// Ceiling on the one-time random delay before `load_data`'s first network
@@ -314,7 +314,6 @@ pub(crate) async fn load_and_poll(
         account,
         relic_prices,
         set_prices,
-        platform: config.platform,
         scan_notify,
         scan_progress,
     })
@@ -333,7 +332,6 @@ pub(crate) struct PollArgs {
     pub(crate) account: tokio::sync::watch::Receiver<Option<String>>,
     pub(crate) relic_prices: LazyPrices,
     pub(crate) set_prices: LazyPrices,
-    pub(crate) platform: String,
     /// Signaled by [`BrowseApp::spawn_scan`] once a Scan Memory run has
     /// written fresh `owned-relics.json`/`owned-prime-parts.json`/
     /// `rivens.json` — wakes the loop below immediately instead of leaving
@@ -358,13 +356,12 @@ pub(crate) async fn poll(args: PollArgs) {
         mut account,
         relic_prices,
         set_prices,
-        platform,
         scan_notify,
         scan_progress,
     } = args;
     let client = wf_data::http_client();
     // Consecutive world-state fetch failures — backs off the poll cadence
-    // instead of hammering a struggling warframestat.us at a fixed interval
+    // instead of hammering a struggling server at a fixed interval
     // forever (issue #100; mirrors the overlay's own worldstate refresh loop
     // in `src/overlay.rs`).
     let mut consecutive_failures: u32 = 0;
@@ -387,7 +384,7 @@ pub(crate) async fn poll(args: PollArgs) {
         }
         let inventory = OwnedInventory::open();
         let (owned, owned_parts, owned_rivens) = (inventory.relics(), inventory.parts(), inventory.rivens());
-        let active_tiers = match wf_data::worldstate::fetch(&client, &platform).await {
+        let active_tiers = match wf_data::worldstate::fetch(&client).await {
             Ok(ws) => {
                 consecutive_failures = 0;
                 ws.active_fissure_tiers()
@@ -459,7 +456,7 @@ pub(crate) fn startup_progress() -> Progress {
             ("Prime Part build quantities", "local cache (weekly), else WFCD on raw.githubusercontent.com"),
             ("Mastery for your account", "local cache (daily), else DE's profile API (api.warframe.com)"),
             ("Your owned relics, parts & rivens", "local files in ~/.cache/warframe-lite (from scans)"),
-            ("Active fissures", "api.warframestat.us"),
+            ("Active fissures", "DE's world state (api.warframe.com)"),
             ("Item catalogue", "local cache (weekly), else api.warframe.market"),
             ("Riven weapon list", "local cache (weekly), else api.warframe.market"),
         ],
@@ -600,7 +597,7 @@ pub(crate) async fn load_data(
     );
 
     progress.start(st::FISSURES);
-    let active_tiers = match wf_data::worldstate::fetch(&client, &config.platform).await {
+    let active_tiers = match wf_data::worldstate::fetch(&client).await {
         Ok(ws) => {
             let tiers = ws.active_fissure_tiers();
             progress.done(st::FISSURES, format!("{} relic tiers active", tiers.len()));

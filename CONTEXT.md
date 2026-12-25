@@ -19,7 +19,7 @@ Void Fissures are the one live feed retained, because they are a relic feature.
 **Fissure**:
 A timed Void mission that lets a player crack Relics for rewards. Comes in
 three tiers, sorted normal → Steel Path → Storm. The live set of active
-Fissures is the one game-wide feed still polled from `warframestat.us` — kept
+Fissures is the one game-wide feed still polled, from DE's own world state — kept
 because it is a relic feature (the Mastery plan uses it to flag which relic
 tiers are runnable right now), unlike the general world state that is now out
 of scope (see [ADR-0007](docs/adr/0007-live-world-state-out-of-scope.md)).
@@ -262,10 +262,9 @@ performs itself — see
 
 **World state** (out of scope):
 The set of live, game-wide timers and statuses beyond Fissures — historically
-the Void Trader and the Cetus/Vallis/Cambion cycles, polled from
-`warframestat.us`. As of [ADR-0007](docs/adr/0007-live-world-state-out-of-scope.md)
+the Void Trader and the Cetus/Vallis/Cambion cycles. As of [ADR-0007](docs/adr/0007-live-world-state-out-of-scope.md)
 the project is scoped to relics/equipment/mastery, and this general world state
-is out of scope. Live **Fissures** are the one `warframestat.us` feed retained
+is out of scope. Live **Fissures** are the one part of it retained
 (defined above under _Fissures & rewards_), because they are a relic feature.
 
 **Void Trader** (out of scope):

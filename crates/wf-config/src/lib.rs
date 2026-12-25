@@ -24,8 +24,6 @@ const EE_LOG_REL: &str =
 pub struct Config {
     /// Path to Warframe's `EE.log`. `None` means "auto-detect at runtime".
     pub ee_log_path: Option<PathBuf>,
-    /// Which platform to query live Fissures for (pc, ps4, xb1, swi, mob).
-    pub platform: String,
     /// Warframe.market platform (pc, ps4, xbox, switch).
     pub market_platform: String,
     /// How often to refresh the live Fissure list, in seconds.
@@ -100,7 +98,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             ee_log_path: None,
-            platform: "pc".to_string(),
             market_platform: "pc".to_string(),
             fissure_refresh_secs: 60,
             account_id: None,
@@ -304,7 +301,7 @@ mod tests {
         let cfg = Config::default();
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.platform, cfg.platform);
+        assert_eq!(back.market_platform, cfg.market_platform);
         assert_eq!(back.fissure_refresh_secs, cfg.fissure_refresh_secs);
     }
 

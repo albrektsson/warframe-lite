@@ -11,33 +11,12 @@
 //! weapons `1000·r²/2 = 450,000`; Warframes/companions/archwing `2×` that
 //! `= 900,000`. Verified against a real high-MR profile.
 //!
-//! [`fetch`] tries WFCD's `warframestat.us` proxy first (see
-//! [`fetch_via_wfcd`]) and only falls back to calling DE directly ([`fetch_de`])
-//! if that fails — this app's worldstate poller already depends on the same
-//! `warframestat.us` domain, so it's not a new trust boundary, and it means
-//! most installs never talk to `api.warframe.com` directly at all: DE
-//! rate-limiting or blocking one client's fingerprint doesn't take out every
-//! warframe-lite install simultaneously the way it would if all of them hit
-//! DE directly (2026-08-17, prompted by DE's endpoint going blanket-403 for
-//! every `playerId` including bogus ones, independent of User-Agent).
-//! `warframestat.us` is itself a live, uncached pass-through to the same DE
-//! endpoint (confirmed against `WFCD/warframe-status`'s `ProfileService`
-//! source) — so it can't outlast a real DE-side outage, hence the DE-direct
-//! fallback rather than relying on it alone.
+//! This is DE's own endpoint and the only source. A copy proxied by
+//! `warframestat.us` used to be tried first, but it can't outlast an outage of
+//! DE's, and it got to see every player's account id. When DE doesn't answer,
+//! [`load`] keeps using the last profile it got.
 //!
-//! [`fetch_de`] sends [`wf_data::DE_USER_AGENT`] rather than this app's own
-//! honest `warframe-lite/<version>` UA (see [`wf_data::http_client`]'s
-//! default). Issue #100 (2026-08-16) originally switched this *to* the
-//! honest UA, after finding a spoofed `Mozilla/5.0` and the honest UA get
-//! byte-identical `409 Conflict` responses against a bogus `playerId` — but
-//! that only checked this one endpoint's immediate response, not whatever
-//! DE's edge does with the UA afterward. Reversed back to a spoofed UA once
-//! we found two community tools that have called this same DE domain for
-//! years without issue — WFHelper's `apiHelperRunner.ts` and the
-//! `calamity-inc/Soup` library behind `Sainan/warframe-api-helper` — both
-//! independently choosing a browser-style UA specifically for DE's
-//! endpoints (never their own honest name there), the opposite of what
-//! issue #100 concluded. See [`wf_data::DE_USER_AGENT`]'s docs.
+//! Requests send [`wf_data::DE_USER_AGENT`]; see there for why.
 
 use std::collections::HashSet;
 
@@ -47,12 +26,8 @@ use serde::Deserialize;
 use crate::part_quantities::PartQuantities;
 use crate::prime_part::built_name;
 
-/// PC profile endpoint (public, no auth), called directly by [`fetch_de`].
-const PC_ENDPOINT: &str = "https://api.warframe.com/cdn/getProfileViewingData.php";
-
-/// WFCD's community-run proxy, tried first by [`fetch`] — see the module
-/// docs for why.
-const WFCD_XP_ENDPOINT: &str = "https://api.warframestat.us/profile";
+/// Profile endpoint (public, no auth).
+const ENDPOINT: &str = "https://api.warframe.com/cdn/getProfileViewingData.php";
 
 const WEAPON_CAP: u64 = 450_000;
 const FRAME_CAP: u64 = 900_000;
@@ -158,71 +133,11 @@ pub async fn fetch(
     Ok(MasterySet::new(fetch_paths(client, account_id).await?, catalogue))
 }
 
-/// Fetch the mastered item paths of `account_id` (24-hex) on PC. Tries
-/// [`fetch_via_wfcd`] first, falling back to [`fetch_de`] — see the module
-/// docs for why.
+/// Fetch the mastered item paths of `account_id` (24-hex).
 async fn fetch_paths(client: &reqwest::Client, account_id: &str) -> anyhow::Result<Vec<String>> {
-    match fetch_via_wfcd(client, account_id).await {
-        Ok(paths) => Ok(paths),
-        Err(e) => {
-            tracing::debug!("warframestat.us xpInfo fetch failed ({e:#}); falling back to DE directly");
-            fetch_de(client, account_id).await
-        }
-    }
-}
-
-/// Fetch XP info through WFCD's `warframestat.us` proxy. Response shape is
-/// WFCD's own parsed `XpInfo[]` (`{uniqueName, xp}` per entry, source:
-/// `WFCD/profile-parser`'s `XpInfo.ts`) — distinct from [`fetch_de`]'s raw
-/// nested `Results[0].LoadOutInventory.XPInfo` shape, since WFCD's service
-/// already unwraps and flattens it server-side.
-async fn fetch_via_wfcd(client: &reqwest::Client, account_id: &str) -> anyhow::Result<Vec<String>> {
-    let url = format!("{WFCD_XP_ENDPOINT}/{account_id}/xpInfo");
-    tracing::debug!("GET {url}");
-    let entries = client
-        .get(&url)
-        .send()
-        .await?
-        .error_for_status()
-        .context("warframestat.us xpInfo request failed")?
-        .json::<Vec<WfcdXpEntry>>()
-        .await
-        .context("parsing warframestat.us xpInfo JSON")?;
-    let paths = mastered_paths(entries.into_iter().map(|e| (e.unique_name, e.xp)));
-    tracing::info!("mastery: {} mastered items for {account_id} (via warframestat.us)", paths.len());
-    Ok(paths)
-}
-
-/// Fetch the mastered item paths of `account_id` straight from DE's own
-/// endpoint, bypassing WFCD's proxy — [`fetch`]'s fallback, and also used
-/// directly by anything that wants DE as the primary source.
-async fn fetch_de(client: &reqwest::Client, account_id: &str) -> anyhow::Result<Vec<String>> {
-    let url = format!("{PC_ENDPOINT}?playerId={account_id}");
-    tracing::debug!("GET {url}");
-    let body = client
-        .get(&url)
-        .header("User-Agent", wf_data::DE_USER_AGENT)
-        .send()
-        .await?
-        .error_for_status()
-        .context("profile request failed (is the account id correct?)")?
-        .json::<ProfileResponse>()
-        .await
-        .context("parsing profile JSON")?;
-
-    let result = body
-        .results
-        .into_iter()
-        .next()
-        .context("profile response had no Results")?;
-    let paths = mastered_paths(
-        result
-            .loadout
-            .xp_info
-            .into_iter()
-            .map(|e| (e.item_type, e.xp)),
-    );
-    tracing::info!("mastery: {} mastered items for {account_id} (via DE directly)", paths.len());
+    let profile = fetch_profile(client, account_id).await?.context("profile response had no Results")?;
+    let paths = mastered_paths(profile.loadout.xp_info.into_iter().map(|e| (e.item_type, e.xp)));
+    tracing::info!("mastery: {} mastered items for {account_id}", paths.len());
     Ok(paths)
 }
 
@@ -233,24 +148,24 @@ pub async fn fetch_display_name(
     client: &reqwest::Client,
     account_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    let url = format!("{PC_ENDPOINT}?playerId={account_id}");
-    let body = client
-        .get(&url)
+    let profile = fetch_profile(client, account_id).await?;
+    Ok(profile.map(|p| p.display_name).filter(|n| !n.is_empty()))
+}
+
+/// Fetch the public profile of `account_id`; `None` if there is none.
+async fn fetch_profile(client: &reqwest::Client, account_id: &str) -> anyhow::Result<Option<ProfileResult>> {
+    tracing::debug!("GET {ENDPOINT}?playerId={account_id}");
+    let response = client
+        .get(format!("{ENDPOINT}?playerId={account_id}"))
         .header("User-Agent", wf_data::DE_USER_AGENT)
         .send()
         .await?
         .error_for_status()
-        .context("profile request failed")?
+        .context("profile request failed (is the account id correct?)")?
         .json::<ProfileResponse>()
         .await
         .context("parsing profile JSON")?;
-    let name = body
-        .results
-        .into_iter()
-        .next()
-        .map(|r| r.display_name)
-        .filter(|n| !n.is_empty());
-    Ok(name)
+    Ok(response.results.into_iter().next())
 }
 
 /// Base cooldown before retrying a failed profile fetch, doubling per
@@ -409,16 +324,6 @@ struct XpEntry {
     #[serde(rename = "ItemType")]
     item_type: String,
     #[serde(rename = "XP", default)]
-    xp: u64,
-}
-
-/// One entry of WFCD's `warframestat.us` `xpInfo` response — see
-/// [`fetch_via_wfcd`]'s docs for why this differs from [`XpEntry`].
-#[derive(Deserialize)]
-struct WfcdXpEntry {
-    #[serde(rename = "uniqueName")]
-    unique_name: String,
-    #[serde(default)]
     xp: u64,
 }
 

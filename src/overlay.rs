@@ -25,14 +25,14 @@ const OVERLAY_H: u32 = 340;
 const WINDOW_WAIT: Duration = Duration::from_secs(30);
 
 /// Ceiling on the worldstate-refresh backoff (see [`wf_data::poll::backoff_interval`])
-/// — long enough to stop hammering a struggling warframestat.us, short enough
+/// — long enough to stop hammering a struggling server, short enough
 /// that fissures come back within a reasonable window once it recovers.
 const WORLDSTATE_RETRY_CAP: Duration = Duration::from_secs(600);
 
 /// How much jitter (as a fraction of the interval) to apply to worldstate
 /// refresh timing, so relaunch clustering and update-triggered cache
 /// invalidation across independent installs don't line up into synchronized
-/// bursts against warframestat.us (issue #100).
+/// bursts against DE's server (issue #100).
 const WORLDSTATE_JITTER: f64 = 0.2;
 
 /// Ceiling on the one-time random delay before the overlay's first network
@@ -58,7 +58,6 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
 
     let font = wf_overlay::load_font()?;
     let client = http_client();
-    let platform = config.platform.clone();
     let refresh = Duration::from_secs(config.fissure_refresh_secs.max(15));
     let screen = SharedScreen::new(Screen::new((&config.overlay).into()));
 
@@ -90,13 +89,13 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
     // placement wait further below (`WINDOW_WAIT`, up to 30s).
     tokio::time::sleep(wf_data::poll::startup_delay(STARTUP_JITTER_MAX)).await;
 
-    // A failed initial fetch (warframestat.us down/erroring right at launch —
+    // A failed initial fetch (DE's server down/erroring right at launch —
     // see issue #40) must never take the overlay down with it: start with an
     // empty world-state and let the refresh loop below fill it in once the API
     // recovers, backing off its retry cadence the same way it would for any
     // later failure (`consecutive_failures` seeds at 1 here, not 0).
     let mut consecutive_failures: u32 = 0;
-    match worldstate::fetch(&client, &platform).await {
+    match worldstate::fetch(&client).await {
         Ok(ws) => screen.lock().set_world(Some(ws)),
         Err(e) => {
             tracing::warn!("initial worldstate fetch failed: {e:#} — starting with empty fissures");
@@ -131,7 +130,7 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
     // Renderer: rebuild the frame each second (ETAs tick, reward panel expires,
     // visibility may have toggled) and push it to the layer surface. Also
     // drives fissure-start price pre-warming off this same worldstate refresh
-    // (see `prewarm_ctx`) rather than polling warframestat.us a second time.
+    // (see `prewarm_ctx`) rather than polling the world state a second time.
     {
         let client = client.clone();
         let screen = screen.clone();
@@ -150,7 +149,7 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
                     WORLDSTATE_JITTER,
                 );
                 if last_fetch.elapsed() >= interval {
-                    match worldstate::fetch(&client, &platform).await {
+                    match worldstate::fetch(&client).await {
                         Ok(fresh) => {
                             consecutive_failures = 0;
                             if let Some(ctx) = &prewarm_ctx {
@@ -428,7 +427,7 @@ async fn wait_for_window(timeout: Duration) -> Option<(i32, i32, u32, u32)> {
 pub(crate) async fn overlay_png(config: &Config, out: Option<String>) -> Result<()> {
     let out = out.unwrap_or_else(|| "overlay.png".to_string());
     println!("\n== Rendering overlay panel ==");
-    let ws = worldstate::fetch(&http_client(), &config.platform).await?;
+    let ws = worldstate::fetch(&http_client()).await?;
     let font = wf_overlay::load_font()?;
     let canvas = wf_overlay::render_panel(&ws, &font, &config.overlay.fissure_filter, false);
     let img = image::RgbaImage::from_raw(canvas.width, canvas.height, canvas.buf)

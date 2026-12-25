@@ -123,8 +123,8 @@ async fn main() -> Result<()> {
     let client = http_client();
 
     // --- Live Fissures ----------------------------------------------------
-    println!("\n== Fissures ({}) ==", config.platform);
-    match worldstate::fetch(&client, &config.platform).await {
+    println!("\n== Fissures ==");
+    match worldstate::fetch(&client).await {
         Ok(ws) => print_fissures(&ws),
         Err(e) => println!("  fissure fetch failed: {e:#}"),
     }

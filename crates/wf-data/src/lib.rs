@@ -1,7 +1,6 @@
 //! External data sources for warframe-lite.
 //!
-//! * [`worldstate`] — live game state (fissures, Void Trader, cycles) from the
-//!   community [warframestat.us](https://docs.warframestat.us/) API.
+//! * [`worldstate`] — live Void Fissures from DE's own world state.
 //! * [`market`] — trade prices from [warframe.market](https://warframe.market).
 //!
 //! Both are read-only public HTTP APIs, so nothing here requires an account or
@@ -9,6 +8,7 @@
 
 pub mod items;
 pub mod market;
+mod nodes;
 pub mod poll;
 pub mod polarity;
 pub mod rate_limit;

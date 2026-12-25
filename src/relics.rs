@@ -259,7 +259,7 @@ pub(crate) async fn mastery_plan_cmd(config: &Config) -> Result<()> {
 
     // Cross-reference against currently active fissures so the breakdown can
     // flag which relics are actionable right now.
-    let active_tiers: std::collections::HashSet<String> = worldstate::fetch(&client, &config.platform)
+    let active_tiers: std::collections::HashSet<String> = worldstate::fetch(&client)
         .await
         .map(|ws| ws.active_fissure_tiers())
         .unwrap_or_default();

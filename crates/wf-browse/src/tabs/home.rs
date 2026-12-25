@@ -3,13 +3,10 @@
 use crate::*;
 
 /// Standard Warframe mission types, offered by the fissure-filter's
-/// mission-type checkboxes. The live API's `mission_type` field is
-/// free-form text, so this is a curated (not authoritative) list — the
-/// values here must match the API's own spelling exactly, since
-/// `FissureFilter::matches` compares by plain string equality. `warframestat.us`
-/// sends `"Extermination"` (confirmed against the live API, 2026-08-14), not
-/// the in-game menu's "Exterminate" — using the latter here silently
-/// excluded every Exterminate fissure from the panel, filter checked or not.
+/// mission-type checkboxes. A curated, not complete, list. The values must be
+/// spelled exactly as `wf_data` names mission types, since
+/// `FissureFilter::matches` compares by plain string equality: "Extermination",
+/// not the in-game menu's "Exterminate".
 pub(crate) const MISSION_TYPES: [&str; 13] = [
     "Assassination",
     "Capture",
@@ -133,7 +130,7 @@ pub(crate) fn scan_progress_steps() -> Progress {
             ("Decode & save rivens", "riven catalogue: local cache, else WFCD on raw.githubusercontent.com"),
             ("Decode & save owned relics", "relic names: local cache, else WFCD on raw.githubusercontent.com"),
             ("Decode & save Prime Parts", "part quantities: local cache, else WFCD on raw.githubusercontent.com"),
-            ("Refresh tabs", "re-read local files + fissures from api.warframestat.us"),
+            ("Refresh tabs", "re-read local files + fissures from DE's world state (api.warframe.com)"),
         ],
     )
 }
