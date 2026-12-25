@@ -2,51 +2,24 @@
 
 [![CI](https://github.com/albrektsson/warframe-lite/actions/workflows/ci.yml/badge.svg)](https://github.com/albrektsson/warframe-lite/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/albrektsson/warframe-lite/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/albrektsson/warframe-lite/actions/workflows/github-code-scanning/codeql)
-[![Dependabot Updates](https://github.com/albrektsson/warframe-lite/actions/workflows/dependabot/dependabot-updates/badge.svg)](https://github.com/albrektsson/warframe-lite/actions/workflows/dependabot/dependabot-updates)
 
-> **Disclaimer:** built with AI assistance. Run it at your own risk — it
-> only reads `EE.log` and only reads game memory, never writes to either.
-> See [docs/research/memory-reading-ban-risk-and-prior-art.md](docs/research/memory-reading-ban-risk-and-prior-art.md)
-> for the detail. 
->
-> **Network:** contacts `api.warframe.market`,
-> `api.warframestat.us`, `raw.githubusercontent.com`, and
-> `api.warframe.com`/`mobile.warframe.com` — nothing else.
+A Linux-native companion for [Warframe](https://www.warframe.com/), without
+Overwolf. Built for KDE Plasma (Wayland) with the game running under Steam Proton.
 
-A standalone, **Linux-native** companion for [Warframe](https://www.warframe.com/) —
-a light alternative to [AlecaFrame](https://alecaframe.com/) that runs **without
-Overwolf**. Built for KDE Plasma (Wayland) with the game under Steam Proton, in Rust.
-
-It shows a click-through overlay on top of the game with:
-
-- **Live Void Fissures** — sorted normal → Steel Path → Storm, with ETAs that
-  tick down each second, filterable by relic tier, mission type, and kind
-  (Steel Path/Void Storm) so the panel only shows what you're farming for.
-- **An automatic relic reward picker** — when a Void Fissure reward screen
-  appears, the overlay shows the 2–4 rewards ranked by live warframe.market
-  plat price, with the best pick highlighted and a mastery emblem in front of
-  primes you have already **mastered**. No keypress needed.
-- **An owned-relic mastery guide** — open the in-game **Void Relics** screen and
-  the overlay automatically scans your relics as you scroll, then shows which of
-  the ones you own can still drop a prime you **haven't mastered**, ranked by
-  relic price.
-- **A mastery planner** — flips the view around: for every prime you haven't
-  mastered, which of your owned relics (and how many) can still drop it, so you
-  know which fissure tier is worth farming next. The scanned owned-relic set is
-  saved to disk, so this works any time — no need to have the Relics screen open.
+- **Reward picker:** ranks the relic rewards on screen by live platinum price and
+  marks the Primes you have already mastered.
+- **Void Fissures:** a live, filterable list on top of the game.
+- **Your collection:** which of your relics still drop something you need, and what
+  your relics, Prime Parts and rivens are worth.
 
 <p align="center">
   <img src="docs/img/overlay-fissures.png" alt="Live Void Fissures overlay panel" width="49%">
   <img src="docs/img/overlay-relic-picker.png" alt="Relic reward picker overlay panel" width="49%">
 </p>
 
-## Install & run
+## Install
 
-warframe-lite is a single self-contained binary (`wf-lite`) — clone and build
-from source (no prebuilt releases pre-1.0). The relic OCR reward picker is
-part of the default build, so building needs `tesseract-devel`/
-`leptonica-devel`/`clang`; see [docs/ocr.md](docs/ocr.md) for per-distro
-package names.
+Install the [build dependencies](docs/ocr.md#building), then:
 
 ```
 git clone https://github.com/albrektsson/warframe-lite.git
@@ -54,103 +27,69 @@ cd warframe-lite
 packaging/install.sh
 ```
 
-That builds a release binary, installs it to `~/.local/bin/wf-lite`, and
-adds a **warframe-lite** entry with an icon to your application menu. Re-run
-it after pulling changes to update; `packaging/install.sh --uninstall` removes
-it again. (Manual equivalent: `cargo build --release` then
-`install -Dm755 target/release/wf-lite ~/.local/bin/wf-lite`.)
+Start `wf-lite` from your application menu or a terminal. It sits in the tray and
+shows the overlay when the game starts. To update, pull and run the script again;
+`--uninstall` removes it.
 
-Run it:
+## How it reads your inventory
 
-```
-wf-lite
-```
+By default it only reads the game's log file (`EE.log`) and what is on your
+screen. It learns what you own as you scroll through your relics or Prime Parts.
 
-It sits in the tray, waits for Warframe to start, and auto-starts the
-overlay when the game window appears (stopping it when the game closes).
+**Scan Memory** is optional and gets everything at once. When you click it:
 
-For running without the tray, a desktop launcher, mastery badges, mem-scan,
-hotkey binding, and full configuration options, see
-[docs/advanced-setup.md](docs/advanced-setup.md).
+1. It searches the running game's memory for your account id and the session token
+   the game got when you logged in. It never writes to the game's memory.
+2. It sends those two to Digital Extremes' own server, `api.warframe.com`, and gets
+   your inventory back. If that fails, it tries their `mobile.warframe.com`.
+3. It saves your relics, Prime Parts and rivens on your computer, and forgets the
+   token.
 
-## Commands
+What that means for you:
 
-Every subcommand below runs inside this same `wf-lite` binary and process
-(or a self-re-exec of it, for the overlay/mem-scan's crash isolation) —
-there's nothing separate to install or keep alongside it:
+- **It only happens when you ask.** There is no background scan, and at most one
+  inventory request every 30 minutes.
+- **The token goes only to Digital Extremes**, over HTTPS. It is never saved or
+  shown. Your password is never involved.
+- **It is not an approved API.** The server is official, but this use of it is not
+  documented or endorsed, and the request identifies itself as a web browser. We
+  found [no evidence of bans](docs/research/memory-reading-ban-risk-and-prior-art.md)
+  for tools that only read, but nobody can promise there is no risk.
 
-```
-wf-lite                    # (no command) show this list of commands
-wf-lite status             # live Void Fissures
-wf-lite <market_slug>      # price an item, e.g. `wf-lite mirage_prime_set`
-wf-lite relics <codes…>    # owned-relic guide: unmastered rewards + prices
-wf-lite mastery-plan       # unmastered primes + which owned relics drop them
-wf-lite tray               # tray companion: waits for the game, runs the overlay
-wf-lite overlay            # show the live overlay (live fissures + relic picker)
-wf-lite browse             # open the mastery/relic browser (Home/Mastery/Relics/Sell/Settings)
-wf-lite settings           # alias for `browse` — Settings is a tab there, not its own window
-wf-lite toggle             # show/hide a running overlay (also: show / hide)
-wf-lite copy               # copy the current best-pick reward (name + plat) to the clipboard
-wf-lite capture [out.png]  # capture the Warframe window to a PNG
-wf-lite relic [names…]     # evaluate reward names → matched item + plat
-wf-lite relic-scan         # capture the reward screen, OCR the names, rank them — see docs/ocr.md
-wf-lite detect-account     # auto-detect your account id from EE.log, else game memory (verified)
-wf-lite set-account <id>   # save your account id for mastery lookup
-wf-lite mastery [id]       # report your mastered-item count
-wf-lite logstats           # parse whole EE.log history, report coverage/events
-wf-lite logwatch           # follow EE.log live, print recognized events
-wf-lite mem-scan           # read live Foundry/relic/equipment state — see docs/mem-scan.md
-```
+**Detect account id** looks in the log first. If the id isn't there, it reads it from
+memory the same way, but drops the token without using it.
 
-## When we scan game memory
+Linux may block memory reading until you [allow it](docs/mem-scan.md#cap_sys_ptrace).
+The code is in [`process.rs`](crates/wf-mem/src/process.rs) (reading memory) and
+[`inventory.rs`](crates/wf-mem/src/inventory.rs) (the request).
 
-Memory is only ever read when you explicitly trigger it — never in the
-background, never on a timer, never as part of the overlay's normal
-operation. The three equivalent entry points are `wf-lite mem-scan` on the
-command line, the **Scan Memory** button on `wf-lite browse`'s Home tab, and
-the matching item in `wf-tray`'s right-click menu. Each click or invocation
-*is* the consent; there's no separate confirmation prompt. See
-[docs/mem-scan.md](docs/mem-scan.md) for what gets read and why.
+## What it connects to
 
-If you never run a memory scan, owned-relic and owned-Prime-Part tracking
-still works — it falls back to OCR, reading the screen pixels instead. That
-only picks up what you actually show it, though: open the in-game **Void
-Relics** screen (or **Inventory → Sell**) and scroll through it while the
-overlay is running, and it scans each grid page as it passes. Memory scans
-are exact; OCR scans are a frame-agreement estimate, and the app tracks
-which source last wrote each count.
+| Server | Run by | Used for |
+|---|---|---|
+| `api.warframe.com`, `mobile.warframe.com` | Digital Extremes | Scan Memory, Detect account id, and mastery if the server below fails |
+| `api.warframestat.us` | Community (WFCD) | Fissures, riven statistics, and mastery (sends your account id) |
+| `api.warframe.market` | warframe.market | Prices |
+| `raw.githubusercontent.com` | Community (WFCD), on GitHub | Item and relic data |
 
-## Build
+Nothing is sent to this project. Mastery is only looked up once you have set an
+account id. Detect account id checks the ids it finds against Digital Extremes'
+public player profiles.
 
-```
-cargo build --release
-cargo test
-```
+## More
 
-Only `wf-lite` needs installing — this also happens to build a few other
-crates' own standalone `[[bin]]` targets (`wf-tray`, `wf-browse`) into `target/release/`, but those are dev/embedding-only, not
-part of the distributed product; see [docs/development.md](docs/development.md).
-See [docs/ocr.md](docs/ocr.md) and [docs/mem-scan.md](docs/mem-scan.md) for
-the OCR/mem-scan feature details and build requirements.
+[Setup and configuration](docs/advanced-setup.md) ·
+[Commands](docs/commands.md) ·
+[Memory scan](docs/mem-scan.md) ·
+[Screen reading](docs/ocr.md) ·
+[Design](docs/PLAN.md) ·
+[Contributing](AGENT.md)
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT, see [`LICENSE`](LICENSE). Built with AI assistance; use it at your own risk.
 
-The bundled *Warframe* UI assets — the mastery laurel
-(`crates/wf-overlay/assets/mastered.png`, shown on mastered rewards), the
-"unowned" eye icon (`assets/relic-unowned-eye.png`, used only to detect which
-relics you don't own), and the five Riven polarity icons
-(`crates/wf-browse/assets/polarity/*.png`, redistributed under
-[WFCD/genesis-assets](https://github.com/WFCD/genesis-assets)'s Apache 2.0
-project license — see [ADR-0019](docs/adr/0019-bundled-polarity-icons-sourced-from-wfcd.md))
-— remain the property of **Digital Extremes Ltd.** They are included solely to
-identify game state in this fan companion; *Warframe* is a trademark of Digital
-Extremes. This project is unofficial and not affiliated with or endorsed by
-Digital Extremes.
-
-## Design & roadmap
-
-See [`docs/PLAN.md`](docs/PLAN.md) for the feasibility analysis, architecture, and
-implementation status; [`CONTEXT.md`](CONTEXT.md) for the project vision and
-domain vocabulary; and [`AGENT.md`](AGENT.md) for contributing conventions.
+Unofficial, and not affiliated with or endorsed by Digital Extremes. *Warframe* and
+the bundled game icons belong to **Digital Extremes Ltd.** The riven polarity icons
+come from [WFCD/genesis-assets](https://github.com/WFCD/genesis-assets) (Apache 2.0,
+see [ADR-0019](docs/adr/0019-bundled-polarity-icons-sourced-from-wfcd.md)).

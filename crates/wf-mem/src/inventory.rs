@@ -35,6 +35,7 @@ pub async fn fetch_inventory_reporting(
     for host in HOSTS {
         on_host(host);
         let url = format!("https://{host}/api/inventory.php{qs}");
+        // The address holds the token, so it must stay out of every error.
         let outcome = async {
             // Spoofed browser UA, not this app's own honest one — see
             // `wf_data::DE_USER_AGENT`'s docs for why.
@@ -42,12 +43,13 @@ pub async fn fetch_inventory_reporting(
                 .get(&url)
                 .header("User-Agent", wf_data::DE_USER_AGENT)
                 .send()
-                .await?;
+                .await
+                .map_err(reqwest::Error::without_url)?;
             let status = resp.status();
             if !status.is_success() {
                 anyhow::bail!("HTTP {status}");
             }
-            let body = resp.text().await?;
+            let body = resp.text().await.map_err(reqwest::Error::without_url)?;
             anyhow::Ok(body)
         }
         .await;
@@ -65,4 +67,23 @@ pub async fn fetch_inventory_reporting(
     Err(last_err
         .unwrap_or_else(|| anyhow::anyhow!("no host attempted"))
         .context("inventory.php call failed on every host"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Error text ends up in the terminal, the tray tooltip and the browse
+    /// window, and the token is part of the address that failed.
+    #[tokio::test]
+    async fn a_failed_request_does_not_reveal_the_token() {
+        // A proxy nothing listens on, so no request leaves the machine.
+        let client =
+            reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:1").unwrap()).build().unwrap();
+        let authz = Authz { account_id: "cafebabe".into(), nonce: "1234567890".into() };
+        let error = fetch_inventory(&client, &authz).await.unwrap_err();
+        for text in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(!text.contains("cafebabe") && !text.contains("1234567890"), "{text}");
+        }
+    }
 }

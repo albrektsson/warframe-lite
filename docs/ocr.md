@@ -58,4 +58,4 @@ never invokes it — only the shared libraries actually matter (ADR-0008).
 
 No packaged builds (Fedora/COPR, GitHub Releases, or otherwise) are
 published pre-1.0 — build from source (see the root
-[README](../README.md#build)). Packaging is deferred until after 1.0.
+[README](../README.md#install)). Packaging is deferred until after 1.0.

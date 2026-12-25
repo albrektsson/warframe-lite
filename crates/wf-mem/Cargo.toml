@@ -20,3 +20,6 @@ wf-cache.workspace = true
 # (`riven.rs`) parses the raw AP_* code into it directly, rather than
 # leaving that to `wf-relic::riven_decode` downstream.
 wf-data.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

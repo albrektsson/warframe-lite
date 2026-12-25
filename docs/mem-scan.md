@@ -1,15 +1,26 @@
 # mem-scan
 
-`wf-lite mem-scan` reads Foundry state (in-progress and owned Prime
-blueprints), owned relics, owned equipment, rivens, and level keys straight
-out of the running game's own memory, then echoes the session token it finds
-there once to DE's own `inventory.php` endpoint — see
+`wf-lite mem-scan` fetches your inventory: Foundry state, relics, equipment,
+Prime Parts, rivens and level keys. It doesn't read those from memory. It reads the
+account id and session token the game already holds, then asks DE's own server for
+the inventory:
+
+1. Find `Warframe.x64.exe` and search its readable memory (`/proc/<pid>/mem`, opened
+   for reading only) for `?accountId=…&nonce=…`.
+2. Request `https://api.warframe.com/api/inventory.php` with those two values. If
+   that fails or comes back empty, try `mobile.warframe.com` once.
+3. Save relics, Prime Parts and rivens under `~/.cache/warframe-lite/`. The rest is
+   only printed.
+
+The token (`nonce`) is never saved or shown, including in error messages.
+While it is valid it can be used to fetch your inventory, so treat it as a secret if
+you ever come across it yourself. Requests are limited to one scan every 30 minutes,
+failed requests included, and use a browser-style user agent. The reasoning is in
 [ADR-0001](adr/0001-observe-only-never-touch-game-process.md) and
-[ADR-0013](adr/0013-token-relay-session-nonce-is-not-a-credential.md) for why
-this is a read, not a held credential. The raw scan/session token itself is
-never cached or written to disk; the owned-relic *counts* it decodes do get
-written to `owned-relics.json`, same as the OCR-based relic scan already
-does.
+[ADR-0013](adr/0013-token-relay-session-nonce-is-not-a-credential.md).
+
+`wf-lite detect-account` uses only step 1, and only when `EE.log` doesn't have your
+account id. It drops the token and sends nothing to `inventory.php`.
 
 ## Entry points
 
