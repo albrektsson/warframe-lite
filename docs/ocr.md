@@ -13,6 +13,8 @@ main point). They cover:
   `VLT` for a vaulted relic, and its lowest warframe.market price. Refined
   relics get no price, since listings aren't told apart by refinement. The
   labels go away while the list scrolls, and `wf-lite hide` hides them too.
+- Relics are only read while the list is still, as a moving one is too blurred
+  to trust. Pause about a second on each page.
 - The `ocr`, `ocr-file`, `relic-file`, `relic-scan`, `relic-grid-file`, and
   `inventory-grid-file` CLI commands.
 

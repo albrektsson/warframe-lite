@@ -905,6 +905,7 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
             return true;
         }
 
+        let still = view.is_some();
         let (ocr2, ridx2) = (self.ocr.clone(), self.relic_index.clone());
         let scanned = tokio::task::spawn_blocking(move || {
             let t0 = std::time::Instant::now();
@@ -926,7 +927,7 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
         let changed = self
             .inventory
             .update_relics(|owned| {
-                let changed = self.session.observe(owned, &found);
+                let changed = self.session.observe(owned, &found, still);
                 owned_len = owned.len();
                 changed
             })

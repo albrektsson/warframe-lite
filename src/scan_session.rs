@@ -68,7 +68,19 @@ impl RelicSession {
     }
 
     /// Fold one frame into `owned`. Returns whether anything changed.
-    pub(crate) fn observe(&mut self, owned: &mut OwnedRelics, frame: &[(RelicKey, ObsKind)]) -> bool {
+    ///
+    /// Only a frame of a list that was `still` says anything: the blur of a
+    /// moving one makes digits disappear, the same way in several frames (`x21`
+    /// read as 2, `N13` as N3), so agreement doesn't catch it.
+    pub(crate) fn observe(
+        &mut self,
+        owned: &mut OwnedRelics,
+        frame: &[(RelicKey, ObsKind)],
+        still: bool,
+    ) -> bool {
+        if !still {
+            return false;
+        }
         let mut changed = false;
         for (key, kind) in frame {
             let (code, refinement) = (&key.0, key.1);
@@ -160,30 +172,47 @@ mod tests {
     #[test]
     fn one_frame_proves_nothing_and_two_confirm_seen_and_count() {
         let (mut s, mut owned) = (RelicSession::new(), OwnedRelics::new());
-        assert!(!s.observe(&mut owned, &[(key(), ObsKind::Count(5))]));
+        assert!(!s.observe(&mut owned, &[(key(), ObsKind::Count(5))], true));
         assert!(owned.is_empty());
-        assert!(s.observe(&mut owned, &[(key(), ObsKind::Count(5))]));
+        assert!(s.observe(&mut owned, &[(key(), ObsKind::Count(5))], true));
         assert_eq!(count(&owned), Some(5));
         assert_eq!((s.seen(), s.confirmed()), (1, 1));
         // A stable count isn't rewritten every frame.
-        assert!(!s.observe(&mut owned, &[(key(), ObsKind::Count(5))]));
+        assert!(!s.observe(&mut owned, &[(key(), ObsKind::Count(5))], true));
     }
 
     #[test]
     fn an_unreadable_badge_still_counts_toward_seen() {
         let (mut s, mut owned) = (RelicSession::new(), OwnedRelics::new());
-        s.observe(&mut owned, &[(key(), ObsKind::Abstain)]);
-        assert!(s.observe(&mut owned, &[(key(), ObsKind::Abstain)]));
+        s.observe(&mut owned, &[(key(), ObsKind::Abstain)], true);
+        assert!(s.observe(&mut owned, &[(key(), ObsKind::Abstain)], true));
         assert!(owned["Axi B3"][&Refinement::Intact].seen);
         assert_eq!(count(&owned), None);
+    }
+
+    #[test]
+    fn a_moving_list_says_nothing() {
+        let (mut s, mut owned) = (RelicSession::new(), OwnedRelics::new());
+        for _ in 0..10 {
+            s.observe(&mut owned, &[(key(), ObsKind::Count(2))], false);
+        }
+        assert!(owned.is_empty());
+        // Nor do those reads count for anything once it stops.
+        s.observe(&mut owned, &[(key(), ObsKind::Count(21))], true);
+        s.observe(&mut owned, &[(key(), ObsKind::Count(21))], true);
+        assert_eq!(count(&owned), Some(21));
+        for _ in 0..10 {
+            s.observe(&mut owned, &[(key(), ObsKind::Unowned)], false);
+        }
+        assert_eq!(count(&owned), Some(21));
     }
 
     #[test]
     fn an_agreed_eye_icon_removes_the_relic() {
         let (mut s, mut owned) = (RelicSession::new(), OwnedRelics::new());
         wf_relic::apply_confirmed_count(&mut owned, "Axi B3", Refinement::Intact, 5, Source::Ocr);
-        s.observe(&mut owned, &[(key(), ObsKind::Unowned)]);
-        assert!(s.observe(&mut owned, &[(key(), ObsKind::Unowned)]));
+        s.observe(&mut owned, &[(key(), ObsKind::Unowned)], true);
+        assert!(s.observe(&mut owned, &[(key(), ObsKind::Unowned)], true));
         assert!(owned.is_empty());
     }
 
@@ -192,10 +221,10 @@ mod tests {
         let (mut s, mut owned) = (RelicSession::new(), OwnedRelics::new());
         wf_relic::apply_confirmed_count(&mut owned, "Axi B3", Refinement::Intact, 9, Source::MemScan);
         for _ in 0..7 {
-            assert!(!s.observe(&mut owned, &[(key(), ObsKind::Count(5))]));
+            assert!(!s.observe(&mut owned, &[(key(), ObsKind::Count(5))], true));
         }
         assert_eq!(count(&owned), Some(9));
-        assert!(s.observe(&mut owned, &[(key(), ObsKind::Count(5))]));
+        assert!(s.observe(&mut owned, &[(key(), ObsKind::Count(5))], true));
         assert_eq!(count(&owned), Some(5));
     }
 
@@ -203,11 +232,11 @@ mod tests {
     fn a_count_whose_save_failed_is_applied_again() {
         let (mut s, mut lost) = (RelicSession::new(), OwnedRelics::new());
         for _ in 0..2 {
-            s.observe(&mut lost, &[(key(), ObsKind::Count(5))]);
+            s.observe(&mut lost, &[(key(), ObsKind::Count(5))], true);
         }
         s.save_failed();
         let mut on_disk = OwnedRelics::new();
-        assert!(s.observe(&mut on_disk, &[(key(), ObsKind::Count(5))]));
+        assert!(s.observe(&mut on_disk, &[(key(), ObsKind::Count(5))], true));
         assert_eq!(count(&on_disk), Some(5));
     }
 

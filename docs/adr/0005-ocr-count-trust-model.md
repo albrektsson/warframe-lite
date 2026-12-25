@@ -37,6 +37,19 @@ overcounts `max` then locked in.
   with a wall-clock `last_seen` per entry. The pre-existing flat `u32` file is
   backed up and ignored on upgrade (every prior count is suspect anyway).
 
+## Revision: relics need a still list (issue #124)
+
+Agreement defeats noise that differs between frames. Motion blur doesn't: it
+drops the same digit every time, so frames of a moving list agreed on `x2` for
+`x21`, and on a Neo N3 that was really an N13. A comparison with a memory scan
+found 10 wrong counts and 16 Seen relics that weren't owned. On the relic
+screens a frame now counts, for Seen (ADR-0009) as well, only if the cards are
+where the previous frame had them. The cost is that a player has to pause on a
+page, about a second, for it to register.
+
+The Inventory/Sell screen still uses every frame. It may well have the same
+problem, but there is no capture to check a fix against yet.
+
 ## Scope
 
 The screen-agnostic core — multi-frame vote/agreement, strict badge parse,
