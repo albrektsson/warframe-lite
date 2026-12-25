@@ -7,7 +7,12 @@
 targets = ["x86_64-unknown-linux-gnu"]
 
 [advisories]
-ignore = []
+ignore = [
+    # Transitive via `fontdue` (font rasterization). An unmaintained-crate
+    # notice, not a vulnerability, and not something we can upgrade from here.
+    # Newer cargo-deny versions call this exception unused; CI's still needs it.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; transitive via fontdue, no vulnerability" },
+]
 
 [licenses]
 # Every license actually present in the dependency tree as of writing (see
