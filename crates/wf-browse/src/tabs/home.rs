@@ -530,14 +530,11 @@ impl BrowseApp {
 
     /// Pick up an account id written to the config file by something other
     /// than this window, so Home's readout and the Settings field don't keep
-    /// showing a launch-time value until restart. Only the account id is
+    /// showing an outdated value. Only the account id is
     /// synced — every other field here is this window's own to edit — and
     /// only when the file's mtime moved, so an id still being typed isn't
     /// clobbered. This window's own saves change the mtime too, but leave the
     /// on-disk id equal to `self.config`'s, so they're a no-op here.
-    ///
-    /// The mastered set itself is still loaded once at launch (see
-    /// [`POLL_INTERVAL`]'s docs), hence the restart hint.
     pub(crate) fn sync_external_account_id(&mut self) {
         let mtime = config_modified(&self.config_path);
         if mtime == self.config_mtime {
@@ -548,8 +545,7 @@ impl BrowseApp {
         if on_disk.account_id != self.config.account_id {
             self.config.account_id = on_disk.account_id;
             self.account_id = self.config.account_id.clone().unwrap_or_default();
-            self.settings_status =
-                "Account id updated from config — restart to reload mastery".to_string();
+            self.settings_status = "Account id updated from config".to_string();
         }
     }
 

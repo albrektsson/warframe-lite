@@ -171,9 +171,13 @@ pub fn run() -> eframe::Result<()> {
     // `progress`): written by the background tasks, rendered by the UI.
     let load_progress = startup_progress();
     let scan_progress: SharedScanProgress = Arc::new(Mutex::new(None));
+    // The account id as the Home tab has it, so `poll` can read a new account's
+    // mastery as soon as one is set.
+    let (account, account_changes) = tokio::sync::watch::channel(config.account_id.clone());
     rt_handle.spawn(load_and_poll(
         loaded.clone(),
         config,
+        account_changes,
         relic_prices.clone(),
         set_prices.clone(),
         scan_notify.clone(),
@@ -215,6 +219,7 @@ pub fn run() -> eframe::Result<()> {
                 riven_market,
                 settings_config,
                 config_path,
+                account,
                 scan_notify,
                 load_progress,
                 scan_progress,
@@ -223,10 +228,10 @@ pub fn run() -> eframe::Result<()> {
     )
 }
 
-/// Lazily fetched platinum prices (ADR-0012). Two exist: relic-level sell
-/// prices by market slug, and Set prices by built-prime name. Each is shared by
-/// every tab that shows those prices and by the `poll` task, which folds a
-/// snapshot into each [`Live::compute`] tick.
+/// Lazily fetched platinum prices (ADR-0012): relic-level sell prices by market
+/// slug and Set prices by built-prime name, each shared by every tab that shows
+/// them and by the `poll` task, which folds a snapshot into each
+/// [`Live::compute`] tick; plus the Farm and Ducats tabs' own.
 type LazyPrices = LazyMap<u32>;
 
 /// Lazily fetched Riven Verdicts by `weapon_unique_name` (ADR-0020). Only the
@@ -273,6 +278,14 @@ impl Tab {
             Tab::Rivens => "Rivens",
             Tab::Ducats => "Ducats",
             Tab::Owned => "Owned Relics",
+        }
+    }
+
+    /// Whether what the tab lists depends on what the player has mastered.
+    fn uses_mastery(&self) -> bool {
+        match self {
+            Tab::Mastery | Tab::Relics | Tab::BuyOrFarm | Tab::Sell | Tab::Farm | Tab::Ducats => true,
+            Tab::Home | Tab::RelicsEv | Tab::Rivens | Tab::Owned => false,
         }
     }
 }
@@ -378,6 +391,10 @@ struct BrowseApp {
     /// (via `main`), which fold a snapshot into every `Live::compute` tick.
     relics_plan_relic_prices: LazyPrices,
     relics_plan_set_prices: LazyPrices,
+    /// The Farm tab's prices, by reward name.
+    reward_prices: LazyPrices,
+    /// The Ducats tab's prices, by [`wf_relic::reward_label`].
+    part_prices: LazyPrices,
     /// Handle onto `main`'s tokio runtime, so the Relics EV tab can spawn an
     /// on-demand price fetch from inside `eframe::App::ui` (which runs
     /// synchronously on the UI thread, unlike [`load_and_poll`]/[`poll`]).
@@ -393,6 +410,8 @@ struct BrowseApp {
     /// retroactively affect the background loader/poller's own copy.
     config: Config,
     config_path: PathBuf,
+    /// Tells [`poll`] when `config`'s account id changes.
+    account: tokio::sync::watch::Sender<Option<String>>,
     /// Editable text buffer for the Settings section's account id field —
     /// doubles as the Home tab's "account set?" readout (#72), same as
     /// `SettingsApp::account_id`.
@@ -483,6 +502,7 @@ impl BrowseApp {
         riven_market: wf_data::riven_market::RivenMarketClient,
         config: Config,
         config_path: PathBuf,
+        account: tokio::sync::watch::Sender<Option<String>>,
         scan_notify: Arc<tokio::sync::Notify>,
         load_progress: Progress,
         scan_progress: SharedScanProgress,
@@ -505,11 +525,14 @@ impl BrowseApp {
             relic_ev_prices: Arc::new(Mutex::new(HashMap::new())),
             relics_plan_relic_prices,
             relics_plan_set_prices,
+            reward_prices: LazyPrices::default(),
+            part_prices: LazyPrices::default(),
             rt_handle,
             client,
             market_platform,
             config,
             config_path,
+            account,
             account_id,
             config_mtime,
             settings_status: String::new(),
@@ -553,8 +576,7 @@ impl BrowseApp {
     }
 
     /// Have `map` fetch whichever of these `(key, market slug)` prices are due.
-    /// The Relics & Plan, Sell and Buy or Farm tabs call this every frame they
-    /// render (ADR-0012).
+    /// Every tab that shows prices calls this every frame it renders (ADR-0012).
     fn ensure_lazy_prices(&self, needed: Vec<(String, String)>, map: &LazyPrices) {
         let (client, platform) = (self.client.clone(), self.market_platform.clone());
         map.ensure(&self.rt_handle, needed, |due, landing| async move {
@@ -572,6 +594,15 @@ impl BrowseApp {
 
 impl BrowseApp {
     fn show_tab(&mut self, ui: &mut egui::Ui) {
+        if self.tab.uses_mastery() {
+            let unknown = lock_loaded(&self.loaded).as_ref().and_then(|l| l.mastery.unknown_because.clone());
+            if let Some(why) = unknown {
+                ui.colored_label(
+                    STALE_COLOR,
+                    format!("Your mastery is unknown: {why}. Every Prime is treated as if unmastered."),
+                );
+            }
+        }
         match self.tab {
             Tab::Home => self.home_tab(ui),
             Tab::Mastery => self.mastery_tab(ui),
@@ -595,7 +626,13 @@ impl eframe::App for BrowseApp {
         // initial background load hasn't landed yet, repaint much faster so
         // the "Loading…" placeholders resolve promptly instead of waiting out
         // a full POLL_INTERVAL.
-        let still_loading = lock_loaded(&self.loaded).is_none()
+        let prices =
+            [&self.relics_plan_relic_prices, &self.relics_plan_set_prices, &self.reward_prices, &self.part_prices];
+        let up_to_date = lock_loaded(&self.loaded)
+            .as_ref()
+            .is_some_and(|l| l.mastery.account == self.config.account_id);
+        let still_loading = !up_to_date
+            || prices.iter().any(|p| p.is_loading())
             || self
                 .scan_progress
                 .lock()
@@ -606,6 +643,13 @@ impl eframe::App for BrowseApp {
 
         self.sync_demo_mode(ui.ctx());
         self.sync_external_account_id();
+        self.account.send_if_modified(|current| {
+            let changed = *current != self.config.account_id;
+            if changed {
+                current.clone_from(&self.config.account_id);
+            }
+            changed
+        });
 
         egui::CentralPanel::default().show(ui, |ui| {
             let current_group = Group::of(self.tab);
@@ -670,7 +714,7 @@ mod tests {
 
     /// One relic that drops a mastered and an unmastered Prime's part, both
     /// owned, plus one riven.
-    fn loaded() -> Loaded {
+    fn loaded(mastery: Mastery) -> Loaded {
         let reward = |item: &str| wf_relic::RelicReward {
             item_name: item.to_string(),
             rarity: "Rare".to_string(),
@@ -683,7 +727,6 @@ mod tests {
             display: "Axi A1".to_string(),
             rewards: vec![reward("Ash Prime Systems Blueprint"), reward("Volt Prime Systems Blueprint")],
         }]);
-        let mastery = MasterySet::of_primes_for_test(&["Ash Prime"]);
         let quantities = PartQuantities::from_entries_for_test(vec![
             ("Ash Prime".to_string(), "Systems".to_string(), 1),
             ("Volt Prime".to_string(), "Systems".to_string(), 1),
@@ -703,22 +746,23 @@ mod tests {
             rerolls: 0,
             stats: Vec::new(),
         };
-        let part_market = HashMap::new();
+        let item_index = ItemIndex::new(Vec::new());
         let live = Live::compute(
             Some(&wf_cache::Stamped { fetched_at: wf_cache::now_unix(), value: owned }),
             &OwnedParts::new(parts, true),
             &vec![riven],
-            &StaticData { index: &index, mastery: &mastery, quantities: &quantities, part_market: &part_market },
-            &Prices { sell: HashMap::new(), farm: HashMap::new(), set: HashMap::new(), ducats: HashMap::new() },
+            &StaticData { index: &index, mastery: &mastery.set, quantities: &quantities, item_index: &item_index },
+            &Prices::default(),
             HashSet::new(),
         );
         Loaded {
-            mastery_rows: wf_relic::mastery_browser(&index, &mastery),
+            mastery_rows: wf_relic::mastery_browser(&index, &mastery.set),
+            mastery,
             live,
             quantities: Arc::new(quantities),
-            part_market: Arc::new(part_market),
+            part_market: Arc::new(HashMap::new()),
             index: Arc::new(index),
-            item_index: Arc::new(ItemIndex::new(Vec::new())),
+            item_index: Arc::new(item_index),
             riven_slug_by_weapon: Arc::new(HashMap::new()),
         }
     }
@@ -734,13 +778,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_tab_draws_what_was_loaded() {
-        // Never driven, so the fetches the tabs ask for never reach the network.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    fn app(rt: &tokio::runtime::Runtime, mastery: Mastery) -> BrowseApp {
         let client = wf_data::http_client();
-        let mut app = BrowseApp::new(
-            Arc::new(Mutex::new(Some(loaded()))),
+        BrowseApp::new(
+            Arc::new(Mutex::new(Some(loaded(mastery)))),
             wf_relic::Wishlist::new(),
             rt.handle().clone(),
             client.clone(),
@@ -750,15 +791,46 @@ mod tests {
             wf_data::riven_market::RivenMarketClient::new(client, "pc"),
             Config::default(),
             PathBuf::from("config.toml"),
+            tokio::sync::watch::channel(None).0,
             Arc::new(tokio::sync::Notify::new()),
             startup_progress(),
             Arc::new(Mutex::new(None)),
-        );
+        )
+    }
+
+    /// Never driven, so the fetches the tabs ask for never reach the network.
+    fn idle_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    /// All text `tab` draws.
+    fn drawn(app: &mut BrowseApp, tab: Tab) -> String {
+        app.tab = tab;
         let ctx = egui::Context::default();
-        let input = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1040.0, 720.0))),
-            ..Default::default()
-        };
+        let mut text = String::new();
+        // Grids and scroll areas settle their size on the second pass.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1040.0, 720.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.show_tab(ui));
+            output.textures_delta.clear();
+            text.clear();
+            output.shapes.iter().for_each(|s| collect_text(&s.shape, &mut text));
+        }
+        text
+    }
+
+    fn known_mastery() -> Mastery {
+        let set = Arc::new(MasterySet::of_primes_for_test(&["Ash Prime"]));
+        Mastery { set, unknown_because: None, account: None }
+    }
+
+    #[test]
+    fn every_tab_draws_what_was_loaded() {
+        let rt = idle_runtime();
+        let mut app = app(&rt, known_mastery());
         // Owned Relics reads the inventory on disk, so only that it draws is
         // checked; everything else shows the data above.
         for (tab, expected) in [
@@ -773,16 +845,37 @@ mod tests {
             (Tab::Ducats, "Ash Prime Systems"),
             (Tab::Owned, ""),
         ] {
-            app.tab = tab;
-            // Grids and scroll areas settle their size on the second pass.
-            let mut text = String::new();
-            for _ in 0..2 {
-                let mut output = ctx.run_ui(input(), |ui| app.show_tab(ui));
-                output.textures_delta.clear();
-                text.clear();
-                output.shapes.iter().for_each(|s| collect_text(&s.shape, &mut text));
-            }
+            let text = drawn(&mut app, tab);
             assert!(text.contains(expected), "{}: no {expected:?} in\n{text}", tab.label());
+            assert!(!text.contains("mastery is unknown"), "{}", tab.label());
         }
+    }
+
+    #[test]
+    fn unknown_mastery_is_said_and_never_shown_as_unmastered() {
+        let rt = idle_runtime();
+        let unknown = Mastery {
+            set: Arc::new(MasterySet::unknown()),
+            unknown_because: Some("the profile is down".to_string()),
+            account: None,
+        };
+        let mut app = app(&rt, unknown);
+        for tab in [Tab::Mastery, Tab::Relics, Tab::BuyOrFarm, Tab::Sell, Tab::Farm, Tab::Ducats] {
+            let text = drawn(&mut app, tab);
+            assert!(text.contains("mastery is unknown: the profile is down"), "{}\n{text}", tab.label());
+        }
+        assert!(drawn(&mut app, Tab::Mastery).contains("? / 2 mastered"));
+        assert!(!drawn(&mut app, Tab::Rivens).contains("mastery is unknown"));
+    }
+
+    #[test]
+    fn a_price_that_arrives_shows_up_without_a_reload() {
+        let rt = idle_runtime();
+        let mut app = app(&rt, known_mastery());
+        lock_loaded(&app.loaded).as_mut().unwrap().live.part_targets =
+            vec![("Ash Prime Systems Blueprint".to_string(), "ash_prime_systems".to_string())];
+        assert!(drawn(&mut app, Tab::Ducats).contains('…'));
+        app.part_prices = LazyPrices::of(&[("Ash Prime Systems Blueprint", Some(37))]);
+        assert!(drawn(&mut app, Tab::Ducats).contains("37p"));
     }
 }

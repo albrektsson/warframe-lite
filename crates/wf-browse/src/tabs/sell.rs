@@ -90,7 +90,7 @@ pub(crate) fn worst_off_part_cell(summary: &Option<wf_relic::PartsOwnedSummary>)
 
 impl BrowseApp {
     pub(crate) fn sell_tab(&mut self, ui: &mut egui::Ui) {
-        let Some((picks, owned_age_range, ages, priceable_relic_slugs, index)) =
+        let Some((picks, owned_age_range, ages, priceable_relic_slugs, index, mastery_known)) =
             self.loaded_or_placeholder(ui, |l| {
                 (
                     l.live.sell_picks.clone(),
@@ -98,6 +98,7 @@ impl BrowseApp {
                     l.live.ages.clone(),
                     l.live.priceable_relic_slugs.clone(),
                     l.index.clone(),
+                    l.mastery.set.is_known(),
                 )
             })
         else {
@@ -149,7 +150,11 @@ impl BrowseApp {
                     ui.label(&p.display);
                     ui.label(p.count.to_string());
                     ui.label(lazy_price_str(*price));
-                    ui.label(p.unmastered.len().to_string());
+                    if mastery_known {
+                        ui.label(p.unmastered.len().to_string());
+                    } else {
+                        ui.label("?");
+                    }
                     ui.label(worst_off_part_cell(&p.parts_owned));
                     ui.label(p.parts_owned.as_ref().map(|s| owned_count_cell(s.owned)).unwrap_or_default());
                     ui.label(p.parts_owned.as_ref().map(|s| need_count_cell(s.need)).unwrap_or_default());

@@ -23,9 +23,8 @@ pub(crate) struct RelicsTabData {
     pub(crate) ages: HashMap<String, Duration>,
     pub(crate) active_tiers: HashSet<String>,
     pub(crate) priceable_relic_slugs: Vec<String>,
-    pub(crate) unmastered_primes: Vec<String>,
+    pub(crate) set_targets: PriceTargets,
     pub(crate) index: Arc<RelicIndex>,
-    pub(crate) item_index: Arc<ItemIndex>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,18 +100,16 @@ impl BrowseApp {
             ages,
             active_tiers,
             priceable_relic_slugs,
-            unmastered_primes,
+            set_targets,
             index,
-            item_index,
         }) = self.loaded_or_placeholder(ui, |l| RelicsTabData {
             plans: l.live.plans.clone(),
             owned_age_range: l.live.owned_age_range,
             ages: l.live.ages.clone(),
             active_tiers: l.live.active_tiers.clone(),
             priceable_relic_slugs: l.live.priceable_relic_slugs.clone(),
-            unmastered_primes: l.live.unmastered_primes.clone(),
+            set_targets: l.live.set_targets.clone(),
             index: l.index.clone(),
-            item_index: l.item_index.clone(),
         })
         else {
             return;
@@ -124,10 +121,7 @@ impl BrowseApp {
             priceable_relic_slugs.iter().map(|s| (s.clone(), s.clone())).collect(),
             &self.relics_plan_relic_prices,
         );
-        self.ensure_lazy_prices(
-            set_price_targets(&unmastered_primes, &item_index),
-            &self.relics_plan_set_prices,
-        );
+        self.ensure_lazy_prices(set_targets, &self.relics_plan_set_prices);
         let Some(plans) = plans else {
             ui.label(NO_OWNED_DATA_MSG);
             return;

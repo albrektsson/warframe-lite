@@ -112,17 +112,14 @@ pub(crate) fn lazy_price_str(price: Lazy<u32>) -> String {
     }
 }
 
-/// Every unmastered Prime's Set-item slug — the [`BrowseApp::ensure_lazy_prices`]
-/// input for the lazy Set-price fetch, shared by the Relics & Plan and Buy or
-/// Farm tabs since both read the same [`LazyPrices`] (see ADR-0012). Mirrors
-/// `load_data`'s original eager `resolved_sets` computation exactly.
-pub(crate) fn set_price_targets(unmastered_primes: &[String], item_index: &ItemIndex) -> Vec<(String, String)> {
-    unmastered_primes
-        .iter()
-        .filter_map(|prime| {
-            item_index.best_match(&format!("{prime} Set")).map(|m| (prime.clone(), m.item.slug.clone()))
-        })
-        .collect()
+/// The price cell for `key`: its lazily fetched price if it's one of `targets`,
+/// else `"—"`, since there is nothing on the market to ask about.
+pub(crate) fn target_price_str(prices: &LazyPrices, targets: &PriceTargets, key: &str) -> String {
+    if targets.iter().any(|(target, _)| target == key) {
+        lazy_price_str(prices.get(key))
+    } else {
+        plat_str(None)
+    }
 }
 
 /// A relic's market slug by its exact display label (e.g. `"Axi H3"`) — the

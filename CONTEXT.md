@@ -63,6 +63,8 @@ a lookup misses.
 A permanent status an item earns once its lifetime affinity crosses its
 rank-30 cap; never resets on Forma. Read from DE's public profile API
 (`getProfileViewingData`), which requires no authentication.
+Without an account id or a readable profile, mastery is *unknown*, which is
+shown as such and never as "nothing mastered".
 _Avoid_: Ranked, maxed (those describe the affinity climb, not the permanent
 mastery state).
 

@@ -78,8 +78,8 @@ impl MasteryView {
         for entry in entries {
             let shown = match self.show {
                 MasteryFilter::All => true,
-                MasteryFilter::MasteredOnly => entry.mastered,
-                MasteryFilter::UnmasteredOnly => !entry.mastered,
+                MasteryFilter::MasteredOnly => entry.mastered == Some(true),
+                MasteryFilter::UnmasteredOnly => entry.mastered == Some(false),
             };
             if shown
                 && (search.matches(&entry.prime)
@@ -99,6 +99,16 @@ impl MasteryView {
             })
             .collect()
     }
+}
+
+/// "3 / 10" of these Primes are mastered, or "? / 10" when that's unknown.
+fn mastered_of<'a>(entries: impl Iterator<Item = &'a MasteryEntry>) -> String {
+    let status: Vec<Option<bool>> = entries.map(|e| e.mastered).collect();
+    let mastered = match status.iter().copied().collect::<Option<Vec<bool>>>() {
+        Some(known) => known.into_iter().filter(|m| *m).count().to_string(),
+        None => "?".to_string(),
+    };
+    format!("{mastered} / {}", status.len())
 }
 
 impl BrowseApp {
@@ -133,12 +143,8 @@ impl BrowseApp {
         ui.add_space(6.0);
 
         let categories = self.mastery.rows(mastery_rows, &quantities);
-        let mastered = |entries: &[MasteryEntry]| entries.iter().filter(|e| e.mastered).count();
-        ui.label(format!(
-            "{} / {} mastered",
-            categories.iter().map(|(_, e)| mastered(e)).sum::<usize>(),
-            categories.iter().map(|(_, e)| e.len()).sum::<usize>()
-        ));
+        let listed = || categories.iter().flat_map(|(_, entries)| entries);
+        ui.label(format!("{} mastered", mastered_of(listed())));
         ui.add_space(4.0);
 
         let force_open = Search::new(&self.mastery.search).force_open();
@@ -150,12 +156,7 @@ impl BrowseApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (category, entries) in &categories {
-                egui::CollapsingHeader::new(format!(
-                    "{}  ({}/{})",
-                    category.label(),
-                    mastered(entries),
-                    entries.len()
-                ))
+                egui::CollapsingHeader::new(format!("{}  ({})", category.label(), mastered_of(entries.iter())))
                 .id_salt(("mastery_category", category.label()))
                 .default_open(false)
                 .open(force_open)
@@ -182,10 +183,10 @@ impl BrowseApp {
         force_open: Option<bool>,
     ) {
         let MasteryRowContext { quantities, part_market, owned_parts } = *ctx;
-        let (status_text, status_color) = if entry.mastered {
-            ("✓ mastered", MASTERED_COLOR)
-        } else {
-            ("— unmastered", UNMASTERED_COLOR)
+        let (status_text, status_color) = match entry.mastered {
+            Some(true) => ("✓ mastered", MASTERED_COLOR),
+            Some(false) => ("— unmastered", UNMASTERED_COLOR),
+            None => ("? unknown", UNMASTERED_COLOR),
         };
         let header = egui::RichText::new(format!("{}  {status_text}", entry.prime)).color(status_color);
 
@@ -254,7 +255,7 @@ mod tests {
         ]);
         let listed = |view: MasteryView| -> Vec<(EquipmentCategory, Vec<String>)> {
             let entries = [("Ash Prime", true), ("Bo Prime", true), ("Volt Prime", false)]
-                .map(|(prime, mastered)| MasteryEntry { prime: prime.to_string(), mastered });
+                .map(|(prime, mastered)| MasteryEntry { prime: prime.to_string(), mastered: Some(mastered) });
             let rows = view.rows(entries.to_vec(), &quantities);
             rows.into_iter().map(|(c, e)| (c, e.into_iter().map(|e| e.prime).collect())).collect()
         };
@@ -305,6 +306,7 @@ mod tests {
             wf_data::riven_market::RivenMarketClient::new(wf_data::http_client(), "pc"),
             Config::default(),
             PathBuf::from("config.toml"),
+            tokio::sync::watch::channel(None).0,
             Arc::new(tokio::sync::Notify::new()),
             startup_progress(),
             Arc::new(Mutex::new(None)),

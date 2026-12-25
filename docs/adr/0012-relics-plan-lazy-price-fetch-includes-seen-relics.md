@@ -80,3 +80,9 @@ reuses) and `wf-relic` (`owned.rs`'s `owned_counts()`/`owned_evidence`, and
 wherever the new price-eligibility set is derived). Does not touch
 `wf-relic::owned`'s schema or trust tiers themselves (ADR-0009), and does not
 change `sell_picks`/`farm_picks` semantics.
+
+## Revision (2026-12-25)
+
+The Farm and Ducats tabs' prices are now lazy too. They were still resolved
+once at launch, so anything scanned while the window was open stayed unpriced
+until the next launch. Both tabs rank by those prices as they arrive.

@@ -61,11 +61,20 @@ impl FarmView {
 
 impl BrowseApp {
     pub(crate) fn farm_tab(&mut self, ui: &mut egui::Ui) {
-        let Some((picks, owned_age_range, ages)) = self.loaded_or_placeholder(ui, |l| {
-            (l.live.farm_picks.clone(), l.live.owned_age_range, l.live.ages.clone())
+        let prices = self.reward_prices.snapshot();
+        let Some((picks, targets, owned_age_range, ages)) = self.loaded_or_placeholder(ui, |l| {
+            // Ranked here, not on the poll tick: a relic's best reward changes
+            // as prices arrive.
+            let picks = l
+                .live
+                .owned_counts
+                .as_ref()
+                .map(|counts| wf_relic::farm_picks(counts, &prices, &l.index, &l.mastery.set));
+            (picks, l.live.reward_targets.clone(), l.live.owned_age_range, l.live.ages.clone())
         }) else {
             return;
         };
+        self.ensure_lazy_prices(targets.clone(), &self.reward_prices);
         let Some(picks) = picks else {
             ui.label(NO_OWNED_DATA_MSG);
             return;
@@ -97,7 +106,7 @@ impl BrowseApp {
                 ui.end_row();
 
                 for p in &picks {
-                    let plat = plat_str(p.plat);
+                    let plat = target_price_str(&self.reward_prices, &targets, &p.best_reward);
                     ui.label(&p.display);
                     ui.label(p.count.to_string());
                     ui.label(&p.best_reward);

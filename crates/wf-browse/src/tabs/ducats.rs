@@ -21,7 +21,7 @@ impl Default for DucatsView {
 impl DucatsView {
     /// The parts to list. `picks` arrive ranked by efficiency.
     fn rows(&self, mut picks: Vec<DucatPick>) -> Vec<DucatPick> {
-        picks.retain(|p| !self.mastered_only || p.mastered);
+        picks.retain(|p| !self.mastered_only || p.mastered == Some(true));
         picks
     }
 }
@@ -34,9 +34,22 @@ impl BrowseApp {
     /// only (pure ducat-fodder, nothing lost by dumping them); toggling it
     /// off reveals every owned part, including ones a build still needs.
     pub(crate) fn ducats_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(picks) = self.loaded_or_placeholder(ui, |l| l.live.ducat_picks.clone()) else {
+        let prices = self.part_prices.snapshot();
+        let Some((picks, targets)) = self.loaded_or_placeholder(ui, |l| {
+            // Ranked here, not on the poll tick, so the order follows prices as
+            // they arrive.
+            let picks = wf_relic::ducat_picks(
+                &l.live.owned_parts,
+                &l.part_market,
+                &prices,
+                &l.quantities,
+                &l.mastery.set,
+            );
+            (picks, l.live.part_targets.clone())
+        }) else {
             return;
         };
+        self.ensure_lazy_prices(targets.clone(), &self.part_prices);
 
         if picks.is_empty() {
             ui.label(NO_OWNED_PARTS_MSG);
@@ -67,7 +80,7 @@ impl BrowseApp {
                     ui.label(p.owned.to_string());
                     ui.label(need_count_cell(p.build_quantity));
                     ui.label(p.ducats.map(|d| format!("{d}d")).unwrap_or_else(|| "—".to_string()));
-                    ui.label(plat_str(p.plat));
+                    ui.label(target_price_str(&self.part_prices, &targets, &wf_relic::reward_label(&p.part)));
                     ui.label(
                         p.efficiency.map(|e| format!("{e:.2}")).unwrap_or_else(|| "—".to_string()),
                     );

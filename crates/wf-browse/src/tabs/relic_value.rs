@@ -78,12 +78,7 @@ impl BrowseApp {
                     item_index.best_match(&r.item_name).map(|m| (r.item_name.clone(), m.item.slug.clone()))
                 })
                 .collect();
-            let mut prices: HashMap<String, Option<u32>> =
-                fetch_prices(resolved, &cache, &market, &|_, _| {})
-                    .await
-                    .into_iter()
-                    .map(|(k, (plat, _))| (k, plat))
-                    .collect();
+            let mut prices = fetch_prices(resolved, &cache, &market).await;
             for r in &relic.rewards {
                 prices.entry(r.item_name.clone()).or_insert(None);
             }

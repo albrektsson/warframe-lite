@@ -75,6 +75,11 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
         }
     }
 
+    /// Whether anything is on its way.
+    pub fn is_loading(&self) -> bool {
+        self.entries().values().any(|entry| matches!(entry, Entry::Loading { .. }))
+    }
+
     /// Every key fetched so far with its value; keys still loading are absent.
     pub fn snapshot(&self) -> HashMap<String, Option<V>> {
         self.entries()
