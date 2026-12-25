@@ -71,13 +71,25 @@ A built prime whose lifetime affinity has not yet crossed the mastery cap —
 the target of relic-cracking and fissure planning.
 
 **Owned relic**:
-A Relic the player currently holds, known only from OCR-scanning the in-game
-Void Relics screen (see ADR-0001) — never read from process memory or a login
-API. Tracked per (relic code, **Refinement**) pair — e.g. "Axi H3" Intact and
-"Axi H3" Radiant are distinct entries — as two tiers of trust: **Seen** first,
-then a **Confirmed count** once the exact number is known (see ADR-0009).
+A Relic the player currently holds, known from OCR-scanning the in-game Void
+Relics screen or from a **Memory scan** (exact, and only ever run on the
+player's explicit request — see ADR-0013/ADR-0016). Tracked per (relic code,
+**Refinement**) pair — e.g. "Axi H3" Intact and "Axi H3" Radiant are distinct
+entries — as two tiers of trust: **Seen** first, then a **Confirmed count**
+once the exact number is known (see ADR-0009).
 _Avoid_: Relic inventory (reads as authoritative/API-sourced; "owned relic"
 keeps it clear the count is scan-derived and can lag or miss entries).
+
+**Memory scan**:
+A player-requested, exact reading of everything they own, fetched from DE's
+inventory API with the running game's session token. Because it lists
+everything, an entry missing from it is a confirmed zero — but only if the
+name catalogue used to decode the scan knows that entry (see ADR-0009).
+
+**Owned inventory**:
+Everything the player is known to own — Owned relics, Prime Parts and Rivens —
+with where each count came from. A count is a number, a confirmed zero, or
+unknown; unknown is never shown as zero.
 
 **Refinement**:
 A Relic's state — Intact, Exceptional, Flawless, or Radiant — which improves

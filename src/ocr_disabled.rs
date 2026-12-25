@@ -11,7 +11,7 @@
 use anyhow::Result;
 use wf_config::Config;
 
-use crate::{RelicScanStatus, RewardState};
+use crate::SharedScreen;
 
 const MSG: &str = "OCR isn't compiled into this build — rebuild without `--no-default-features` (see README.md).";
 
@@ -28,8 +28,7 @@ pub(crate) struct PrewarmCtx(());
 pub(crate) async fn start_relic_watch(
     _config: &Config,
     _client: &reqwest::Client,
-    _reward: RewardState,
-    _relic_scan_status: RelicScanStatus,
+    _screen: SharedScreen,
 ) -> Option<PrewarmCtx> {
     println!("  relic auto-detect: OFF ({MSG})");
     None

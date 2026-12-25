@@ -202,6 +202,11 @@ impl RivenCatalogue {
         })
     }
 
+    /// Whether no weapon is known at all (the catalogue never loaded).
+    pub fn is_empty(&self) -> bool {
+        self.weapons.is_empty()
+    }
+
     pub fn weapon(&self, unique_name: &str) -> Option<WeaponRivenInfo> {
         self.weapons.get(unique_name).cloned()
     }

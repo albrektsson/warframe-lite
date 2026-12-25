@@ -3,6 +3,7 @@
 
 pub mod bom;
 pub mod index;
+pub mod inventory;
 pub mod mastery;
 pub mod owned;
 pub mod ducats;
@@ -10,6 +11,7 @@ pub mod owned_parts;
 pub mod owned_rivens;
 pub mod part_market;
 pub mod part_quantities;
+pub mod prime_part;
 #[cfg(feature = "grid-scan")]
 pub mod regions;
 pub mod relic_names;
@@ -23,17 +25,19 @@ pub mod wishlist;
 
 pub use bom::{buy_or_farm_plan, unmastered_primes, BomGap, BomPlan};
 pub use index::ItemIndex;
-pub use mastery::{inventory_prime_part, owned_part_from_item_type, MasterySet, PrimePart};
+pub use mastery::MasterySet;
 pub use owned::{
-    apply_confirmed_count, apply_exact_snapshot, clear_entry, count_source, intact_age,
+    apply_confirmed_count, count_source, intact_age,
     intact_age_range, intact_ages, mark_seen, owned_counts, owned_evidence, parse_refinement,
     OwnedCount, OwnedEntry, OwnedRelics, RelicEvidence, Refinement, Source, STALE_AFTER,
 };
 pub use ducats::{ducat_picks, DucatPick};
-pub use owned_parts::{OwnedPrimeParts, OWNED_PRIME_PARTS_FILE};
-pub use owned_rivens::{apply_exact_snapshot as apply_riven_snapshot, OwnedRivens, OWNED_RIVENS_FILE};
-pub use part_market::{reward_label, resolve as part_market_info, PartMarketInfo};
+pub use inventory::OwnedInventory;
+pub use owned_parts::{OwnedParts, OwnedPrimeParts};
+pub use owned_rivens::OwnedRivens;
+pub use part_market::{resolve as part_market_info, PartMarketInfo};
 pub use part_quantities::{EquipmentCategory, PartQuantities, CATEGORY_ORDER};
+pub use prime_part::{inventory_prime_part, prime_part, reward_label, PrimePart};
 #[cfg(feature = "grid-scan")]
 pub use regions::{
     InventoryGridRegions, InventorySlot, Rect, RelicGridRegions, RelicSlot, RewardRegions,
@@ -41,9 +45,9 @@ pub use regions::{
 pub use relic_names::{RelicIdentity, RelicNameIndex};
 pub use relics::{
     active_tier_reward_names, expected_value, farm_picks, farm_reward_names, mastery_browser,
-    mastery_plan, rank as rank_relics, sell_picks, tier_of, vaulted_rewards, EvRefinement,
+    mastery_plan, rank as rank_relics, rank_order, sell_picks, tier_of, vaulted_rewards, EvRefinement,
     FarmPick, MasteryEntry, PartsOwnedSummary, PrimePartGroup, PrimePlan, PrimeRelicSource,
-    RelicContext, RelicIndex, RelicInfo, RelicPick, RelicReward, OWNED_RELICS_FILE,
+    RelicContext, RelicIndex, RelicInfo, RelicPick, RelicReward,
 };
 pub use riven_bulk_stats::RivenBulkStats;
 pub use riven_catalogue::{RivenCatalogue, RivenModCategory, WeaponRivenInfo};
@@ -52,9 +56,10 @@ pub use riven_pricing::{
     evaluate as evaluate_riven_price, ListingInput, RivenTypeVerdict, Verdict as RivenVerdict,
     MIN_LISTINGS as RIVEN_MIN_LISTINGS, WORTHLESS_THRESHOLD_PLAT,
 };
-pub use wishlist::{Wishlist, WISHLIST_FILE};
+pub use wishlist::Wishlist;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
 
 use wf_data::market::{MarketClient, PriceSummary};
@@ -168,48 +173,10 @@ fn untradable_label(name: &str) -> Option<&'static str> {
 }
 
 /// Evaluate the reward choices in screen order: resolve each name to an item and
-/// look up its live platinum price and ducat value. Order is preserved so the
-/// caller can map results back to on-screen positions.
-pub async fn evaluate(
-    names: &[String],
-    index: &ItemIndex,
-    market: &MarketClient,
-    vaulted: &HashMap<String, bool>,
-) -> Vec<RewardEval> {
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        // Untradable rewards (Forma/Kuva/…) are labelled, not fuzzy-matched.
-        if let Some(label) = untradable_label(name) {
-            out.push(RewardEval::untradable(name.clone(), label));
-            continue;
-        }
-        match index.best_match(name).filter(|m| is_prime(m.item)) {
-            Some(m) => {
-                let slug = m.item.slug.clone();
-                let plat = match market.price_summary(&slug).await {
-                    Ok(s) => s.lowest_sell,
-                    Err(e) => {
-                        tracing::warn!("price lookup failed for {slug}: {e}");
-                        None
-                    }
-                };
-                out.push(RewardEval {
-                    ocr: name.clone(),
-                    vaulted: vaulted.get(&m.item.name).copied().unwrap_or(false),
-                    matched_name: Some(m.item.name.clone()),
-                    slug: Some(slug),
-                    score: m.score,
-                    ducats: m.item.ducats,
-                    plat,
-                });
-            }
-            None => out.push(RewardEval::unresolved(name.clone())),
-        }
-    }
-    out
-}
-
-/// Like [`evaluate`], but prices come through a disk-backed [`PriceCache`]:
+/// look up its platinum price and ducat value. Order is preserved so the caller
+/// can map results back to on-screen positions.
+///
+/// Prices come through a disk-backed [`PriceCache`]:
 /// fresh cached prices are used instantly, stale/missing ones are fetched
 /// concurrently with a short timeout, and on timeout/error a stale value is
 /// served — so the panel is ready within the few-second selection window even
@@ -250,7 +217,7 @@ pub async fn evaluate_cached(
 /// order. Because candidate centres are spaced at half-pitch, a real card can be
 /// partially caught by an adjacent slot too — so when two *adjacent* slots both
 /// resolve, only the higher-scoring one is kept. The returned OCR strings can be
-/// passed to [`evaluate`] / [`evaluate_cached`].
+/// passed to [`evaluate_cached`].
 pub fn select_rewards(slot_texts: &[String], index: &ItemIndex) -> Vec<String> {
     let scored: Vec<Option<f32>> = slot_texts
         .iter()
@@ -371,29 +338,44 @@ pub enum FetchStatus {
     Failed,
 }
 
-/// Resolve a price via the cache: fresh → instant; stale/missing → bounded
-/// fetch, falling back to any stale value on timeout/error.
+/// Resolve `key` via its cache: fresh → instant; stale/missing → run `fetch`
+/// under a timeout, falling back to any stale value if it fails.
+async fn cached_or_fetch<V>(
+    cache: &wf_cache::KeyedCache<V>,
+    key: &str,
+    opts: PriceOpts,
+    fetch: impl Future<Output = anyhow::Result<V>>,
+) -> (Option<V>, FetchStatus)
+where
+    V: serde::Serialize + serde::de::DeserializeOwned + Clone,
+{
+    let cached = cache.get(key);
+    if let Some(c) = &cached {
+        if c.age() < opts.fresh_ttl {
+            return (Some(c.value.clone()), FetchStatus::Ok);
+        }
+    }
+    match tokio::time::timeout(opts.fetch_timeout, fetch).await {
+        Ok(Ok(fresh)) => {
+            cache.put(key, fresh.clone());
+            (Some(fresh), FetchStatus::Ok)
+        }
+        failed => {
+            if let Ok(Err(e)) = failed {
+                tracing::debug!("fetching {key} failed: {e:#}");
+            }
+            (cached.map(|c| c.value), FetchStatus::Failed)
+        }
+    }
+}
+
 async fn cached_price(
     cache: &PriceCache,
     market: &MarketClient,
     slug: &str,
     opts: PriceOpts,
 ) -> (Option<PriceSummary>, FetchStatus) {
-    let stale = cache.get(slug);
-    if let Some(s) = &stale {
-        if s.age() < opts.fresh_ttl {
-            return (Some(s.value.clone()), FetchStatus::Ok);
-        }
-    }
-    match tokio::time::timeout(opts.fetch_timeout, market.price_summary(slug)).await {
-        Ok(Ok(fresh)) => {
-            cache.put(slug, fresh.clone());
-            (Some(fresh), FetchStatus::Ok)
-        }
-        // timeout or error → serve stale if we have it, but tell the caller
-        // the live fetch itself failed.
-        _ => (stale.map(|s| s.value), FetchStatus::Failed),
-    }
+    cached_or_fetch(cache, slug, opts, market.price_summary(slug)).await
 }
 
 /// Caps how many lookups [`prewarm_reward_prices`] fires at once. Unlike
@@ -460,50 +442,29 @@ pub async fn cached_plat_status(
     (price.and_then(|s| s.lowest_sell), status)
 }
 
-/// [`RivenTypeVerdict`] for `weapon_url_name` via the disk riven-price
-/// cache: fresh → instant, stale/missing → bounded fetch (falling back to
-/// stale on timeout/error), mirroring [`cached_price`]'s exact pattern for
-/// Prime Part prices.
-pub async fn cached_riven_verdict(
-    cache: &RivenPriceCache,
-    market: &RivenMarketClient,
-    weapon_url_name: &str,
-    opts: PriceOpts,
-) -> Option<RivenTypeVerdict> {
-    cached_riven_verdict_status(cache, market, weapon_url_name, opts).await.0
-}
-
-/// Like [`cached_riven_verdict`], but also reports [`FetchStatus`] — see
-/// [`cached_plat_status`] for why retrying callers need the distinction.
+/// [`RivenTypeVerdict`] for `weapon_url_name` via the disk riven-price cache,
+/// with the same fallback rules as Prime Part prices.
 pub async fn cached_riven_verdict_status(
     cache: &RivenPriceCache,
     market: &RivenMarketClient,
     weapon_url_name: &str,
     opts: PriceOpts,
 ) -> (Option<RivenTypeVerdict>, FetchStatus) {
-    let stale = cache.get(weapon_url_name);
-    if let Some(s) = &stale {
-        if s.age() < opts.fresh_ttl {
-            return (Some(s.value), FetchStatus::Ok);
-        }
-    }
-    match tokio::time::timeout(opts.fetch_timeout, market.auctions_for(weapon_url_name)).await {
-        Ok(Ok(auctions)) => {
-            let listings: Vec<ListingInput> = auctions
-                .iter()
-                .map(|a| ListingInput {
-                    is_direct_sell: a.is_direct_sell,
-                    buyout_price: a.buyout_price,
-                    top_bid: a.top_bid,
-                    updated: a.updated,
-                })
-                .collect();
-            let verdict = evaluate_riven_price(&listings, time::OffsetDateTime::now_utc());
-            cache.put(weapon_url_name, verdict);
-            (Some(verdict), FetchStatus::Ok)
-        }
-        _ => (stale.map(|s| s.value), FetchStatus::Failed),
-    }
+    cached_or_fetch(cache, weapon_url_name, opts, async {
+        let listings: Vec<ListingInput> = market
+            .auctions_for(weapon_url_name)
+            .await?
+            .iter()
+            .map(|a| ListingInput {
+                is_direct_sell: a.is_direct_sell,
+                buyout_price: a.buyout_price,
+                top_bid: a.top_bid,
+                updated: a.updated,
+            })
+            .collect();
+        Ok(evaluate_riven_price(&listings, time::OffsetDateTime::now_utc()))
+    })
+    .await
 }
 
 /// Index of the highest-platinum reward, if any have a price.
@@ -653,7 +614,7 @@ mod tests {
 
     #[test]
     fn best_pick_prefers_a_close_unmastered_reward_over_a_pricier_mastered_one() {
-        let mastery = MasterySet::from_xp([("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 900_000)]);
+        let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
         let evals = vec![
             matched_eval("Ember Prime Blueprint", Some(100)), // mastered, top plat
             matched_eval("Nova Prime Blueprint", Some(85)),   // unmastered, within 20%
@@ -663,7 +624,7 @@ mod tests {
 
     #[test]
     fn best_pick_falls_back_to_plat_when_the_unmastered_gap_is_too_wide() {
-        let mastery = MasterySet::from_xp([("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 900_000)]);
+        let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
         let evals = vec![
             matched_eval("Ember Prime Blueprint", Some(100)),
             matched_eval("Nova Prime Blueprint", Some(50)), // too far below the top pick

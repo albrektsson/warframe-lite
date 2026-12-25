@@ -5,8 +5,6 @@
 //! per-frame scan, and confirmed-observation handling swapped; this factors
 //! that shell out so a screen only supplies [`ScanLoopBody`].
 
-use std::collections::HashMap;
-use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,31 +57,6 @@ pub trait ScanLoopBody {
     /// save-to-disk and logging). Returns whether anything changed, so the
     /// loop can reset its idle timer.
     fn tick(&mut self) -> impl std::future::Future<Output = bool> + Send;
-}
-
-/// The shared half of every scan loop's tally-agreement application: `tally`
-/// votes a key's value across frames (see [`crate::scan_grid`]'s callers), and
-/// once `agreement` frames agree, `apply` is called with the confirmed value
-/// — but only the first time this session a given key confirms *this*
-/// value, via `session_applied` (a stable count then just refreshes nothing
-/// until it actually changes). Returns whether `apply` was called, so the
-/// caller can fold it into its own `changed` tracking.
-pub fn confirm_once<K: Eq + Hash + Clone>(
-    tally: &wf_ocr::Tally<K>,
-    session_applied: &mut HashMap<K, u32>,
-    key: &K,
-    agreement: u32,
-    apply: impl FnOnce(u32),
-) -> bool {
-    let Some(confirmed) = tally.confirmed(key, agreement) else {
-        return false;
-    };
-    if session_applied.get(key) == Some(&confirmed) {
-        return false;
-    }
-    session_applied.insert(key.clone(), confirmed);
-    apply(confirmed);
-    true
 }
 
 /// Run a screen's scan loop for as long as the process lives: watch

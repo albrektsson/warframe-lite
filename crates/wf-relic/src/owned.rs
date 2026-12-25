@@ -19,7 +19,7 @@
 //! while the continuous OCR scan loop only ever produces a noisier
 //! frame-agreement estimate ([`apply_confirmed_count`]). OCR needs a much
 //! higher agreement bar to overwrite an exact `MemScan` count than to update
-//! its own `Ocr` ones — see `src/main.rs`'s `RELIC_AGREEMENT_MEMSCAN_OVERRIDE`
+//! its own `Ocr` ones — see `src/scan_session.rs`'s `AGREEMENT_OVER_MEMSCAN`
 //! — so a lucky pair of misread frames can't casually clobber a value read
 //! directly from game memory. Once OCR does clear that higher bar, the entry
 //! reverts to plain `Ocr` provenance and the normal, lower bar applies again.
@@ -85,8 +85,8 @@ pub struct OwnedEntry {
 /// revision). `wf-mem`'s mem-scan reads the game's own inventory payload
 /// directly and is exact; the OCR scan loop only ever reaches agreement
 /// across noisy frame reads. Used to raise the OCR overwrite bar against an
-/// exact reading — see [`apply_confirmed_count`] and `src/main.rs`'s
-/// `RELIC_AGREEMENT_MEMSCAN_OVERRIDE`.
+/// exact reading — see [`apply_confirmed_count`] and `src/scan_session.rs`'s
+/// `AGREEMENT_OVER_MEMSCAN`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     #[default]
@@ -95,7 +95,7 @@ pub enum Source {
 }
 
 /// The persisted owned-relic set: relic display code → refinement → entry.
-/// Serialised to `owned-relics.json` (see [`crate::OWNED_RELICS_FILE`]).
+/// Serialised to `owned-relics.json` (see [`crate::inventory`]).
 pub type OwnedRelics = HashMap<String, HashMap<Refinement, OwnedEntry>>;
 
 /// Counts older than this are flagged stale in the UI — a hint that the entry
@@ -278,7 +278,7 @@ pub fn apply_confirmed_count(
 /// one — `None` if the entry doesn't exist or has no count yet (Seen-only).
 /// Used by the OCR scan loop to pick the agreement bar an incoming reading
 /// must clear before [`apply_confirmed_count`] is called (see
-/// `src/main.rs`'s `RELIC_AGREEMENT_MEMSCAN_OVERRIDE`).
+/// `src/scan_session.rs`'s `AGREEMENT_OVER_MEMSCAN`).
 pub fn count_source(owned: &OwnedRelics, code: &str, refinement: Refinement) -> Option<Source> {
     let entry = owned.get(code)?.get(&refinement)?;
     entry.count.as_ref()?;
@@ -295,11 +295,25 @@ pub fn count_source(owned: &OwnedRelics, code: &str, refinement: Refinement) -> 
 /// self-corrects a stale-high OCR entry for a relic that's since been fully
 /// consumed in a Foundry build, which OCR's own scan loop structurally can't
 /// do (a refined relic's card just disappears from the grid — see ADR-0010).
-pub fn apply_exact_snapshot(owned: &mut OwnedRelics, snapshot: &[(String, Refinement, u32)]) {
+///
+/// That proof only holds for an entry `can_name` accepts, i.e. one the
+/// snapshot's catalogue could have decoded: any other absent entry is kept,
+/// and counted in the return value (see [`crate::inventory`]).
+pub(crate) fn apply_exact_snapshot(
+    owned: &mut OwnedRelics,
+    snapshot: &[(String, Refinement, u32)],
+    can_name: impl Fn(&str, Refinement) -> bool,
+) -> usize {
+    let mut kept = 0;
     let keys: std::collections::HashSet<(&str, Refinement)> =
         snapshot.iter().map(|(code, r, _)| (code.as_str(), *r)).collect();
     owned.retain(|code, by_ref| {
-        by_ref.retain(|r, _| keys.contains(&(code.as_str(), *r)));
+        by_ref.retain(|r, _| {
+            let in_snapshot = keys.contains(&(code.as_str(), *r));
+            let unprovable = !in_snapshot && !can_name(code, *r);
+            kept += usize::from(unprovable);
+            in_snapshot || unprovable
+        });
         !by_ref.is_empty()
     });
     let fetched_at = wf_cache::now_unix();
@@ -309,6 +323,7 @@ pub fn apply_exact_snapshot(owned: &mut OwnedRelics, snapshot: &[(String, Refine
         entry.count = Some(Stamped { value: *value, fetched_at });
         entry.source = Source::MemScan;
     }
+    kept
 }
 
 /// Remove one `(code, refinement)` entry entirely. Used both by a confirmed
@@ -515,6 +530,7 @@ mod tests {
         apply_exact_snapshot(
             &mut owned,
             &[("Axi B3".to_string(), Refinement::Intact, 9), ("Meso B9".to_string(), Refinement::Radiant, 2)],
+            |_, _| true,
         );
         assert_eq!(owned["Axi B3"][&Refinement::Intact].count.as_ref().unwrap().value, 9);
         assert_eq!(owned["Axi B3"][&Refinement::Intact].source, Source::MemScan);
@@ -529,7 +545,7 @@ mod tests {
         // proof of zero, so it must be dropped, not left stale.
         let mut owned: OwnedRelics = HashMap::new();
         apply_confirmed_count(&mut owned, "Lith K1", Refinement::Intact, 3, Source::Ocr);
-        apply_exact_snapshot(&mut owned, &[("Axi B3".to_string(), Refinement::Intact, 9)]);
+        apply_exact_snapshot(&mut owned, &[("Axi B3".to_string(), Refinement::Intact, 9)], |_, _| true);
         assert!(!owned.contains_key("Lith K1"));
         assert!(owned.contains_key("Axi B3"));
     }
@@ -541,7 +557,7 @@ mod tests {
         let mut owned: OwnedRelics = HashMap::new();
         apply_confirmed_count(&mut owned, "Axi B3", Refinement::Intact, 5, Source::Ocr);
         apply_confirmed_count(&mut owned, "Axi B3", Refinement::Radiant, 1, Source::Ocr);
-        apply_exact_snapshot(&mut owned, &[("Axi B3".to_string(), Refinement::Intact, 5)]);
+        apply_exact_snapshot(&mut owned, &[("Axi B3".to_string(), Refinement::Intact, 5)], |_, _| true);
         assert!(owned["Axi B3"].contains_key(&Refinement::Intact));
         assert!(!owned["Axi B3"].contains_key(&Refinement::Radiant));
     }

@@ -1,14 +1,16 @@
 //! Small disk-backed caches under `~/.cache/warframe-lite/`.
 //!
 //! Two shapes:
-//! * [`save_blob`] / [`load_blob`] — a single timestamped value (the item
-//!   catalogue).
+//! * [`Store`] — a directory of single timestamped values, with atomic writes
+//!   and locked read-modify-write; [`save_blob`] / [`load_blob`] are its
+//!   shorthand for the app's own directory.
 //! * [`KeyedCache`] — a persisted `key → timestamped value` map (per-item
 //!   prices), designed to serve **stale data instantly** when the network is
 //!   slow, which is what the few-second relic-selection window needs.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -68,67 +70,136 @@ struct StampedRef<'a, V> {
     fetched_at: u64,
 }
 
-/// Persist a single value as `<cache_dir>/<name>` with the current timestamp.
-pub fn save_blob<V: Serialize>(name: &str, value: &V) -> Result<()> {
-    let path = cache_dir()?.join(name);
-    let wrapped = StampedRef {
-        value,
-        fetched_at: now_unix(),
-    };
-    let bytes = serde_json::to_vec(&wrapped).context("serializing cache blob")?;
-    std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+/// Write `bytes` to `path` so that a concurrent reader only ever sees the old
+/// complete file or the new complete one: a sibling temp file is written first
+/// and renamed over `path` (atomic within one filesystem). A plain
+/// `std::fs::write` truncates in place, and a reader landing in that gap sees
+/// a corrupt file — which [`Store::update`] would then treat as a foreign
+/// format and move aside. Same approach as `wf_config::Config::save`.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().context("cache path has no parent directory")?;
+    let file_name = path.file_name().context("cache path has no file name")?.to_string_lossy();
+    // The counter keeps two threads of one process off the same temp file.
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replacing {}", path.display()));
+    }
     Ok(())
 }
 
-/// Load a single timestamped value from `<cache_dir>/<name>`, if present/valid.
-pub fn load_blob<V: DeserializeOwned>(name: &str) -> Option<Stamped<V>> {
-    let path = cache_dir().ok()?.join(name);
-    let bytes = std::fs::read(&path).ok()?;
-    serde_json::from_slice::<Stamped<V>>(&bytes).ok()
-}
-
-/// [`load_blob`], but absent or unparseable (a legacy/foreign format we can no
-/// longer trust) falls back to `V::default()` — backing up whatever's on disk
-/// under a `.bak` suffix first rather than silently discarding it (ADR-0005's
-/// "back up and start clean" precedent, reused for every schema this applies
-/// to since).
-pub fn load_blob_or_reset<V: DeserializeOwned + Default>(name: &str) -> V {
-    if let Some(s) = load_blob::<V>(name) {
-        return s.value;
-    }
-    if let Ok(dir) = cache_dir() {
-        let path = dir.join(name);
-        if path.exists() {
-            let bak = path.with_extension("json.bak");
-            if std::fs::rename(&path, &bak).is_ok() {
-                tracing::info!("backed up unrecognised {} to {}", path.display(), bak.display());
-            }
+/// Hold an exclusive lock on `path`'s sibling `.lock` file for the guard's
+/// lifetime, serializing read-modify-write cycles across processes (overlay,
+/// browse window, `mem-scan`) and threads. Best-effort: on a filesystem
+/// without lock support the caller proceeds unlocked, as before.
+fn lock_for_update(path: &Path) -> Option<std::fs::File> {
+    let name = path.file_name()?.to_string_lossy();
+    let lock_path = path.with_file_name(format!(".{name}.lock"));
+    let file = std::fs::File::create(&lock_path).ok()?;
+    match file.lock() {
+        Ok(()) => Some(file),
+        Err(e) => {
+            tracing::debug!("could not lock {}: {e}", lock_path.display());
+            None
         }
     }
-    V::default()
 }
 
-/// Read-modify-write `<cache_dir>/<name>`: load what's on disk *now* (via
-/// [`load_blob_or_reset`]), let `f` change it, and save only if `f` returns
-/// `true`. Returns whether a save happened.
-///
-/// For any long-running writer of a file another process also writes (the
-/// overlay's OCR scanners vs. `wf-mem`'s mem-scan, both writing
-/// `owned-relics.json`/`owned-prime-parts.json`): holding a copy loaded at
-/// startup and saving it wholesale silently discards every write made in
-/// between. Not a lock — two writers racing inside the same few
-/// milliseconds can still lose one update — but it narrows the window from
-/// "the overlay's whole uptime" to a single load→save.
-pub fn update_blob<V: Serialize + DeserializeOwned + Default>(
-    name: &str,
-    f: impl FnOnce(&mut V) -> bool,
-) -> Result<bool> {
-    let mut value: V = load_blob_or_reset(name);
-    if !f(&mut value) {
-        return Ok(false);
+/// A directory of timestamped values, one JSON file per name. Writes are
+/// atomic and [`Self::update`] is serialized across processes, so callers
+/// never need to think about who else writes the same file.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    /// The app's own [`cache_dir`].
+    pub fn open() -> Result<Self> {
+        Ok(Self { dir: cache_dir()? })
     }
-    save_blob(name, &value)?;
-    Ok(true)
+
+    /// A store rooted at `dir`, which must exist — for tests.
+    pub fn at(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Persist `value` under `name` with the current timestamp.
+    pub fn save<V: Serialize>(&self, name: &str, value: &V) -> Result<()> {
+        let wrapped = StampedRef { value, fetched_at: now_unix() };
+        let bytes = serde_json::to_vec(&wrapped).context("serializing cache blob")?;
+        write_atomic(&self.dir.join(name), &bytes)
+    }
+
+    /// The value under `name`, if present and valid.
+    pub fn load<V: DeserializeOwned>(&self, name: &str) -> Option<Stamped<V>> {
+        let bytes = std::fs::read(self.dir.join(name)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Read-modify-write `name` under an inter-process lock: `f` changes
+    /// whatever is on disk *now*, and the result is saved only if `f` returns
+    /// `true`. Returns whether a save happened.
+    ///
+    /// An absent file starts from `V::default()`. So does one in a format we
+    /// can no longer parse, after moving it to a `.bak` rather than discarding
+    /// it (ADR-0005's "back up and start clean"). A file that exists but can't
+    /// be *read* is an error: it may be perfectly good.
+    pub fn update<V: Serialize + DeserializeOwned + Default>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&mut V) -> bool,
+    ) -> Result<bool> {
+        let path = self.dir.join(name);
+        let _lock = lock_for_update(&path);
+        let mut value: V = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Stamped<V>>(&bytes) {
+                Ok(s) => s.value,
+                Err(_) => {
+                    back_up(&path)?;
+                    V::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => V::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        if !f(&mut value) {
+            return Ok(false);
+        }
+        self.save(name, &value)?;
+        Ok(true)
+    }
+
+    /// Move `name` aside to its `.bak`, leaving it absent. A no-op if it
+    /// already is.
+    pub fn reset(&self, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        let _lock = lock_for_update(&path);
+        if path.exists() {
+            back_up(&path)?;
+        }
+        Ok(())
+    }
+}
+
+fn back_up(path: &Path) -> Result<()> {
+    let bak = path.with_extension("json.bak");
+    std::fs::rename(path, &bak).with_context(|| format!("backing up {}", path.display()))?;
+    tracing::info!("backed up {} to {}", path.display(), bak.display());
+    Ok(())
+}
+
+/// [`Store::save`] in the app's own [`cache_dir`].
+pub fn save_blob<V: Serialize>(name: &str, value: &V) -> Result<()> {
+    Store::open()?.save(name, value)
+}
+
+/// [`Store::load`] from the app's own [`cache_dir`].
+pub fn load_blob<V: DeserializeOwned>(name: &str) -> Option<Stamped<V>> {
+    Store::open().ok()?.load(name)
 }
 
 /// Where a [`load_or_fetch`] value actually came from — so a UI can tell the
@@ -209,10 +280,7 @@ impl<V: Serialize + DeserializeOwned + Clone> KeyedCache<V> {
         let path = cache_dir()
             .map(|d| d.join(file_name))
             .unwrap_or_else(|_| PathBuf::from(file_name));
-        let map = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<HashMap<String, Stamped<V>>>(&b).ok())
-            .unwrap_or_default();
+        let map = Self::read(&path);
         tracing::debug!("loaded {} cached entries from {}", map.len(), path.display());
         Self {
             path,
@@ -237,7 +305,13 @@ impl<V: Serialize + DeserializeOwned + Clone> KeyedCache<V> {
         );
     }
 
-    /// Persist the whole map to disk (best-effort; logs on failure).
+    fn read(path: &Path) -> HashMap<String, Stamped<V>> {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Persist to disk (best-effort; logs on failure), merging with what other
+    /// processes saved since this cache was loaded: the newer value of each key
+    /// wins, here and on disk.
     pub fn save(&self) {
         if let Err(e) = self.try_save() {
             tracing::warn!("failed to persist cache {}: {e:#}", self.path.display());
@@ -248,10 +322,18 @@ impl<V: Serialize + DeserializeOwned + Clone> KeyedCache<V> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        let map = self.map.lock().unwrap();
+        let _lock = lock_for_update(&self.path);
+        let mut map = self.map.lock().unwrap();
+        for (key, theirs) in Self::read(&self.path) {
+            match map.get(&key) {
+                Some(ours) if ours.fetched_at >= theirs.fetched_at => {}
+                _ => {
+                    map.insert(key, theirs);
+                }
+            }
+        }
         let bytes = serde_json::to_vec(&*map).context("serializing keyed cache")?;
-        std::fs::write(&self.path, bytes).with_context(|| format!("writing {}", self.path.display()))?;
-        Ok(())
+        write_atomic(&self.path, &bytes)
     }
 
     /// Number of cached entries.
@@ -284,46 +366,118 @@ mod tests {
         // cleanup
         if let Ok(dir) = cache_dir() {
             let _ = std::fs::remove_file(dir.join(&name));
+            let _ = std::fs::remove_file(dir.join(format!(".{name}.lock")));
         }
     }
 
     #[test]
-    fn update_blob_preserves_a_write_made_after_the_updater_started() {
-        // Regression: the overlay's OCR scanners used to load their owned set
-        // once at startup and save that copy wholesale on every change, so a
-        // mem-scan written to the same file in between was silently
-        // overwritten. `update_blob` must build on what's on disk *now*.
-        let name = format!("wf-cache-test-update-{}.json", std::process::id());
-        save_blob(&name, &HashMap::from([("stale".to_string(), 1u32)])).unwrap();
+    fn saving_a_keyed_cache_keeps_what_another_process_saved_meanwhile() {
+        let scratch = Scratch::new("merge");
+        let open = || KeyedCache::<u32> { path: scratch.0.join("prices.json"), map: Mutex::default() };
+        let put_at = |c: &KeyedCache<u32>, key: &str, value, fetched_at| {
+            c.map.lock().unwrap().insert(key.to_string(), Stamped { value, fetched_at });
+        };
+        let (overlay, browse) = (open(), open());
+        put_at(&overlay, "shared", 1, 100);
+        put_at(&overlay, "overlay", 2, 100);
+        put_at(&browse, "shared", 3, 200);
+        browse.save();
+        overlay.save();
 
-        // Another writer (mem-scan) replaces the file wholesale.
-        save_blob(&name, &HashMap::from([("memscan".to_string(), 2u32)])).unwrap();
+        let on_disk = KeyedCache::<u32>::read(&overlay.path);
+        assert_eq!(on_disk["shared"].value, 3, "the newer price survives");
+        assert_eq!(on_disk["overlay"].value, 2);
+        assert_eq!(overlay.get("shared").unwrap().value, 3);
+    }
 
-        // The long-running scanner now applies its own reading.
-        let saved = update_blob::<HashMap<String, u32>>(&name, |m| {
-            m.insert("ocr".to_string(), 3);
-            true
-        })
-        .unwrap();
-        assert!(saved);
+    /// An empty scratch directory, removed on drop.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("wf-cache-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
-        let on_disk = load_blob::<HashMap<String, u32>>(&name).unwrap().value;
-        assert_eq!(on_disk.get("memscan"), Some(&2), "mem-scan write was clobbered");
-        assert_eq!(on_disk.get("ocr"), Some(&3));
-        assert_eq!(on_disk.get("stale"), None);
+    type Counts = HashMap<String, u32>;
+
+    #[test]
+    fn update_builds_on_what_another_writer_saved_meanwhile() {
+        // Regression: the OCR scanners once saved a startup-time copy
+        // wholesale, silently undoing a mem-scan written in between.
+        let dir = Scratch::new("update");
+        let store = Store::at(&dir.0);
+        store.save("c.json", &Counts::from([("memscan".to_string(), 2)])).unwrap();
+        assert!(store.update::<Counts>("c.json", |m| m.insert("ocr".into(), 3).is_none()).unwrap());
+        let on_disk = store.load::<Counts>("c.json").unwrap().value;
+        assert_eq!(on_disk, Counts::from([("memscan".to_string(), 2), ("ocr".to_string(), 3)]));
 
         // An updater reporting no change doesn't write.
-        let saved = update_blob::<HashMap<String, u32>>(&name, |m| {
-            m.insert("discarded".to_string(), 4);
-            false
-        })
-        .unwrap();
-        assert!(!saved);
-        assert_eq!(load_blob::<HashMap<String, u32>>(&name).unwrap().value.get("discarded"), None);
+        assert!(!store.update::<Counts>("c.json", |m| { m.clear(); false }).unwrap());
+        assert_eq!(store.load::<Counts>("c.json").unwrap().value.len(), 2);
+    }
 
-        if let Ok(dir) = cache_dir() {
-            let _ = std::fs::remove_file(dir.join(&name));
-        }
+    #[test]
+    fn concurrent_updates_lose_nothing_and_readers_never_see_a_torn_file() {
+        let dir = Scratch::new("race");
+        let store = Store::at(&dir.0);
+        store.save("c.json", &Counts::new()).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let store = store.clone();
+                s.spawn(move || {
+                    for i in 0..25 {
+                        store.update::<Counts>("c.json", |m| m.insert(format!("{t}-{i}"), i).is_none()).unwrap();
+                    }
+                });
+            }
+            let store = store.clone();
+            s.spawn(move || {
+                for _ in 0..200 {
+                    assert!(store.load::<Counts>("c.json").is_some(), "torn read");
+                }
+            });
+        });
+        assert_eq!(store.load::<Counts>("c.json").unwrap().value.len(), 100);
+        assert!(!dir.0.join("c.json.bak").exists());
+    }
+
+    #[test]
+    fn update_backs_up_an_unparseable_file_and_starts_clean() {
+        let dir = Scratch::new("bak");
+        let store = Store::at(&dir.0);
+        std::fs::write(dir.0.join("c.json"), b"legacy").unwrap();
+        assert!(store.update::<Counts>("c.json", |m| m.insert("a".into(), 1).is_none()).unwrap());
+        assert_eq!(std::fs::read(dir.0.join("c.json.bak")).unwrap(), b"legacy");
+        assert_eq!(store.load::<Counts>("c.json").unwrap().value.len(), 1);
+    }
+
+    #[test]
+    fn update_leaves_an_unreadable_file_alone() {
+        // A directory in the file's place: exists, but reading it fails.
+        let dir = Scratch::new("unreadable");
+        let store = Store::at(&dir.0);
+        std::fs::create_dir(dir.0.join("c.json")).unwrap();
+        assert!(store.update::<Counts>("c.json", |_| true).is_err());
+        assert!(dir.0.join("c.json").exists());
+    }
+
+    #[test]
+    fn reset_moves_the_file_aside() {
+        let dir = Scratch::new("reset");
+        let store = Store::at(&dir.0);
+        store.reset("c.json").unwrap();
+        store.save("c.json", &1u32).unwrap();
+        store.reset("c.json").unwrap();
+        assert!(store.load::<u32>("c.json").is_none());
+        assert!(dir.0.join("c.json.bak").exists());
     }
 
     fn run<F: std::future::Future>(f: F) -> F::Output {

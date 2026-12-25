@@ -27,7 +27,7 @@
 //! `…/WeaponParts/PrimeBoHandleBlueprint`), and the app treats owning the
 //! blueprint as owning the part — it doesn't model crafting. So every
 //! `Recipes[]` entry under `/Lotus/Types/Recipes/` ending in `Blueprint` is
-//! surfaced as well; [`wf_relic::owned_part_from_item_type`] later maps each
+//! surfaced as well; [`wf_relic::PartQuantities::part_for_item_type`] later maps each
 //! to its Prime Part (or drops it as non-Prime). Without these, a mem-scan's
 //! exact snapshot would treat every unbuilt blueprint as a confirmed zero.
 //! `PendingRecipes[]` (currently building in the Foundry) is still ignored.

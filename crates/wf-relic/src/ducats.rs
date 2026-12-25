@@ -7,9 +7,10 @@
 
 use std::collections::HashMap;
 
-use crate::mastery::{MasterySet, PrimePart};
-use crate::owned_parts::OwnedPrimeParts;
-use crate::part_market::{reward_label, PartMarketInfo};
+use crate::mastery::MasterySet;
+use crate::prime_part::{reward_label, PrimePart};
+use crate::owned_parts::OwnedParts;
+use crate::part_market::PartMarketInfo;
 use crate::part_quantities::PartQuantities;
 
 /// One owned Prime Part's ducat-efficiency row.
@@ -36,7 +37,7 @@ pub struct DucatPick {
 /// [`reward_label`], resolved by the caller's own bounded-concurrency market
 /// fetch — mirroring `sell_picks`/`farm_picks`'s launch-time pricing).
 pub fn ducat_picks(
-    owned_parts: &OwnedPrimeParts,
+    owned_parts: &OwnedParts,
     part_market: &HashMap<PrimePart, PartMarketInfo>,
     plat_prices: &HashMap<String, Option<u32>>,
     quantities: &PartQuantities,
@@ -44,26 +45,23 @@ pub fn ducat_picks(
 ) -> Vec<DucatPick> {
     let mut picks: Vec<DucatPick> = owned_parts
         .iter()
-        .flat_map(|(prime, parts)| {
-            parts.iter().map(move |(part, count)| {
-                let pp = PrimePart { prime: prime.clone(), part: part.clone() };
-                let label = reward_label(&pp);
-                let ducats = part_market.get(&pp).and_then(|i| i.ducats);
-                let plat = plat_prices.get(&label).copied().flatten();
-                let efficiency = match (ducats, plat) {
-                    (Some(d), Some(p)) if p > 0 => Some(d as f64 / p as f64),
-                    _ => None,
-                };
-                DucatPick {
-                    mastered: mastery.is_mastered(&label),
-                    owned: count.count.value,
-                    build_quantity: quantities.get(&pp),
-                    ducats,
-                    plat,
-                    efficiency,
-                    part: pp,
-                }
-            })
+        .map(|(pp, owned)| {
+            let label = reward_label(&pp);
+            let ducats = part_market.get(&pp).and_then(|i| i.ducats);
+            let plat = plat_prices.get(&label).copied().flatten();
+            let efficiency = match (ducats, plat) {
+                (Some(d), Some(p)) if p > 0 => Some(d as f64 / p as f64),
+                _ => None,
+            };
+            DucatPick {
+                mastered: mastery.is_mastered(&label),
+                owned,
+                build_quantity: quantities.get(&pp),
+                ducats,
+                plat,
+                efficiency,
+                part: pp,
+            }
         })
         .collect();
     picks.sort_by(|a, b| {
@@ -79,8 +77,8 @@ pub fn ducat_picks(
 mod tests {
     use super::*;
 
-    fn owned(entries: Vec<(&str, &str, u32)>) -> OwnedPrimeParts {
-        let mut owned = OwnedPrimeParts::new();
+    fn owned(entries: Vec<(&str, &str, u32)>) -> OwnedParts {
+        let mut owned = crate::OwnedPrimeParts::new();
         for (prime, part, count) in entries {
             crate::owned_parts::apply_count(
                 &mut owned,
@@ -89,7 +87,7 @@ mod tests {
                 crate::owned::Source::Ocr,
             );
         }
-        owned
+        OwnedParts::new(owned, false)
     }
 
     fn market(entries: Vec<(&str, &str, u32)>) -> HashMap<PrimePart, PartMarketInfo> {
@@ -107,7 +105,7 @@ mod tests {
     fn mastered_set() -> MasterySet {
         // Mirrors mastery.rs's own test fixture: Ember Prime mastered, Loki
         // Prime never mentioned (so is_mastered is false for it).
-        MasterySet::from_xp([("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000)])
+        MasterySet::of_primes_for_test(&["Ember Prime"])
     }
 
     #[test]

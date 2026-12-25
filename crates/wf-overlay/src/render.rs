@@ -1,7 +1,7 @@
 //! Renders the live-Fissure info panel to a [`Canvas`].
 
 use anyhow::Result;
-use fontdue::Font;
+pub use fontdue::Font;
 use wf_data::worldstate::{FissureFilter, WorldState};
 
 use crate::canvas::{Canvas, Color};
@@ -147,7 +147,7 @@ pub fn render_panel(
 }
 
 /// One reward row for the reward-result panel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewardRow {
     pub name: String,
     pub plat: Option<u32>,
@@ -345,7 +345,7 @@ pub fn render_relic_panel(rows: &[RelicRow], font: &Font) -> Canvas {
 /// relics have cleared their trust bar to render a real [`render_relic_panel`]
 /// guide — so the player sees the app react to opening the Relics screen
 /// immediately, rather than nothing until the first confirmed relic.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanProgress {
     /// Relics marked Seen this session (see ADR-0009).
     pub seen: usize,

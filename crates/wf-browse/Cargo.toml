@@ -34,3 +34,7 @@ eframe = { version = "0.36", default-features = false, features = [
 # Decodes the bundled window-icon PNG (same mark as wf-tray) into egui's RGBA
 # IconData.
 image.workspace = true
+
+[dev-dependencies]
+# A paused clock for the retry tests in `lazy`.
+tokio = { workspace = true, features = ["test-util"] }

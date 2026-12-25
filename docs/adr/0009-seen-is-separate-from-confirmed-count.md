@@ -105,5 +105,24 @@ mirrors `owned::apply_exact_snapshot`'s absence-is-zero authoritative reset.
 A raw owned-part entry that isn't a Prime component at all (most of a
 typical account's `MiscItems[]` built components are non-Prime gear) is
 silently dropped, not logged — unlike an undecoded relic above, this is the
-ordinary case here, not a name-index gap (see `wf-mem::write_owned_parts`'s
-doc).
+ordinary case here, not a name-index gap (see `wf-mem`'s `save_inventory`).
+
+## Revision (2026-12-25): absence only proves zero for what the catalogue can name
+
+The first revision above treats any entry absent from a mem-scan as a
+confirmed zero, and separately skips entries it can't decode. Together those
+two rules erased data: a relic missing from the name catalogue was skipped
+from the snapshot, so its existing entry looked absent and was deleted. With
+no catalogue at all (offline and nothing cached), nothing decoded and every
+owned relic, Prime Part and Riven was deleted.
+
+So absence is now proof only when the catalogue that decoded the scan could
+have produced the entry. An existing entry the catalogue has no name for is
+kept, and the scan reports how many it kept. A scan with no catalogue changes
+nothing, and doesn't mark Prime Parts as mem-scanned. Neither does a response
+without the expected item list, which is an error rather than an empty
+inventory.
+
+`wf_relic::OwnedInventory` is the one place that applies this rule, and the
+only reader and writer of the owned-state files. The OCR agreement bars
+described above live in `src/scan_session.rs`.

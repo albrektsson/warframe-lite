@@ -8,15 +8,17 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::mastery::PrimePart;
+use crate::prime_part::PrimePart;
 
 const BASE: &str = "https://raw.githubusercontent.com/WFCD/warframe-items/master/data/json";
+// `-v5`: entries also carry the built Prime's own path, which mastery is
+// matched by (see `PartQuantities::prime_at`).
 // `-v4`: entries now carry each part's WFCD `uniqueName` (see
 // `PartQuantities::part_for_item_type`) — bump so a v3 cache, which has none,
 // isn't served for up to a week with mem-scan blueprint decoding silently
-// falling back to the camelCase heuristic. (`-v3` dropped non-tradable
+// failing. (`-v3` dropped non-tradable
 // resource components like Orokin Cell.)
-const CACHE_FILE: &str = "part-quantities-v4.json";
+const CACHE_FILE: &str = "part-quantities-v5.json";
 
 /// Per-category files that carry Prime items today. Fetched individually
 /// rather than the much larger combined `All.json` (~54.5MB vs a few MB per
@@ -117,6 +119,10 @@ struct Entry {
     /// and the older inline WFCD shape that carried no `uniqueName`.
     #[serde(default)]
     unique_name: Option<String>,
+    /// DE's internal path for the built Prime itself, the same for each of its
+    /// parts (`/Lotus/Powersuits/IronFrame/IronFramePrime`).
+    #[serde(default)]
+    prime_path: Option<String>,
 }
 
 /// Build-quantity lookup for Prime Parts, plus each Prime's WFinfo-style
@@ -127,6 +133,7 @@ pub struct PartQuantities {
     map: HashMap<(String, String), u32>,
     categories: HashMap<String, EquipmentCategory>,
     by_unique_name: HashMap<String, PrimePart>,
+    prime_by_path: HashMap<String, String>,
 }
 
 impl PartQuantities {
@@ -139,14 +146,16 @@ impl PartQuantities {
                 Some((u, PrimePart { prime: e.prime.clone(), part: e.part.clone() }))
             })
             .collect();
+        let prime_by_path =
+            entries.iter().filter_map(|e| Some((e.prime_path.clone()?, e.prime.clone()))).collect();
         let map = entries.into_iter().map(|e| ((e.prime, e.part), e.quantity)).collect();
-        Self { map, categories, by_unique_name }
+        Self { map, categories, by_unique_name, prime_by_path }
     }
 
     /// An empty lookup — every [`Self::get`] call returns `None`. For tests
     /// and callers with no quantity data available yet.
     pub fn empty() -> Self {
-        Self { map: HashMap::new(), categories: HashMap::new(), by_unique_name: HashMap::new() }
+        Self::new(Vec::new())
     }
 
     /// Build a lookup directly from `(prime, part, quantity)` triples, for
@@ -164,6 +173,7 @@ impl PartQuantities {
                     quantity,
                     category: EquipmentCategory::Other,
                     unique_name: None,
+                    prime_path: None,
                 })
                 .collect(),
         )
@@ -183,6 +193,7 @@ impl PartQuantities {
                     quantity,
                     category,
                     unique_name: None,
+                    prime_path: None,
                 })
                 .collect(),
         )
@@ -201,9 +212,38 @@ impl PartQuantities {
                     quantity,
                     category: EquipmentCategory::Other,
                     unique_name: Some(unique_name.to_string()),
+                    prime_path: None,
                 })
                 .collect(),
         )
+    }
+
+    /// One Prime per `(internal path, name)`, for tests exercising
+    /// [`Self::prime_at`].
+    pub fn from_paths_for_test(primes: Vec<(&str, &str)>) -> Self {
+        Self::new(
+            primes
+                .into_iter()
+                .map(|(path, prime)| Entry {
+                    prime: prime.to_string(),
+                    part: "Blueprint".to_string(),
+                    quantity: 1,
+                    category: EquipmentCategory::Other,
+                    unique_name: None,
+                    prime_path: Some(path.to_string()),
+                })
+                .collect(),
+        )
+    }
+
+    /// The Prime whose built item has internal path `item_type`, if any.
+    pub fn prime_at(&self, item_type: &str) -> Option<&str> {
+        self.prime_by_path.get(item_type).map(String::as_str)
+    }
+
+    /// Whether no Prime is known at all (the catalogue never loaded).
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 
     /// How many of `part` a full build requires, if known.
@@ -258,10 +298,8 @@ impl PartQuantities {
     }
 
     /// Whether `prime` is a known Prime item name in this catalogue — the
-    /// authoritative check [`crate::mastery::inventory_prime_part`] uses to
-    /// accept or reject an OCR'd Inventory/Sell card label, replacing a raw
-    /// `"Prime"` substring heuristic (see issue #37's catalog-matching
-    /// decision).
+    /// test for which absences a mem-scan can vouch for (see
+    /// [`crate::OwnedInventory`]).
     pub fn has_prime(&self, prime: &str) -> bool {
         self.map.keys().any(|(p, _)| p == prime)
     }
@@ -292,6 +330,8 @@ impl PartQuantities {
 #[derive(Debug, Deserialize)]
 struct RawItem {
     name: String,
+    #[serde(default, rename = "uniqueName")]
+    unique_name: Option<String>,
     #[serde(default, rename = "isPrime")]
     is_prime: bool,
     #[serde(default)]
@@ -369,6 +409,7 @@ fn parse_category(
                     quantity: c.item_count,
                     category,
                     unique_name: c.unique_name,
+                    prime_path: i.unique_name.clone(),
                 })
             })
         })
@@ -439,6 +480,7 @@ mod tests {
             quantity: 1,
             category: EquipmentCategory::Warframe,
             unique_name: None,
+            prime_path: None,
         }));
         assert!(!entries.iter().any(|e| e.prime == "Ash"));
     }
@@ -641,5 +683,31 @@ mod tests {
         )]);
         assert_eq!(quantities.category_for("Carrier Prime"), EquipmentCategory::Companion);
         assert_eq!(quantities.category_for("Nonexistent Prime"), EquipmentCategory::Other);
+    }
+
+    /// The naming rules in [`crate::prime_part`] and [`Self::prime_at`]'s
+    /// one-path-per-Prime assumption, checked against today's real catalogues.
+    /// `cargo test -p wf-relic -- --ignored live_`
+    #[tokio::test]
+    #[ignore = "downloads the live WFCD catalogues"]
+    async fn live_every_prime_reward_names_exactly_one_known_part() {
+        let client = wf_data::http_client();
+        let quantities = PartQuantities::new(fetch(&client).await.unwrap());
+        let paths: std::collections::HashSet<&String> = quantities.prime_by_path.values().collect();
+        assert_eq!(paths.len(), quantities.primes().len(), "every Prime has its own path");
+        assert_eq!(paths.len(), quantities.prime_by_path.len(), "no Prime has two paths");
+
+        let relics = crate::RelicIndex::load_cached(&client, Duration::ZERO).await.unwrap();
+        let unknown: std::collections::BTreeSet<&str> = relics
+            .all()
+            .iter()
+            .flat_map(|r| &r.rewards)
+            .map(|r| r.item_name.as_str())
+            .filter(|name| name.split_whitespace().any(|w| w == "Prime"))
+            // A Kubrow collar, which WFCD doesn't list as a Prime.
+            .filter(|name| !name.starts_with("Kavasa Prime"))
+            .filter(|name| quantities.get(&crate::prime_part(name)).is_none())
+            .collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
     }
 }

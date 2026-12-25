@@ -56,6 +56,11 @@ impl ItemIndex {
         Ok((Self::new(items), origin))
     }
 
+    /// Every catalogue entry.
+    pub fn all(&self) -> &[Item] {
+        &self.items
+    }
+
     /// Number of catalogue entries.
     pub fn len(&self) -> usize {
         self.items.len()

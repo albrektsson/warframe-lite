@@ -44,10 +44,7 @@ pub use foundry::{parse_foundry, FoundryState, OwnedRecipe, PendingBuild};
 pub use inventory::{fetch_inventory, fetch_inventory_reporting};
 pub use level_keys::{parse_level_keys, LevelKey, LevelKeyState};
 pub use owned_parts::{parse_owned_parts, OwnedPartRaw, OwnedPartsState};
-pub use persist::{
-    write_owned_parts, write_owned_relics, write_owned_rivens, PartsWriteReport, RelicsWriteReport,
-    RivensWriteReport,
-};
+pub use persist::{save_inventory, Saved, Section, SectionReport};
 pub use process::{find_pids, scan_authz, Authz};
 pub use relics::{parse_owned_relics, OwnedRelic, OwnedRelicState};
 pub use riven::{parse_rivens, Riven, RivenState, RivenStat};

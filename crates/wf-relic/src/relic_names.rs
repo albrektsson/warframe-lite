@@ -20,7 +20,7 @@
 //! suffix `Bronze`/`Silver`/`Gold`/`Platinum` maps exactly to
 //! Intact/Exceptional/Flawless/Radiant.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -79,23 +79,41 @@ struct Entry {
 /// Raw owned-relic internal name → decoded [`RelicIdentity`] lookup.
 pub struct RelicNameIndex {
     by_unique_name: HashMap<String, RelicIdentity>,
+    /// `(display, refinement label)` of every identity above.
+    nameable: HashSet<(String, String)>,
 }
 
 impl RelicNameIndex {
     fn new(entries: Vec<Entry>) -> Self {
-        Self { by_unique_name: entries.into_iter().map(|e| (e.unique_name, e.identity)).collect() }
+        Self::from_pairs(entries.into_iter().map(|e| (e.unique_name, e.identity)))
+    }
+
+    fn from_pairs(pairs: impl IntoIterator<Item = (String, RelicIdentity)>) -> Self {
+        let by_unique_name: HashMap<_, _> = pairs.into_iter().collect();
+        let nameable = by_unique_name.values().map(|id| (id.display(), id.refinement.clone())).collect();
+        Self { by_unique_name, nameable }
+    }
+
+    /// Whether some raw name decodes to `code` at `refinement` — i.e. whether
+    /// a scan decoded with this index would have listed it if it were owned.
+    pub fn can_name(&self, code: &str, refinement: crate::Refinement) -> bool {
+        self.nameable.contains(&(code.to_string(), format!("{refinement:?}")))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_unique_name.is_empty()
     }
 
     /// An empty index — every [`Self::lookup`] call returns `None`. For tests
     /// and callers with no name data available yet.
     pub fn empty() -> Self {
-        Self { by_unique_name: HashMap::new() }
+        Self::from_pairs([])
     }
 
     /// Build an index directly from `(unique_name, identity)` pairs, for
     /// tests that need known entries without going through a fetch.
     pub fn from_entries_for_test(entries: Vec<(String, RelicIdentity)>) -> Self {
-        Self { by_unique_name: entries.into_iter().collect() }
+        Self::from_pairs(entries)
     }
 
     /// The decoded identity for a raw owned-relic `item_type` (e.g. from

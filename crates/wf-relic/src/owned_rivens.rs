@@ -16,58 +16,31 @@ use crate::riven_decode::DecodedRiven;
 /// recent mem-scan. No stable per-riven id exists in the raw mobile
 /// inventory payload (`crates/wf-mem/src/riven.rs::Riven` doesn't carry
 /// one), so entries aren't keyed — a full list, replaced wholesale on every
-/// scan (see [`apply_exact_snapshot`]).
+/// scan (see [`crate::OwnedInventory::replace_rivens`]).
 pub type OwnedRivens = Vec<DecodedRiven>;
 
-/// The file `rivens.json` is cached under, via `wf_cache::load_blob`/
-/// `save_blob` — written by `wf-mem`'s mem-scan persist path
-/// (`write_owned_rivens`), read by `wf-browse`'s Rivens tab.
-pub const OWNED_RIVENS_FILE: &str = "rivens.json";
-
-/// Replace the owned-riven set with a fresh mem-scan reading wholesale — no
-/// prior entry survives untouched, since (unlike Prime Parts, which also
-/// gets narrower per-card OCR updates) a riven mem-scan always covers every
-/// currently-owned Unveiled riven in one pass. See the module doc.
-pub fn apply_exact_snapshot(owned: &mut OwnedRivens, snapshot: Vec<DecodedRiven>) {
-    *owned = snapshot;
+/// A minimal riven for `weapon_name`, for tests across this crate.
+#[cfg(test)]
+pub(crate) fn riven_for_test(weapon_name: &str) -> DecodedRiven {
+    DecodedRiven {
+        weapon_name: weapon_name.to_string(),
+        weapon_unique_name: format!("/Lotus/Weapons/{weapon_name}"),
+        mod_category: crate::riven_catalogue::RivenModCategory::Rifle,
+        polarity: None,
+        mastery_req: None,
+        rank: 8,
+        rerolls: 0,
+        stats: Vec::new(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::riven_catalogue::RivenModCategory;
-
-    fn riven(weapon_name: &str) -> DecodedRiven {
-        DecodedRiven {
-            weapon_name: weapon_name.to_string(),
-            weapon_unique_name: format!("/Lotus/Weapons/{weapon_name}"),
-            mod_category: RivenModCategory::Rifle,
-            polarity: None,
-            mastery_req: None,
-            rank: 8,
-            rerolls: 0,
-            stats: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn apply_exact_snapshot_replaces_the_whole_set() {
-        let mut owned: OwnedRivens = vec![riven("Old Riven")];
-        apply_exact_snapshot(&mut owned, vec![riven("New Riven A"), riven("New Riven B")]);
-        assert_eq!(owned.len(), 2);
-        assert!(!owned.iter().any(|r| r.weapon_name == "Old Riven"));
-    }
-
-    #[test]
-    fn apply_exact_snapshot_of_an_empty_scan_clears_the_set() {
-        let mut owned: OwnedRivens = vec![riven("Old Riven")];
-        apply_exact_snapshot(&mut owned, Vec::new());
-        assert!(owned.is_empty());
-    }
 
     #[test]
     fn owned_rivens_roundtrips_through_json() {
-        let owned: OwnedRivens = vec![riven("Soma Prime")];
+        let owned: OwnedRivens = vec![riven_for_test("Soma Prime")];
         let json = serde_json::to_string(&owned).unwrap();
         let back: OwnedRivens = serde_json::from_str(&json).unwrap();
         assert_eq!(back.len(), 1);

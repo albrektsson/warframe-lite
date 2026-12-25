@@ -21,8 +21,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::mastery::PrimePart;
 use crate::owned::{OwnedCount, Source};
+use crate::prime_part::{current_part_name, PrimePart};
 
 /// One owned-Prime-Part-component reading: a [`Stamped`](wf_cache::Stamped)
 /// count plus which scanner last wrote it (see module doc and
@@ -34,51 +34,70 @@ pub struct PartCount {
 }
 
 /// The persisted owned-Prime-Part set: Built Prime → part label → entry.
-/// Serialised to `owned-prime-parts.json` (see
-/// [`OWNED_PRIME_PARTS_FILE`]), mirroring [`crate::OwnedRelics`]'s
+/// Serialised to `owned-prime-parts.json` (see [`crate::inventory`]),
+/// mirroring [`crate::OwnedRelics`]'s
 /// `code → refinement → entry` shape one level down (part label instead of
 /// refinement).
 pub type OwnedPrimeParts = HashMap<String, HashMap<String, PartCount>>;
 
-/// The file `owned-prime-parts.json` is cached under, via
-/// `wf_cache::load_blob`/`save_blob` — written by both the Inventory/Sell OCR
-/// scanner and `wf-mem`'s mem-scan (ADR-0001, ADR-0003). Shared so every
-/// consumer (the overlay's scanner, `wf-browse`) names the same file.
-pub const OWNED_PRIME_PARTS_FILE: &str = "owned-prime-parts.json";
-
-/// Marker file recording that a `wf-mem` mem-scan of Prime Part ownership has
-/// completed at least once (written unconditionally by the mem-scan persist
-/// path right after it successfully replaces [`OWNED_PRIME_PARTS_FILE`] via
-/// [`apply_exact_snapshot`] — even when that snapshot was empty, since an
-/// all-zero inventory is exactly the case [`get_or_confirmed_zero`] needs to
-/// tell apart from "never scanned").
-pub const OWNED_PARTS_MEM_SCANNED_MARKER_FILE: &str = "owned-prime-parts-mem-scanned.json";
+/// Move counts saved under a part's former name to its current one (see
+/// [`current_part_name`]). A count already under the current name wins.
+pub(crate) fn rename_old_parts(owned: &mut OwnedPrimeParts) {
+    for parts in owned.values_mut() {
+        let old: Vec<String> = parts.keys().filter(|k| current_part_name(k) != k.as_str()).cloned().collect();
+        for name in old {
+            if let Some(count) = parts.remove(&name) {
+                parts.entry(current_part_name(&name).to_string()).or_insert(count);
+            }
+        }
+    }
+}
 
 /// How many of `part` the player owns, if it's ever been scanned. `None`
 /// means unknown — no scanner has ever observed this part — never zero (see
 /// ADR-0011's "never guess an unknown quantity" precedent, applied here to
 /// Prime Part counts rather than build quantities).
-pub fn get(owned: &OwnedPrimeParts, part: &PrimePart) -> Option<u32> {
+fn get(owned: &OwnedPrimeParts, part: &PrimePart) -> Option<u32> {
     owned.get(&part.prime)?.get(&part.part).map(|c| c.count.value)
 }
 
-/// [`get`], but once the player's Prime Part inventory has been mem-scanned
-/// at least once (`mem_scanned` — see [`OWNED_PARTS_MEM_SCANNED_MARKER_FILE`]),
-/// a missing entry becomes `Some(0)` instead of `None`. This isn't guessing:
-/// [`apply_exact_snapshot`]'s own contract already treats "absent from a
-/// mem-scan snapshot" as authoritative proof of zero, not missing data — so
-/// surfacing that absence as unknown here would just reintroduce the
-/// ambiguity the mem-scan already resolved. With `mem_scanned` false (an
-/// account that's only ever used the lower-trust, opt-in OCR scanner, which
-/// never proves a zero), this is identical to [`get`].
-pub fn get_or_confirmed_zero(owned: &OwnedPrimeParts, part: &PrimePart, mem_scanned: bool) -> Option<u32> {
-    get(owned, part).or(mem_scanned.then_some(0))
+/// The owned Prime Parts as consumers see them: the scanned counts plus what
+/// a *missing* count means. Built by [`crate::OwnedInventory::parts`].
+#[derive(Debug, Clone, Default)]
+pub struct OwnedParts {
+    counts: OwnedPrimeParts,
+    mem_scanned: bool,
+}
+
+impl OwnedParts {
+    /// `mem_scanned`: whether a mem-scan has ever covered these counts. Only
+    /// a mem-scan proves a zero; the OCR scanner just hasn't seen the part.
+    pub fn new(counts: OwnedPrimeParts, mem_scanned: bool) -> Self {
+        Self { counts, mem_scanned }
+    }
+
+    /// How many of `part` the player owns: `Some(0)` is a confirmed zero,
+    /// `None` is unknown — never conflated (ADR-0011's "never guess"). A
+    /// missing entry is a confirmed zero once a mem-scan has run, because a
+    /// mem-scan lists everything the player owns (ADR-0009).
+    pub fn count(&self, part: &PrimePart) -> Option<u32> {
+        get(&self.counts, part).or(self.mem_scanned.then_some(0))
+    }
+
+    /// Every part with a scanned count.
+    pub fn iter(&self) -> impl Iterator<Item = (PrimePart, u32)> + '_ {
+        self.counts.iter().flat_map(|(prime, parts)| {
+            parts.iter().map(move |(part, c)| {
+                (PrimePart { prime: prime.clone(), part: part.clone() }, c.count.value)
+            })
+        })
+    }
 }
 
 /// The [`Source`] of `part`'s current count, if it has one — `None` if the
 /// part has never been scanned. Used by the OCR scan loop to pick the
 /// agreement bar an incoming reading must clear before [`apply_count`] is
-/// called (see `src/ocr_enabled.rs`'s `INVENTORY_AGREEMENT_MEMSCAN_OVERRIDE`,
+/// called (see `src/scan_session.rs`'s `AGREEMENT_OVER_MEMSCAN`,
 /// mirroring `crate::count_source`'s relic equivalent).
 pub fn source(owned: &OwnedPrimeParts, part: &PrimePart) -> Option<Source> {
     Some(owned.get(&part.prime)?.get(&part.part)?.source)
@@ -106,10 +125,24 @@ pub fn apply_count(owned: &mut OwnedPrimeParts, part: &PrimePart, value: u32, so
 /// self-correction `crate::apply_exact_snapshot` gives relics, for the same
 /// class of staleness (a part fully consumed in a Foundry build since the
 /// last OCR pass) OCR's own scan loop can't itself prove.
-pub fn apply_exact_snapshot(owned: &mut OwnedPrimeParts, snapshot: &[(PrimePart, u32)]) {
+///
+/// Entries of a prime `can_name` rejects are kept and counted instead, as in
+/// `crate::owned::apply_exact_snapshot`. Judged per prime, not per part: a
+/// part label the catalogue doesn't list for a prime it *does* know is a stale
+/// spelling, not something the scan could have missed.
+pub(crate) fn apply_exact_snapshot(
+    owned: &mut OwnedPrimeParts,
+    snapshot: &[(PrimePart, u32)],
+    can_name: impl Fn(&str) -> bool,
+) -> usize {
+    let mut kept = 0;
     let keys: std::collections::HashSet<(&str, &str)> =
         snapshot.iter().map(|(pp, _)| (pp.prime.as_str(), pp.part.as_str())).collect();
     owned.retain(|prime, by_part| {
+        if !can_name(prime) {
+            kept += by_part.len();
+            return true;
+        }
         by_part.retain(|part, _| keys.contains(&(prime.as_str(), part.as_str())));
         !by_part.is_empty()
     });
@@ -120,6 +153,7 @@ pub fn apply_exact_snapshot(owned: &mut OwnedPrimeParts, snapshot: &[(PrimePart,
             PartCount { count: OwnedCount { value: *value, fetched_at }, source: Source::MemScan },
         );
     }
+    kept
 }
 
 #[cfg(test)]
@@ -169,22 +203,22 @@ mod tests {
     }
 
     #[test]
-    fn get_or_confirmed_zero_is_none_without_a_mem_scan() {
+    fn count_is_none_without_a_mem_scan() {
         let owned = OwnedPrimeParts::new();
-        assert_eq!(get_or_confirmed_zero(&owned, &pp("Ember Prime", "Systems"), false), None);
+        assert_eq!(OwnedParts::new(owned, false).count(&pp("Ember Prime", "Systems")), None);
     }
 
     #[test]
-    fn get_or_confirmed_zero_is_zero_after_a_mem_scan_when_absent() {
+    fn count_is_zero_after_a_mem_scan_when_absent() {
         let owned = OwnedPrimeParts::new();
-        assert_eq!(get_or_confirmed_zero(&owned, &pp("Ember Prime", "Systems"), true), Some(0));
+        assert_eq!(OwnedParts::new(owned, true).count(&pp("Ember Prime", "Systems")), Some(0));
     }
 
     #[test]
-    fn get_or_confirmed_zero_prefers_a_real_reading_over_the_flag() {
+    fn count_prefers_a_real_reading_over_the_flag() {
         let mut owned = OwnedPrimeParts::new();
         apply_count(&mut owned, &pp("Ember Prime", "Systems"), 3, Source::Ocr);
-        assert_eq!(get_or_confirmed_zero(&owned, &pp("Ember Prime", "Systems"), true), Some(3));
+        assert_eq!(OwnedParts::new(owned, true).count(&pp("Ember Prime", "Systems")), Some(3));
     }
 
     #[test]
@@ -214,6 +248,7 @@ mod tests {
         apply_exact_snapshot(
             &mut owned,
             &[(pp("Ember Prime", "Systems"), 3), (pp("Rhino Prime", "Chassis"), 1)],
+            |_| true,
         );
         assert_eq!(get(&owned, &pp("Ember Prime", "Systems")), Some(3));
         assert_eq!(source(&owned, &pp("Ember Prime", "Systems")), Some(Source::MemScan));
@@ -224,7 +259,7 @@ mod tests {
     fn apply_exact_snapshot_clears_entries_absent_from_the_snapshot() {
         let mut owned = OwnedPrimeParts::new();
         apply_count(&mut owned, &pp("Ember Prime", "Systems"), 3, Source::Ocr);
-        apply_exact_snapshot(&mut owned, &[(pp("Rhino Prime", "Chassis"), 1)]);
+        apply_exact_snapshot(&mut owned, &[(pp("Rhino Prime", "Chassis"), 1)], |_| true);
         assert_eq!(get(&owned, &pp("Ember Prime", "Systems")), None);
         assert_eq!(get(&owned, &pp("Rhino Prime", "Chassis")), Some(1));
     }
@@ -234,7 +269,7 @@ mod tests {
         let mut owned = OwnedPrimeParts::new();
         apply_count(&mut owned, &pp("Ember Prime", "Systems"), 3, Source::Ocr);
         apply_count(&mut owned, &pp("Ember Prime", "Chassis"), 2, Source::Ocr);
-        apply_exact_snapshot(&mut owned, &[(pp("Ember Prime", "Systems"), 3)]);
+        apply_exact_snapshot(&mut owned, &[(pp("Ember Prime", "Systems"), 3)], |_| true);
         assert_eq!(get(&owned, &pp("Ember Prime", "Systems")), Some(3));
         assert_eq!(get(&owned, &pp("Ember Prime", "Chassis")), None);
     }

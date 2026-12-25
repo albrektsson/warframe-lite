@@ -35,3 +35,15 @@ cache/fetch machinery, a new rate limiter scoped to
 `RivenMarketClient::auctions_for` only. Does not touch the Relics & Plan
 tab's existing lazy-fetch machinery (ADR-0012) or the other warframe.market
 endpoints' concurrency handling.
+
+## Revision (2026-12-25): shared lazy-fetch code, separate limits
+
+Keeping Riven Verdicts away from ADR-0012's machinery left two copies of the
+same claim, cooldown and retry logic. Both now use `wf-browse`'s `lazy`
+module. What this ADR decided still holds: Verdicts have their own fetch, their
+own longer timeout and the rate limiter scoped to auctions-search, and no
+limiter applies to the other warframe.market endpoints.
+
+Results are also shown one by one as they arrive rather than once the whole
+batch is done, which matters most here: at ~15 requests a minute, a batch can
+take a while.

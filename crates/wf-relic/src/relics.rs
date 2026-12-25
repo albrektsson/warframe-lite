@@ -12,7 +12,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::index::{levenshtein, normalize, ItemIndex};
-use crate::mastery::{built_name, prime_part, MasterySet, PrimePart};
+use crate::mastery::MasterySet;
+use crate::prime_part::{built_name, prime_part, PrimePart};
 use crate::owned::RelicEvidence;
 use crate::part_quantities::PartQuantities;
 
@@ -197,7 +198,7 @@ fn worst_off_part(
     relic: &RelicInfo,
     mastery: &MasterySet,
     quantities: &PartQuantities,
-    owned_parts: &crate::OwnedPrimeParts,
+    owned_parts: &crate::OwnedParts,
 ) -> Option<PartsOwnedSummary> {
     let mut parts: Vec<PrimePart> = Vec::new();
     for r in unmastered_rewards(relic, mastery) {
@@ -213,7 +214,7 @@ fn worst_off_part(
     // among scanned parts, ascending owned/need ratio (need defaults to 1
     // when unknown) puts the least-progressed part first.
     let key = |p: &PrimePart| -> (bool, f32) {
-        match crate::owned_parts::get(owned_parts, p) {
+        match owned_parts.count(p) {
             None => (false, 0.0),
             Some(o) => {
                 let need = quantities.get(p).unwrap_or(1).max(1);
@@ -223,26 +224,24 @@ fn worst_off_part(
     };
     parts.sort_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
     let worst = parts.remove(0);
-    let owned = crate::owned_parts::get(owned_parts, &worst);
+    let owned = owned_parts.count(&worst);
     let need = quantities.get(&worst);
     Some(PartsOwnedSummary { part: worst, owned, need, more: parts.len() })
 }
 
-/// Rank picks by value: highest plat first, then most unmastered rewards.
-pub fn rank(picks: &mut [RelicPick]) {
-    picks.sort_by(|a, b| {
-        b.plat
-            .unwrap_or(0)
-            .cmp(&a.plat.unwrap_or(0))
-            .then(b.unmastered.len().cmp(&a.unmastered.len()))
-    });
+/// The order picks rank in by value: highest plat first, then most unmastered
+/// rewards.
+pub fn rank_order(a: &RelicPick, b: &RelicPick) -> std::cmp::Ordering {
+    b.plat
+        .unwrap_or(0)
+        .cmp(&a.plat.unwrap_or(0))
+        .then(b.unmastered.len().cmp(&a.unmastered.len()))
 }
 
-/// The file `owned-relics.json` is cached under, via `wf_cache::load_blob`/
-/// `save_blob` — the OCR scanner's only persisted record of Owned relic
-/// counts (ADR-0001, ADR-0003). Shared so every consumer (the CLI's scanner
-/// and reader, `wf-browse`) names the same file.
-pub const OWNED_RELICS_FILE: &str = "owned-relics.json";
+/// Sort picks by [`rank_order`].
+pub fn rank(picks: &mut [RelicPick]) {
+    picks.sort_by(rank_order);
+}
 
 /// The era prefix of a relic display label, e.g. `"Axi H3"` → `"Axi"`.
 pub fn tier_of(relic_display: &str) -> &str {
@@ -289,13 +288,7 @@ pub struct RelicContext<'a> {
     pub index: &'a RelicIndex,
     pub mastery: &'a MasterySet,
     pub quantities: &'a PartQuantities,
-    pub owned_parts: &'a crate::OwnedPrimeParts,
-    /// Whether `owned_parts` reflects at least one completed `wf-mem`
-    /// mem-scan (see [`crate::owned_parts::OWNED_PARTS_MEM_SCANNED_MARKER_FILE`]).
-    /// Passed to [`crate::owned_parts::get_or_confirmed_zero`] so a part
-    /// absent from `owned_parts` renders as confirmed-zero rather than
-    /// unknown once a mem-scan has actually run.
-    pub mem_scanned_parts: bool,
+    pub owned_parts: &'a crate::OwnedParts,
 }
 
 /// Every owned relic — mastered or not — as a priced, ranked [`RelicPick`],
@@ -498,12 +491,6 @@ pub struct MasteryEntry {
 /// flagged mastered/Unmastered — the universe for the Mastery browser.
 /// Every Prime currently drops from some Relic, so no catalogue beyond the one
 /// already loaded for relic browsing is needed. Sorted alphabetically.
-///
-/// Checks mastery against the already-built prime name (e.g. "Ember Prime")
-/// rather than the raw reward name `unmastered` uses (e.g. "Ember Prime
-/// Systems Blueprint") — safe because `MasterySet::is_mastered`'s own
-/// `reward_core` normalisation strips "Prime" and component words either way,
-/// so both call shapes reduce to the same core token.
 pub fn mastery_browser(index: &RelicIndex, mastery: &MasterySet) -> Vec<MasteryEntry> {
     let mut primes: Vec<String> = Vec::new();
     for relic in index.all() {
@@ -556,7 +543,7 @@ pub struct PrimePartGroup {
     /// following ADR-0011's "never guess an unknown quantity" precedent).
     /// Exception: once a mem-scan has completed at least once, an absent
     /// part is confirmed-zero rather than unknown (see
-    /// [`crate::owned_parts::get_or_confirmed_zero`]) — that scan's own
+    /// [`crate::OwnedParts::count`]) — that scan's own
     /// snapshot semantics already treat absence as proof, not silence.
     pub owned: Option<u32>,
     /// Owned relics that can drop this part — empty when none of the player's
@@ -723,8 +710,7 @@ pub fn mastery_plan(
                             .then_with(|| a.relic_display.cmp(&b.relic_display))
                     });
                     let build_quantity = ctx.quantities.get(&pp);
-                    let owned =
-                        crate::owned_parts::get_or_confirmed_zero(ctx.owned_parts, &pp, ctx.mem_scanned_parts);
+                    let owned = ctx.owned_parts.count(&pp);
                     PrimePartGroup { part: pp, build_quantity, owned, relics }
                 })
                 .collect();
@@ -733,7 +719,7 @@ pub fn mastery_plan(
                     continue;
                 }
                 let pp = PrimePart { prime: prime.clone(), part: part_label };
-                let owned = crate::owned_parts::get_or_confirmed_zero(ctx.owned_parts, &pp, ctx.mem_scanned_parts);
+                let owned = ctx.owned_parts.count(&pp);
                 parts.push(PrimePartGroup { part: pp, build_quantity: Some(quantity), owned, relics: Vec::new() });
             }
             parts.sort_by(|a, b| a.part.part.cmp(&b.part.part));
@@ -1048,9 +1034,7 @@ mod tests {
 
     #[test]
     fn unmastered_dedups_by_built_prime_and_skips_forma() {
-        let mastery = MasterySet::from_xp([
-            ("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000), // mastered
-        ]);
+        let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
         let r = relic(
             "Meso E1",
             &[
@@ -1110,9 +1094,7 @@ mod tests {
         // — mastery_plan/relics_cmd would hide it, but the Sell tab must show
         // it: a fully-mastered relic is the clearest "sell, don't crack" case.
         let idx = RelicIndex::new(vec![relic("Meso E1", &["Ember Prime Blueprint"])]);
-        let mastery = MasterySet::from_xp([
-            ("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000),
-        ]);
+        let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
         let owned = HashMap::from([("Meso E1".to_string(), 3)]);
         let prices = HashMap::from([("meso_e1_relic".to_string(), Some(12))]);
 
@@ -1123,8 +1105,7 @@ mod tests {
                 index: &idx,
                 mastery: &mastery,
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1148,8 +1129,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1181,8 +1161,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1193,7 +1172,7 @@ mod tests {
     fn sell_picks_parts_owned_is_none_for_a_fully_mastered_relic() {
         let idx = RelicIndex::new(vec![relic("Meso E1", &["Ember Prime Blueprint"])]);
         let mastery =
-            MasterySet::from_xp([("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000)]);
+            MasterySet::of_primes_for_test(&["Ember Prime"]);
         let owned = HashMap::from([("Meso E1".to_string(), 3)]);
 
         let picks = sell_picks(
@@ -1203,8 +1182,7 @@ mod tests {
                 index: &idx,
                 mastery: &mastery,
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1240,8 +1218,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &quantities,
-                owned_parts: &owned_parts,
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::new(owned_parts, false),
             },
         );
 
@@ -1284,8 +1261,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &quantities,
-                owned_parts: &owned_parts,
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::new(owned_parts, false),
             },
         );
 
@@ -1305,9 +1281,7 @@ mod tests {
             ),
             relic("Lith G4", &["Ember Prime Chassis Blueprint"]), // same built prime, elsewhere
         ]);
-        let mastery = MasterySet::from_xp([
-            ("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000), // mastered
-        ]);
+        let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
         let entries = mastery_browser(&idx, &mastery);
 
         // Ember Prime appears once despite three reward rows across two relics.
@@ -1350,7 +1324,7 @@ mod tests {
             relic("Lith G4", &["Ember Prime Blueprint"]), // fully mastered relic
         ]);
         let mastery =
-            MasterySet::from_xp([("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000)]);
+            MasterySet::of_primes_for_test(&["Ember Prime"]);
         let owned = HashMap::from([
             ("Axi A1".to_string(), RelicEvidence::Confirmed(5)),
             ("Meso N11".to_string(), RelicEvidence::Confirmed(2)),
@@ -1365,8 +1339,7 @@ mod tests {
                 index: &idx,
                 mastery: &mastery,
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1422,8 +1395,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &quantities,
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: true,
+                owned_parts: &crate::OwnedParts::new(Default::default(), true),
             },
         );
         let citrine = plans.iter().find(|p| p.prime == "Citrine Prime").unwrap();
@@ -1466,8 +1438,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1500,8 +1471,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1530,8 +1500,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &quantities,
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1562,8 +1531,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &PartQuantities::empty(),
-                owned_parts: &owned_parts,
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::new(owned_parts, false),
             },
         );
 
@@ -1577,7 +1545,7 @@ mod tests {
 
     #[test]
     fn mastery_plan_carries_confirmed_zero_for_an_unscanned_part_once_mem_scanned() {
-        // Same fixture as the test above, but with `mem_scanned_parts: true`:
+        // Same fixture as the test above, but with a mem-scanned `OwnedParts`:
         // Link has no entry in `owned_parts`, but since a mem-scan snapshot
         // treats absence as authoritative zero (see `apply_exact_snapshot`),
         // the plan should surface `Some(0)`, not `None`.
@@ -1599,8 +1567,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &PartQuantities::empty(),
-                owned_parts: &owned_parts,
-                mem_scanned_parts: true,
+                owned_parts: &crate::OwnedParts::new(owned_parts, true),
             },
         );
 
@@ -1627,8 +1594,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1669,8 +1635,7 @@ mod tests {
                 index: &idx,
                 mastery: &MasterySet::default(),
                 quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedPrimeParts::new(),
-                mem_scanned_parts: false,
+                owned_parts: &crate::OwnedParts::default(),
             },
         );
 
@@ -1682,9 +1647,7 @@ mod tests {
 
     #[test]
     fn farm_reward_names_lists_distinct_mastered_prime_rewards_of_owned_relics() {
-        let mastery = MasterySet::from_xp([
-            ("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000), // mastered
-        ]);
+        let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
         let idx = RelicIndex::new(vec![
             relic(
                 "Meso E1",
@@ -1728,10 +1691,7 @@ mod tests {
 
     #[test]
     fn farm_picks_selects_the_highest_priced_mastered_reward_per_relic() {
-        let mastery = MasterySet::from_xp([
-            ("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000),
-            ("/Lotus/Powersuits/Trinity/TrinityPrime".to_string(), 9_000_000),
-        ]);
+        let mastery = MasterySet::of_primes_for_test(&["Ember Prime", "Trinity Prime"]);
         let idx = RelicIndex::new(vec![relic_with_rarity(
             "Meso E1",
             &[
@@ -1772,10 +1732,7 @@ mod tests {
 
     #[test]
     fn farm_picks_ranked_by_price_descending() {
-        let mastery = MasterySet::from_xp([
-            ("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000),
-            ("/Lotus/Powersuits/Volt/VoltPrime".to_string(), 9_000_000),
-        ]);
+        let mastery = MasterySet::of_primes_for_test(&["Ember Prime", "Volt Prime"]);
         let idx = RelicIndex::new(vec![
             relic("Meso E1", &["Ember Prime Blueprint"]),
             relic("Axi A1", &["Volt Prime Blueprint"]),
@@ -1797,7 +1754,7 @@ mod tests {
     #[test]
     fn farm_picks_unresolved_price_is_none_not_dropped() {
         let mastery =
-            MasterySet::from_xp([("/Lotus/Powersuits/Ember/EmberPrime".to_string(), 9_000_000)]);
+            MasterySet::of_primes_for_test(&["Ember Prime"]);
         let idx = RelicIndex::new(vec![relic("Meso E1", &["Ember Prime Blueprint"])]);
         let owned = HashMap::from([("Meso E1".to_string(), 1)]);
 

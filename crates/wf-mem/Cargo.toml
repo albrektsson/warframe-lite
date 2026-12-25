@@ -11,10 +11,9 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
-# For `persist::write_owned_relics` (#72): the decode+snapshot+apply+save
-# logic shared by `wf-lite mem-scan` and `wf-browse`'s Home-tab Scan Memory
-# button, moved here out of `wf-lite`'s `src/main.rs` so both call one
-# implementation. Neither crate depends back on `wf-mem` — no circularity.
+# For `persist::save_inventory`: decoding a scanned payload with wf-relic's
+# catalogues and saving it to `wf_relic::OwnedInventory`. Neither crate depends
+# back on `wf-mem`.
 wf-relic.workspace = true
 wf-cache.workspace = true
 # For the `Polarity` type (#104/ADR-0018): the riven mem-scan parse site

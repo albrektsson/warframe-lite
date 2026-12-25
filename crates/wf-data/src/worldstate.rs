@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 const BASE: &str = "https://api.warframestat.us";
 
 /// A single active Void Fissure.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Fissure {
     /// Human-readable node, e.g. "Hepit (Void)".
@@ -82,7 +82,7 @@ impl FissureFilter {
 
 /// The slice of world-state warframe-lite consumes: just the live Fissures
 /// (see ADR-0007 — general world state is out of scope).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WorldState {
     pub fissures: Vec<Fissure>,
