@@ -253,7 +253,7 @@ pub fn mark_seen(owned: &mut OwnedRelics, code: &str, refinement: Refinement) ->
 /// value replaces the count, refreshes its last-seen stamp, and implies Seen
 /// (a confirmed count is definitionally also a clean identity read). `source`
 /// is stamped onto the entry (ADR-0009's revision) so a later call can tell
-/// what this exact count came from — the caller (`src/main.rs`'s OCR scan
+/// what this exact count came from — the caller (`wf-lite`'s OCR scan
 /// loop) is expected to have already checked [`count_source`] and raised its
 /// agreement bar before calling this with [`Source::Ocr`] over an existing
 /// [`Source::MemScan`] entry.

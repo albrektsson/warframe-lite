@@ -366,7 +366,7 @@ pub(crate) async fn poll(args: PollArgs) {
     // Consecutive world-state fetch failures — backs off the poll cadence
     // instead of hammering a struggling warframestat.us at a fixed interval
     // forever (issue #100; mirrors the overlay's own worldstate refresh loop
-    // in `src/main.rs`).
+    // in `src/overlay.rs`).
     let mut consecutive_failures: u32 = 0;
     loop {
         let interval = wf_data::poll::jitter(

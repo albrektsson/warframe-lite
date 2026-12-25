@@ -11,7 +11,7 @@
 use anyhow::Result;
 use wf_config::Config;
 
-use crate::SharedScreen;
+use crate::screen::SharedScreen;
 
 const MSG: &str = "OCR isn't compiled into this build — rebuild without `--no-default-features` (see README.md).";
 

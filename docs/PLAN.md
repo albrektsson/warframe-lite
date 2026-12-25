@@ -80,7 +80,7 @@ warframe-lite/
 │  ├─ wf-overlay/     # Wayland wlr-layer-shell surface + rendering (wgpu/egui)
 │  ├─ wf-relic/       # relic reward picker: OCR results → prices/ducats → best pick
 │  └─ wf-mem/         # (Phase 4, optional) process_vm_readv inventory reader
-└─ src/main.rs        # daemon: hotkeys, orchestration, config
+└─ src/             # wf-lite: main.rs dispatches commands, one file per area
 ```
 
 **Suggested crates (all mature):**

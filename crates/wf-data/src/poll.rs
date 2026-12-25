@@ -1,9 +1,8 @@
 //! Shared polling helpers: failure backoff and startup/interval jitter.
 //!
-//! Originally lived only in the overlay's worldstate refresh loop
-//! (`worldstate_retry_interval` in `src/main.rs`); lifted here so wf-browse's
-//! own poll loops can reuse the same behavior instead of reimplementing it
-//! (issue #100).
+//! Originally lived only in the overlay's worldstate refresh loop; lifted here
+//! so wf-browse's own poll loops can reuse the same behavior instead of
+//! reimplementing it (issue #100).
 
 use std::time::Duration;
 

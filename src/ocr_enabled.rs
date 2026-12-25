@@ -18,7 +18,9 @@ mod scan_session;
 
 use reward_watch::{read_rewards, RewardWatch, MIN_REWARDS};
 
-use crate::{load_mastery, mastery_with, print_reward_table, reward_rows, SharedScreen};
+use crate::catalogues::{load_mastery, load_vaulted, mastery_with};
+use crate::relics::{print_reward_table, reward_rows};
+use crate::screen::SharedScreen;
 
 /// Build the reward-screen candidate-centre geometry, applying any
 /// `[overlay]` config overrides (see issue #6) on top of the built-in
@@ -70,7 +72,7 @@ pub(crate) async fn relic_file(config: &Config) -> Result<()> {
 
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
     let cache = wf_relic::price_cache();
-    let vaulted = crate::load_vaulted(&client, &index).await;
+    let vaulted = load_vaulted(&client, &index).await;
     let evals = wf_relic::evaluate_cached(
         &names,
         &index,
@@ -399,7 +401,7 @@ pub(crate) async fn relic_scan(config: &Config) -> Result<()> {
 
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
     let cache = wf_relic::price_cache();
-    let vaulted = crate::load_vaulted(&client, &index).await;
+    let vaulted = load_vaulted(&client, &index).await;
     let evals = wf_relic::evaluate_cached(
         &names,
         &index,
