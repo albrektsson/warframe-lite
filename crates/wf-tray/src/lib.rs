@@ -315,7 +315,7 @@ impl ksni::Tray for WfTray {
                 CheckmarkItem {
                     label: "Overlay shown".into(),
                     checked: self.overlay_visible,
-                    activate: Box::new(|this: &mut Self| {
+                    activate: Box::new(|this: &mut Self, _| {
                         this.overlay_visible = !this.overlay_visible;
                         let command = if this.overlay_visible { Command::Show } else { Command::Hide };
                         if let Err(e) = control::send(&command) {
@@ -330,7 +330,7 @@ impl ksni::Tray for WfTray {
                 StandardItem {
                     label: "Stop overlay".into(),
                     icon_name: "media-playback-stop".into(),
-                    activate: Box::new(|this: &mut Self| this.stop_overlay()),
+                    activate: Box::new(|this: &mut Self, _| this.stop_overlay()),
                     ..Default::default()
                 }
                 .into(),
@@ -340,7 +340,7 @@ impl ksni::Tray for WfTray {
                 StandardItem {
                     label: "Start overlay".into(),
                     icon_name: "media-playback-start".into(),
-                    activate: Box::new(|this: &mut Self| this.start_overlay()),
+                    activate: Box::new(|this: &mut Self, _| this.start_overlay()),
                     ..Default::default()
                 }
                 .into(),
@@ -351,7 +351,7 @@ impl ksni::Tray for WfTray {
             CheckmarkItem {
                 label: "Auto-start with game".into(),
                 checked: self.auto_start,
-                activate: Box::new(|this: &mut Self| this.auto_start = !this.auto_start),
+                activate: Box::new(|this: &mut Self, _| this.auto_start = !this.auto_start),
                 ..Default::default()
             }
             .into(),
@@ -368,7 +368,7 @@ impl ksni::Tray for WfTray {
                 // as of #72, but only one code path should exist here, so
                 // this goes straight to `browse` rather than through the
                 // `settings` alias.
-                activate: Box::new(|_| run_detached(&["browse"])),
+                activate: Box::new(|_, _| run_detached(&["browse"])),
                 ..Default::default()
             }
             .into(),
@@ -377,7 +377,7 @@ impl ksni::Tray for WfTray {
             StandardItem {
                 label: "Browse…".into(),
                 icon_name: "view-list-details".into(),
-                activate: Box::new(|_| run_detached(&["browse"])),
+                activate: Box::new(|_, _| run_detached(&["browse"])),
                 ..Default::default()
             }
             .into(),
@@ -386,7 +386,7 @@ impl ksni::Tray for WfTray {
             StandardItem {
                 label: "Detect account id".into(),
                 icon_name: "system-search".into(),
-                activate: Box::new(|_| run_detached(&["detect-account"])),
+                activate: Box::new(|_, _| run_detached(&["detect-account"])),
                 ..Default::default()
             }
             .into(),
@@ -400,7 +400,7 @@ impl ksni::Tray for WfTray {
                 // permission/game-running check. Runs on a detached thread
                 // (see `run_scan`) so the blocking child wait never stalls
                 // the tray's DBus event loop.
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     let scan_status = this.scan_status.clone();
                     std::thread::spawn(move || run_scan(scan_status));
                 }),
@@ -413,7 +413,7 @@ impl ksni::Tray for WfTray {
             StandardItem {
                 label: "Quit".into(),
                 icon_name: "application-exit".into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     this.stop_own_overlay();
                     std::process::exit(0);
                 }),

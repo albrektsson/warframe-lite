@@ -260,7 +260,7 @@ impl BrowseApp {
         painter.rect_stroke(rect, 6, egui::Stroke::new(1.5, stroke), egui::StrokeKind::Outside);
         painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Overlay", egui::FontId::proportional(12.0), egui::Color32::WHITE);
 
-        let response = ui.interact(rect, ui.id().with("browse_settings_drag_box"), egui::Sense::click_and_drag());
+        let response = ui.interact(rect, ui.scope_id().with("browse_settings_drag_box"), egui::Sense::click_and_drag());
         if response.drag_started() {
             self.dragging_placement = true;
             let pointer = response.interact_pointer_pos().unwrap_or(rect.center());
