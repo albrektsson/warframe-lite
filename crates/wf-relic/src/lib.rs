@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn best_pick_matches_plat_when_the_top_pick_is_already_unmastered() {
-        let mastery = MasterySet::default();
+        let mastery = MasterySet::of_primes_for_test(&[]);
         let evals = vec![matched_eval("Ember Prime Blueprint", Some(100)), matched_eval("Nova Prime Blueprint", Some(50))];
         assert_eq!(best_pick(&evals, &mastery), Some(0));
     }

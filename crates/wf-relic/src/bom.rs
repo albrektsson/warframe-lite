@@ -168,7 +168,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &idx,
-            &MasterySet::default(),
+            &MasterySet::of_primes_for_test(&[]),
             &quantities,
             &crate::OwnedParts::default(),
         );
@@ -191,7 +191,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &idx,
-            &MasterySet::default(),
+            &MasterySet::of_primes_for_test(&[]),
             &quantities,
             &crate::OwnedParts::default(),
         );
@@ -217,7 +217,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &idx,
-            &MasterySet::default(),
+            &MasterySet::of_primes_for_test(&[]),
             &quantities,
             &crate::OwnedParts::new(Default::default(), true),
         );
@@ -253,7 +253,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &idx,
-            &MasterySet::default(),
+            &MasterySet::of_primes_for_test(&[]),
             &quantities,
             &crate::OwnedParts::new(owned_parts, false),
         );
@@ -286,7 +286,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &idx,
-            &MasterySet::default(),
+            &MasterySet::of_primes_for_test(&[]),
             &quantities,
             &crate::OwnedParts::new(owned_parts, false),
         );
@@ -316,7 +316,7 @@ mod tests {
             &prices,
             &HashMap::new(),
             &idx,
-            &MasterySet::default(),
+            &MasterySet::of_primes_for_test(&[]),
             &quantities,
             &crate::OwnedParts::default(),
         );

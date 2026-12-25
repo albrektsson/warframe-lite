@@ -26,8 +26,9 @@ pub struct DucatPick {
     pub plat: Option<u32>,
     /// `ducats / plat`, `None` when either side is unresolved.
     pub efficiency: Option<f64>,
-    /// Whether this part's Built prime has already been mastered.
-    pub mastered: bool,
+    /// Whether this part's Built prime has already been mastered; `None` when
+    /// mastery is unknown.
+    pub mastered: Option<bool>,
 }
 
 /// Rank every owned Prime Part by [Ducat efficiency](https://en.wikipedia.org/wiki/Ducat)
@@ -54,7 +55,7 @@ pub fn ducat_picks(
                 _ => None,
             };
             DucatPick {
-                mastered: mastery.is_mastered(&label),
+                mastered: mastery.status(&label),
                 owned,
                 build_quantity: quantities.get(&pp),
                 ducats,
@@ -179,7 +180,7 @@ mod tests {
 
         let ember = picks.iter().find(|p| p.part.prime == "Ember Prime").unwrap();
         let loki = picks.iter().find(|p| p.part.prime == "Loki Prime").unwrap();
-        assert!(ember.mastered);
-        assert!(!loki.mastered);
+        assert_eq!(ember.mastered, Some(true));
+        assert_eq!(loki.mastered, Some(false));
     }
 }

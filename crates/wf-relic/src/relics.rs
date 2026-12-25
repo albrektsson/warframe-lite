@@ -483,8 +483,8 @@ pub fn farm_picks(
 pub struct MasteryEntry {
     /// Built prime name, e.g. "Ember Prime".
     pub prime: String,
-    /// Whether `prime` has been mastered.
-    pub mastered: bool,
+    /// Whether `prime` has been mastered; `None` when mastery is unknown.
+    pub mastered: Option<bool>,
 }
 
 /// Every distinct built prime across the relic catalogue's reward tables,
@@ -508,7 +508,7 @@ pub fn mastery_browser(index: &RelicIndex, mastery: &MasterySet) -> Vec<MasteryE
     primes
         .into_iter()
         .map(|prime| {
-            let mastered = mastery.is_mastered(&prime);
+            let mastered = mastery.status(&prime);
             MasteryEntry { prime, mastered }
         })
         .collect()
@@ -1053,7 +1053,7 @@ mod tests {
         // Requiem relics drop Requiem Mods / Ayatan Sculptures / Riven Slivers —
         // mastery never applies to these, so they must never appear as
         // "unmastered" (they'd otherwise always look needed).
-        let mastery = MasterySet::default();
+        let mastery = MasterySet::of_primes_for_test(&[]);
         let r = relic("Requiem I", &["Xata", "Ayatan Amber Star", "Riven Sliver", "Lohk Prime"]);
         assert_eq!(r.unmastered(&mastery), vec!["Lohk Prime".to_string()]);
     }
@@ -1127,7 +1127,7 @@ mod tests {
             &prices,
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &PartQuantities::empty(),
                 owned_parts: &crate::OwnedParts::default(),
             },
@@ -1159,7 +1159,7 @@ mod tests {
             &prices,
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &PartQuantities::empty(),
                 owned_parts: &crate::OwnedParts::default(),
             },
@@ -1216,7 +1216,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &quantities,
                 owned_parts: &crate::OwnedParts::new(owned_parts, false),
             },
@@ -1259,7 +1259,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &quantities,
                 owned_parts: &crate::OwnedParts::new(owned_parts, false),
             },
@@ -1287,9 +1287,9 @@ mod tests {
         // Ember Prime appears once despite three reward rows across two relics.
         assert_eq!(entries.len(), 2);
         let ember = entries.iter().find(|e| e.prime == "Ember Prime").unwrap();
-        assert!(ember.mastered);
+        assert_eq!(ember.mastered, Some(true));
         let trinity = entries.iter().find(|e| e.prime == "Trinity Prime").unwrap();
-        assert!(!trinity.mastered);
+        assert_eq!(trinity.mastered, Some(false));
     }
 
     #[test]
@@ -1300,16 +1300,16 @@ mod tests {
             "Requiem I",
             &["Xata", "Ayatan Amber Star", "Riven Sliver", "Lohk Prime"],
         )]);
-        let entries = mastery_browser(&idx, &MasterySet::default());
+        let entries = mastery_browser(&idx, &MasterySet::of_primes_for_test(&[]));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].prime, "Lohk Prime");
-        assert!(!entries[0].mastered);
+        assert_eq!(entries[0].mastered, Some(false));
     }
 
     #[test]
     fn mastery_browser_sorts_alphabetically() {
         let idx = RelicIndex::new(vec![relic("Axi A1", &["Volt Prime Blueprint", "Ash Prime Blueprint"])]);
-        let entries = mastery_browser(&idx, &MasterySet::default());
+        let entries = mastery_browser(&idx, &MasterySet::of_primes_for_test(&[]));
         assert_eq!(
             entries.iter().map(|e| e.prime.as_str()).collect::<Vec<_>>(),
             vec!["Ash Prime", "Volt Prime"]
@@ -1393,7 +1393,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &quantities,
                 owned_parts: &crate::OwnedParts::new(Default::default(), true),
             },
@@ -1436,7 +1436,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &PartQuantities::empty(),
                 owned_parts: &crate::OwnedParts::default(),
             },
@@ -1469,7 +1469,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &PartQuantities::empty(),
                 owned_parts: &crate::OwnedParts::default(),
             },
@@ -1498,7 +1498,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &quantities,
                 owned_parts: &crate::OwnedParts::default(),
             },
@@ -1529,7 +1529,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &PartQuantities::empty(),
                 owned_parts: &crate::OwnedParts::new(owned_parts, false),
             },
@@ -1565,7 +1565,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &PartQuantities::empty(),
                 owned_parts: &crate::OwnedParts::new(owned_parts, true),
             },
@@ -1592,7 +1592,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &PartQuantities::empty(),
                 owned_parts: &crate::OwnedParts::default(),
             },
@@ -1633,7 +1633,7 @@ mod tests {
             &HashMap::new(),
             &RelicContext {
                 index: &idx,
-                mastery: &MasterySet::default(),
+                mastery: &MasterySet::of_primes_for_test(&[]),
                 quantities: &PartQuantities::empty(),
                 owned_parts: &crate::OwnedParts::default(),
             },
@@ -1725,7 +1725,7 @@ mod tests {
         ]);
         let owned = HashMap::from([("Axi A1".to_string(), 1), ("Lith C3".to_string(), 0)]);
 
-        let picks = farm_picks(&owned, &HashMap::new(), &idx, &MasterySet::default());
+        let picks = farm_picks(&owned, &HashMap::new(), &idx, &MasterySet::of_primes_for_test(&[]));
 
         assert!(picks.is_empty());
     }

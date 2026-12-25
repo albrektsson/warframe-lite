@@ -331,7 +331,11 @@ async fn mem_scan_cmd(config: &Config) -> Result<()> {
 
     println!("\n== mem-scan: Owned but Unmastered ==");
     let mastery = load_mastery(config, &client).await;
-    print_owned_but_unmastered(&owned_but_unmastered(&equipment, &mastery, &load_quantities(&client).await));
+    if mastery.is_known() {
+        print_owned_but_unmastered(&owned_but_unmastered(&equipment, &mastery, &load_quantities(&client).await));
+    } else {
+        println!("  unknown — your mastery could not be read");
+    }
 
     // A non-zero exit is how the tray learns that part of the scan was lost.
     let failed: Vec<String> =
@@ -534,10 +538,7 @@ fn owned_but_unmastered<'a>(
 }
 
 /// Print the owned-but-unmastered cross-reference in the app's existing
-/// output style (cf. `print_level_keys`). With no `account_id` configured,
-/// `mastery` is empty (`load_mastery`'s documented "indicators simply off"
-/// convention), so every owned Prime prints here rather than none — expected,
-/// not a bug.
+/// output style (cf. `print_level_keys`).
 #[cfg(feature = "mem-scan")]
 fn print_owned_but_unmastered(items: &[&wf_mem::OwnedItem]) {
     if items.is_empty() {
@@ -655,7 +656,7 @@ mod mem_scan_tests {
         let equipment = wf_mem::OwnedEquipment {
             items: vec![owned("/Lotus/Powersuits/Excalibur/ExcaliburPrimeSuit")],
         };
-        let mastery = wf_relic::MasterySet::default(); // nothing mastered
+        let mastery = wf_relic::MasterySet::of_primes_for_test(&[]); // nothing mastered
 
         let gaps = owned_but_unmastered(&equipment, &mastery, &catalogue());
         assert_eq!(gaps.len(), 1);
@@ -679,7 +680,7 @@ mod mem_scan_tests {
     fn owned_but_unmastered_ignores_non_prime_equipment() {
         let equipment =
             wf_mem::OwnedEquipment { items: vec![owned("/Lotus/Powersuits/Volt/VoltSuit")] };
-        let mastery = wf_relic::MasterySet::default();
+        let mastery = wf_relic::MasterySet::of_primes_for_test(&[]);
 
         assert!(owned_but_unmastered(&equipment, &mastery, &catalogue()).is_empty());
     }
@@ -1276,15 +1277,16 @@ fn print_reward_table(evals: &[wf_relic::RewardEval], mastery: &wf_relic::Master
     for (i, e) in evals.iter().enumerate() {
         let mark = if Some(i) == best_pick { " ⭐pick" } else { "" };
         let name = e.matched_name.as_deref().unwrap_or("(no match)");
-        let mastered = e
-            .matched_name
-            .as_deref()
-            .is_some_and(|n| mastery.is_mastered(n));
+        let mastered = match e.matched_name.as_deref().map(|n| mastery.status(n)) {
+            Some(Some(true)) => "MASTERED",
+            Some(None) => "unknown",
+            Some(Some(false)) | None => "—",
+        };
         println!(
             "  {:<26} {:>6}  {:<9} {} ({:.0}%){}",
             truncate_str(name, 26),
             e.plat.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
-            if mastered { "MASTERED" } else { "—" },
+            mastered,
             truncate_str(&e.ocr, 22),
             e.score * 100.0,
             mark
@@ -1336,16 +1338,20 @@ async fn load_quantities(client: &reqwest::Client) -> wf_relic::PartQuantities {
     })
 }
 
-/// Load the player's mastered set (cached) if an account id is configured,
-/// otherwise an empty set (mastery indicators simply off).
+/// Load the player's mastered set (cached), unknown without an account id or a
+/// readable profile.
 async fn load_mastery(config: &Config, client: &reqwest::Client) -> wf_relic::MasterySet {
-    match &config.account_id {
+    let loaded = match &config.account_id {
         Some(id) => {
             let catalogue = load_quantities(client).await;
             wf_relic::mastery::load_cached(client, id, MASTERY_TTL, &catalogue).await
         }
-        None => wf_relic::MasterySet::default(),
-    }
+        None => Err(anyhow::anyhow!("no account id set; see `wf-lite detect-account`")),
+    };
+    loaded.unwrap_or_else(|e| {
+        tracing::warn!("mastery unknown, treating every Prime as if unmastered: {e:#}");
+        wf_relic::MasterySet::unknown()
+    })
 }
 
 /// Best-effort reward-name → vaulted-status lookup (see
