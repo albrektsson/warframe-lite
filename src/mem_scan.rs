@@ -15,7 +15,7 @@ use crate::catalogues::{load_quantities, mastery_with};
 /// once by `main`'s top-level `Result` handling.
 pub(crate) async fn mem_scan_cmd(config: &Config) -> Result<()> {
     let client = wf_data::http_client();
-    let raw = wf_mem::scan_and_fetch(&client).await?;
+    let raw = wf_mem::scan_and_fetch(&client, config.account_id.as_deref()).await?;
 
     // Saved before anything is printed: the payload can't be fetched again for
     // `SCAN_COOLDOWN`, so no display problem may cost it.

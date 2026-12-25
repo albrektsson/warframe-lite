@@ -36,7 +36,7 @@ const ACCOUNT_ID_LEN: usize = 24;
 /// How far apart the two fields may be.
 const MAX_FIELD_DISTANCE: usize = 8 << 10;
 /// Overlap between memory-scan chunks, so authz straddling a chunk boundary is
-/// never missed: the longest [`find_authz`] can match, and some.
+/// never missed: the longest [`find_session`] can match, and some.
 const OVERLAP: usize = MAX_FIELD_DISTANCE + 256;
 
 /// Memory is read in fixed-size chunks (rather than one allocation per
@@ -129,10 +129,47 @@ fn permission_hint(e: std::io::Error, pid: i32) -> anyhow::Error {
     }
 }
 
-/// Scan every readable region of `pid`'s memory for the session authz and
-/// return the first found. Single linear pass, no retry: a scan that finds
-/// nothing is a plain error, not something this function retries on its own.
-pub fn scan_authz(pid: i32) -> Result<Authz> {
+/// What a scan can find of the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Session {
+    Whole(Authz),
+    /// The game has let go of the login response by the time we look, and its
+    /// start, where the account id is, tends to be overwritten first.
+    /// `nearby_id` is from other data close by: likely the player's own, but
+    /// not certain to be.
+    NonceOnly { nonce: String, nearby_id: Option<String> },
+}
+
+/// Scan `pid`'s memory for the session authz. `saved_account` is the player's
+/// account id if it's known, for when only the nonce can be found.
+pub fn scan_authz(pid: i32, saved_account: Option<&str>) -> Result<Authz> {
+    match scan_session(pid)? {
+        Session::Whole(authz) => Ok(authz),
+        Session::NonceOnly { nonce, .. } => {
+            let account_id = saved_account.map(str::trim).filter(|id| !id.is_empty()).context(
+                "found the session token, but not which account it belongs to — save your account id \
+                 first (Detect on the Home tab, or `wf-lite detect-account`), then retry",
+            )?;
+            Ok(Authz { account_id: account_id.to_string(), nonce })
+        }
+    }
+}
+
+/// Scan `pid`'s memory for the player's account id. Verify it before relying on
+/// it: it may be from data that is merely close to the session's.
+pub fn scan_account_id(pid: i32) -> Result<String> {
+    match scan_session(pid)? {
+        Session::Whole(authz) => Ok(authz.account_id),
+        Session::NonceOnly { nearby_id, .. } => {
+            nearby_id.context("found the session token in the game's memory, but no account id with it")
+        }
+    }
+}
+
+/// Scan every readable region of `pid`'s memory for the session and return the
+/// first found. Single linear pass, no retry: a scan that finds nothing is a
+/// plain error, not something this function retries on its own.
+fn scan_session(pid: i32) -> Result<Session> {
     let regions = readable_regions(pid)?;
     let mem = fs::File::open(format!("/proc/{pid}/mem")).map_err(|e| permission_hint(e, pid))?;
     let mut buf = vec![0u8; CHUNK_SIZE];
@@ -154,7 +191,7 @@ fn scan_region(
     region: Region,
     buf: &mut [u8],
     read_at: impl Fn(&mut [u8], u64) -> io::Result<usize>,
-) -> Option<Authz> {
+) -> Option<Session> {
     let mut offset = region.start;
     // Where the unreadable stretch we're in started, if we're in one.
     let mut gap: Option<u64> = None;
@@ -171,8 +208,8 @@ fn scan_region(
             continue;
         }
         gap = None;
-        if let Some(authz) = find_authz(&buf[..n]) {
-            return Some(authz);
+        if let Some(session) = find_session(&buf[..n]) {
+            return Some(session);
         }
         let reached_end = offset + n as u64 >= region.end;
         offset += if reached_end || n <= OVERLAP { n } else { n - OVERLAP } as u64;
@@ -180,24 +217,62 @@ fn scan_region(
     None
 }
 
-/// The first session authz in `buf`, in either of its forms.
-fn find_authz(buf: &[u8]) -> Option<Authz> {
-    find_login_response(buf).or_else(|| find_query_string(buf))
+/// The first session in `buf`, in either of its forms.
+fn find_session(buf: &[u8]) -> Option<Session> {
+    find_login_response(buf).or_else(|| find_query_string(buf).map(Session::Whole))
 }
 
-/// `{"id":"<account id>",...,"Nonce":<digits>,...}`. Plenty of other data has an
-/// `"id"`, so it only counts as a field of the same object as the nonce.
-fn find_login_response(buf: &[u8]) -> Option<Authz> {
+/// `{"id":"<account id>",...,"Nonce":<digits>,...}`, or what's left of it.
+/// Plenty of other data has an `"id"`, so it only counts as the account's if
+/// it's a field of the same object as the nonce.
+fn find_login_response(buf: &[u8]) -> Option<Session> {
     memmem::find_iter(buf, NONCE_FIELD).find_map(|nonce_field| {
         let nonce = digits(&buf[nonce_field + NONCE_FIELD.len()..])?;
-        let before = &buf[nonce_field.saturating_sub(MAX_FIELD_DISTANCE)..nonce_field];
-        let account_id = memmem::rfind_iter(before, ID_FIELD).find_map(|id_field| {
-            let value = id_field + ID_FIELD.len();
-            let id = account_id(&before[value..], b"\"")?;
-            same_object(&before[value + ACCOUNT_ID_LEN + 1..]).then_some(id)
-        })?;
-        Some(Authz { account_id, nonce })
+        let from = nonce_field.saturating_sub(MAX_FIELD_DISTANCE);
+        match object_start(&buf[from..nonce_field]) {
+            Some(start) => {
+                let account_id = own_id(&buf[from + start + 1..nonce_field])?;
+                Some(Session::Whole(Authz { account_id, nonce }))
+            }
+            None => {
+                let to = buf.len().min(nonce_field + MAX_FIELD_DISTANCE);
+                let ids = |text| memmem::find_iter(text, ID_FIELD).filter_map(move |at| id_at(text, at));
+                let nearby_id = ids(&buf[nonce_field..to]).next().or_else(|| ids(&buf[from..nonce_field]).last());
+                Some(Session::NonceOnly { nonce, nearby_id })
+            }
+        }
     })
+}
+
+/// Where in `text` the JSON object that is still open at its end starts. `None`
+/// if that isn't in the unbroken text leading up to the end.
+fn object_start(text: &[u8]) -> Option<usize> {
+    let mut closed = 0;
+    for (at, byte) in text.iter().enumerate().rev() {
+        match byte {
+            b'\n' | b'\r' | b'\t' => {}
+            0..0x20 => return None,
+            b'}' | b']' => closed += 1,
+            b'{' | b'[' if closed == 0 => return Some(at),
+            b'{' | b'[' => closed -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The account id among `fields`, an object's text so far, leaving out those of
+/// objects inside it.
+fn own_id(fields: &[u8]) -> Option<String> {
+    memmem::find_iter(fields, ID_FIELD).find_map(|at| {
+        let count = |brackets: [u8; 2]| fields[..at].iter().filter(|b| brackets.contains(b)).count();
+        (count(*b"{[") == count(*b"}]")).then(|| id_at(fields, at)).flatten()
+    })
+}
+
+/// The account id in the [`ID_FIELD`] at `at`.
+fn id_at(text: &[u8], at: usize) -> Option<String> {
+    account_id(&text[at + ID_FIELD.len()..], b"\"")
 }
 
 /// `?accountId=<account id>&nonce=<digits>`.
@@ -224,24 +299,6 @@ fn digits(text: &[u8]) -> Option<String> {
     (len > 0).then(|| String::from_utf8_lossy(&text[..len]).into_owned())
 }
 
-/// Whether the fields before and after `between` are in the same JSON object:
-/// it's unbroken text that closes everything it opens, and nothing else.
-fn same_object(between: &[u8]) -> bool {
-    let mut depth = 0i32;
-    for byte in between {
-        match byte {
-            0 => return false,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth -= 1,
-            _ => {}
-        }
-        if depth < 0 {
-            return false;
-        }
-    }
-    depth == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,8 +306,12 @@ mod tests {
     const ID: &str = "5f1b2c3d4e5f6a7b8c9d0e1f"; //gitleaks:allow
     const OTHER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn authz(nonce: &str) -> Option<Authz> {
-        Some(Authz { account_id: ID.into(), nonce: nonce.into() })
+    fn authz(nonce: &str) -> Option<Session> {
+        Some(Session::Whole(Authz { account_id: ID.into(), nonce: nonce.into() }))
+    }
+
+    fn nonce_only(nonce: &str, nearby_id: Option<&str>) -> Option<Session> {
+        Some(Session::NonceOnly { nonce: nonce.into(), nearby_id: nearby_id.map(Into::into) })
     }
 
     fn login_response() -> String {
@@ -260,13 +321,13 @@ mod tests {
     #[test]
     fn finds_the_login_response_among_other_data() {
         let hay = format!("\0junk{}\0junk", login_response());
-        assert_eq!(find_authz(hay.as_bytes()), authz("1234567890"));
+        assert_eq!(find_session(hay.as_bytes()), authz("1234567890"));
     }
 
     #[test]
     fn finds_the_query_string_of_older_versions() {
         let hay = format!("?accountId=nothex!!! junk ?accountId={ID}&nonce=99 trailing");
-        assert_eq!(find_authz(hay.as_bytes()), authz("99"));
+        assert_eq!(find_session(hay.as_bytes()), authz("99"));
     }
 
     #[test]
@@ -276,23 +337,34 @@ mod tests {
             format!(r#"{{"id":"{ID}","Clan":{{"id":"{OTHER_ID}"}},"Nonce":7}}"#),
             format!(r#"{{"id":"{OTHER_ID}"}} {{"id":"{ID}","Nonce":7}}"#),
         ] {
-            assert_eq!(find_authz(hay.as_bytes()), authz("7"), "{hay}");
+            assert_eq!(find_session(hay.as_bytes()), authz("7"), "{hay}");
         }
         for hay in [
             format!(r#"{{"id":"{ID}"}},{{"Nonce":7}}"#),
             format!(r#"{{"id":"{ID}","Clan":{{"Nonce":7}}}}"#),
-            format!("{{\"id\":\"{ID}\",\0\"Nonce\":7}}"),
             r#"{"id":"12","Nonce":7}"#.to_string(),
         ] {
-            assert_eq!(find_authz(hay.as_bytes()), None, "{hay}");
+            assert_eq!(find_session(hay.as_bytes()), None, "{hay}");
         }
+    }
+
+    /// As seen in the game: the first bytes, account id included, are gone.
+    #[test]
+    fn a_login_response_without_its_start_still_gives_the_nonce() {
+        let rest = "\0\0\u{1}\u{2}Name\":\"x\",\"Settings\":[{\"a\":1}],\"Nonce\":7,\"BuildLabel\":\"y\"}";
+        assert_eq!(find_session(rest.as_bytes()), nonce_only("7", None));
+        // Ids in other data nearby are only ever reported as such.
+        let after = format!(r#"{rest}{}{{"id":"{ID}"}}"#, "\0".repeat(700));
+        assert_eq!(find_session(after.as_bytes()), nonce_only("7", Some(ID)));
+        let before = format!(r#"{{"id":"{OTHER_ID}"}}{{"id":"{ID}"}}{rest}"#);
+        assert_eq!(find_session(before.as_bytes()), nonce_only("7", Some(ID)));
     }
 
     #[test]
     fn a_nonce_that_may_be_cut_off_is_not_used() {
-        assert_eq!(find_authz(format!(r#"{{"id":"{ID}","Nonce":123"#).as_bytes()), None);
-        assert_eq!(find_authz(format!("?accountId={ID}&nonce=123").as_bytes()), None);
-        assert_eq!(find_authz(format!("?accountId={ID}&nonce= ").as_bytes()), None);
+        assert_eq!(find_session(format!(r#"{{"id":"{ID}","Nonce":123"#).as_bytes()), None);
+        assert_eq!(find_session(format!("?accountId={ID}&nonce=123").as_bytes()), None);
+        assert_eq!(find_session(format!("?accountId={ID}&nonce= ").as_bytes()), None);
     }
 
     #[test]
@@ -303,7 +375,7 @@ mod tests {
 
     /// Scan `memory`, mapped at 1 MiB, in chunks of 64 KiB, with the pages in
     /// `holes` unreadable: a read stops at one, or fails if it starts there.
-    fn scan(memory: &[u8], holes: Range<u64>) -> Option<Authz> {
+    fn scan(memory: &[u8], holes: Range<u64>) -> Option<Session> {
         const BASE: u64 = 1 << 20;
         let read_at = |buf: &mut [u8], offset: u64| {
             let from = offset - BASE;

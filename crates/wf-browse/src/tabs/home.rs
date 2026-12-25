@@ -170,8 +170,12 @@ pub(crate) fn apply_scan_stage(progress: &Progress, stage: wf_mem::ScanStage) {
 /// error (every `wf_mem` error is passed through verbatim, e.g. the exact
 /// `sudo setcap` hint). On error the failing step is marked and the run
 /// finished; on success the last step ("Refresh tabs") is left for [`poll`].
-pub(crate) async fn run_memory_scan(client: &reqwest::Client, progress: &Progress) -> Result<String, String> {
-    let result = run_memory_scan_steps(client, progress).await;
+pub(crate) async fn run_memory_scan(
+    client: &reqwest::Client,
+    saved_account: Option<&str>,
+    progress: &Progress,
+) -> Result<String, String> {
+    let result = run_memory_scan_steps(client, saved_account, progress).await;
     if let Err(e) = &result {
         progress.fail_current(e.clone());
         progress.finish();
@@ -179,8 +183,12 @@ pub(crate) async fn run_memory_scan(client: &reqwest::Client, progress: &Progres
     result
 }
 
-pub(crate) async fn run_memory_scan_steps(client: &reqwest::Client, progress: &Progress) -> Result<String, String> {
-    let raw = wf_mem::scan_and_fetch_reporting(client, &|stage| apply_scan_stage(progress, stage))
+pub(crate) async fn run_memory_scan_steps(
+    client: &reqwest::Client,
+    saved_account: Option<&str>,
+    progress: &Progress,
+) -> Result<String, String> {
+    let raw = wf_mem::scan_and_fetch_reporting(client, saved_account, &|stage| apply_scan_stage(progress, stage))
         .await
         .map_err(|e| format!("{e:#}"))?;
     progress.done(scan_step::DOWNLOAD, format!("{} KB received", raw.len().div_ceil(1024)));
@@ -489,9 +497,10 @@ impl BrowseApp {
 
         let scan_status = self.scan_status.clone();
         let client = self.client.clone();
+        let saved_account = self.config.account_id.clone();
         let scan_notify = self.scan_notify.clone();
         self.rt_handle.spawn(async move {
-            let result = run_memory_scan(&client, &progress).await;
+            let result = run_memory_scan(&client, saved_account.as_deref(), &progress).await;
             *scan_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
             // Wake the background poll loop now rather than leaving the
             // Rivens/Relics & Plan/Sell/Farm/Mastery tabs showing whatever

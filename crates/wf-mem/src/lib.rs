@@ -80,8 +80,11 @@ fn record_scan(marker_file: &str) {
 /// End-to-end: find the running game, scan its memory for the session authz,
 /// and fetch the raw inventory JSON body. Field parsing is a separate,
 /// later ticket (#57) — this only proves the plumbing works.
-pub async fn scan_and_fetch(client: &reqwest::Client) -> Result<String> {
-    scan_and_fetch_reporting(client, &|_| {}).await
+///
+/// `saved_account` is the player's account id if it's known: the game doesn't
+/// always keep it together with the session token.
+pub async fn scan_and_fetch(client: &reqwest::Client, saved_account: Option<&str>) -> Result<String> {
+    scan_and_fetch_reporting(client, saved_account, &|_| {}).await
 }
 
 /// One stage of [`scan_and_fetch_reporting`], reported as it starts.
@@ -99,6 +102,7 @@ pub enum ScanStage {
 /// UI can show which step is running, and which are local vs. network.
 pub async fn scan_and_fetch_reporting(
     client: &reqwest::Client,
+    saved_account: Option<&str>,
     on_stage: &(dyn Fn(ScanStage) + Send + Sync),
 ) -> Result<String> {
     if let Some(remaining) = cooldown_remaining(COOLDOWN_MARKER_FILE) {
@@ -116,7 +120,7 @@ pub async fn scan_and_fetch_reporting(
     let mut last_err: Option<anyhow::Error> = None;
     for pid in pids {
         on_stage(ScanStage::ReadingMemory { pid });
-        match process::scan_authz(pid) {
+        match process::scan_authz(pid, saved_account) {
             Ok(authz) => {
                 // Arm the cooldown the moment a request actually goes out to
                 // DE's server, regardless of outcome — a 403/429 is the
@@ -139,13 +143,14 @@ pub async fn scan_and_fetch_reporting(
 /// Find the running game and read just the local account id out of its
 /// session marker — `wf-lite detect-account`'s fallback for an `EE.log` that
 /// doesn't carry the id yet. Purely local: the nonce is dropped and nothing
-/// is sent to DE, so this neither checks nor arms [`SCAN_COOLDOWN`].
+/// is sent to DE, so this neither checks nor arms [`SCAN_COOLDOWN`]. The id
+/// must be verified before it's saved (see [`process::scan_account_id`]).
 pub fn scan_account_id() -> Result<String> {
     let pids = process::find_pids()?;
     let mut last_err: Option<anyhow::Error> = None;
     for pid in pids {
-        match process::scan_authz(pid) {
-            Ok(authz) => return Ok(authz.account_id),
+        match process::scan_account_id(pid) {
+            Ok(id) => return Ok(id),
             Err(e) => last_err = Some(e),
         }
     }
