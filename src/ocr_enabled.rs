@@ -536,6 +536,7 @@ pub(crate) async fn start_relic_watch(
                 // the relic catalogue above.
                 let part_quantities = wf_relic::PartQuantities::load_cached(client, CATALOGUE_TTL)
                     .await
+                    .inspect_err(|e| tracing::warn!("Prime Part catalogue unavailable; owned-part scanning is off: {e:#}"))
                     .ok()
                     .map(Arc::new);
                 println!(

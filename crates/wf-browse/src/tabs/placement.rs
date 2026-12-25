@@ -2,6 +2,7 @@
 //! a running overlay previewing it live.
 
 use crate::*;
+use wf_config::control::{self, Command};
 
 /// Below this distance from an axis's center, the drag-to-place box is
 /// locked exactly centered on that axis — see [`BrowseApp::drag_to_place`].
@@ -332,7 +333,7 @@ impl BrowseApp {
             return;
         }
         if want_active {
-            match wf_config::control::send_command(wf_config::control::DEMO_ON_CMD) {
+            match control::send(&Command::DemoOn) {
                 Ok(()) => {
                     self.demo_active = true;
                     self.demo_renewed = Some(std::time::Instant::now());
@@ -351,7 +352,7 @@ impl BrowseApp {
                 Err(_) => {}
             }
         } else {
-            let _ = wf_config::control::send_command(wf_config::control::DEMO_OFF_CMD);
+            let _ = control::send(&Command::DemoOff);
             self.demo_active = false;
             self.demo_renewed = None;
             self.overlay_launch_tried = false;
@@ -384,9 +385,7 @@ impl BrowseApp {
     pub(crate) fn commit_overlay_settings(&mut self) {
         match self.config.save(&self.config_path) {
             Ok(()) => {
-                let live = wf_config::control::LiveOverlaySettings::from(&self.config.overlay);
-                let cmd = wf_config::control::format_apply_settings(&live);
-                match wf_config::control::send_command(&cmd) {
+                match control::send(&Command::ApplySettings((&self.config.overlay).into())) {
                     Ok(()) => self.settings_status = "Saved & applied".to_string(),
                     Err(e) => self.settings_status = format!("Saved (not applied: {e:#})"),
                 }

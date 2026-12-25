@@ -44,9 +44,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eframe::egui;
 use cells::*;
 use data::*;
+use eframe::egui;
 use lazy::{Lazy, LazyMap};
 use progress::{Progress, StepLog, StepState};
 use tabs::{
@@ -155,7 +155,7 @@ pub fn run() -> eframe::Result<()> {
     // placeholder.
     //
     // The Settings section (#72, folded into Home at #77) needs its own long-lived, mutable `Config`
-    // to edit and save, same as the standalone `wf-settings` crate does —
+    // to edit and save —
     // cloned here *before* `config` is moved into `load_and_poll`, so a
     // change made on that tab doesn't retroactively affect the background
     // loader/poller's own copy (that copy only drives fissure-refresh
@@ -389,8 +389,7 @@ struct BrowseApp {
     market_platform: String,
     /// The Settings section's own long-lived, mutable `Config` — cloned from
     /// the launch-time config before it was moved into `load_and_poll` (see
-    /// `run`'s docs). Edited and saved here the same way the standalone
-    /// `wf-settings` crate's `SettingsApp` does; a change here does not
+    /// `run`'s docs). A change here does not
     /// retroactively affect the background loader/poller's own copy.
     config: Config,
     config_path: PathBuf,
@@ -571,6 +570,23 @@ impl BrowseApp {
 
 }
 
+impl BrowseApp {
+    fn show_tab(&mut self, ui: &mut egui::Ui) {
+        match self.tab {
+            Tab::Home => self.home_tab(ui),
+            Tab::Mastery => self.mastery_tab(ui),
+            Tab::Relics => self.relics_tab(ui),
+            Tab::RelicsEv => self.relics_ev_tab(ui),
+            Tab::BuyOrFarm => self.buy_or_farm_tab(ui),
+            Tab::Sell => self.sell_tab(ui),
+            Tab::Farm => self.farm_tab(ui),
+            Tab::Rivens => self.rivens_tab(ui),
+            Tab::Ducats => self.ducats_tab(ui),
+            Tab::Owned => self.owned_tab(ui),
+        }
+    }
+}
+
 impl eframe::App for BrowseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Keep repainting at the poll cadence even with no user input, so the
@@ -630,18 +646,7 @@ impl eframe::App for BrowseApp {
             }
             ui.separator();
 
-            match self.tab {
-                Tab::Home => self.home_tab(ui),
-                Tab::Mastery => self.mastery_tab(ui),
-                Tab::Relics => self.relics_tab(ui),
-                Tab::RelicsEv => self.relics_ev_tab(ui),
-                Tab::BuyOrFarm => self.buy_or_farm_tab(ui),
-                Tab::Sell => self.sell_tab(ui),
-                Tab::Farm => self.farm_tab(ui),
-                Tab::Rivens => self.rivens_tab(ui),
-                Tab::Ducats => self.ducats_tab(ui),
-                Tab::Owned => self.owned_tab(ui),
-            }
+            self.show_tab(ui);
         });
     }
 
@@ -654,7 +659,130 @@ impl eframe::App for BrowseApp {
     /// forever, with nothing left running that could ever send `demo-off`.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.demo_active {
-            let _ = wf_config::control::send_command(wf_config::control::DEMO_OFF_CMD);
+            let _ = wf_config::control::send(&wf_config::control::Command::DemoOff);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One relic that drops a mastered and an unmastered Prime's part, both
+    /// owned, plus one riven.
+    fn loaded() -> Loaded {
+        let reward = |item: &str| wf_relic::RelicReward {
+            item_name: item.to_string(),
+            rarity: "Rare".to_string(),
+            intact_chance: 2.0,
+            radiant_chance: 10.0,
+        };
+        let index = RelicIndex::new(vec![RelicInfo {
+            tier: "Axi".to_string(),
+            code: "A1".to_string(),
+            display: "Axi A1".to_string(),
+            rewards: vec![reward("Ash Prime Systems Blueprint"), reward("Volt Prime Systems Blueprint")],
+        }]);
+        let mastery = MasterySet::of_primes_for_test(&["Ash Prime"]);
+        let quantities = PartQuantities::from_entries_for_test(vec![
+            ("Ash Prime".to_string(), "Systems".to_string(), 1),
+            ("Volt Prime".to_string(), "Systems".to_string(), 1),
+        ]);
+        let mut owned = wf_relic::OwnedRelics::new();
+        wf_relic::apply_confirmed_count(&mut owned, "Axi A1", wf_relic::Refinement::Intact, 3, wf_relic::Source::MemScan);
+        let mut parts = wf_relic::OwnedPrimeParts::new();
+        let ash = PrimePart { prime: "Ash Prime".to_string(), part: "Systems".to_string() };
+        wf_relic::owned_parts::apply_count(&mut parts, &ash, 2, wf_relic::Source::MemScan);
+        let riven = DecodedRiven {
+            weapon_name: "Acrid".to_string(),
+            weapon_unique_name: "/acrid".to_string(),
+            mod_category: wf_relic::RivenModCategory::Pistol,
+            polarity: None,
+            mastery_req: None,
+            rank: 0,
+            rerolls: 0,
+            stats: Vec::new(),
+        };
+        let part_market = HashMap::new();
+        let live = Live::compute(
+            Some(&wf_cache::Stamped { fetched_at: wf_cache::now_unix(), value: owned }),
+            &OwnedParts::new(parts, true),
+            &vec![riven],
+            &StaticData { index: &index, mastery: &mastery, quantities: &quantities, part_market: &part_market },
+            &Prices { sell: HashMap::new(), farm: HashMap::new(), set: HashMap::new(), ducats: HashMap::new() },
+            HashSet::new(),
+        );
+        Loaded {
+            mastery_rows: wf_relic::mastery_browser(&index, &mastery),
+            live,
+            quantities: Arc::new(quantities),
+            part_market: Arc::new(part_market),
+            index: Arc::new(index),
+            item_index: Arc::new(ItemIndex::new(Vec::new())),
+            riven_slug_by_weapon: Arc::new(HashMap::new()),
+        }
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push_str(text.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_text(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_tab_draws_what_was_loaded() {
+        // Never driven, so the fetches the tabs ask for never reach the network.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = wf_data::http_client();
+        let mut app = BrowseApp::new(
+            Arc::new(Mutex::new(Some(loaded()))),
+            wf_relic::Wishlist::new(),
+            rt.handle().clone(),
+            client.clone(),
+            "pc".to_string(),
+            LazyPrices::default(),
+            LazyPrices::default(),
+            wf_data::riven_market::RivenMarketClient::new(client, "pc"),
+            Config::default(),
+            PathBuf::from("config.toml"),
+            Arc::new(tokio::sync::Notify::new()),
+            startup_progress(),
+            Arc::new(Mutex::new(None)),
+        );
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1040.0, 720.0))),
+            ..Default::default()
+        };
+        // Owned Relics reads the inventory on disk, so only that it draws is
+        // checked; everything else shows the data above.
+        for (tab, expected) in [
+            (Tab::Home, "Scan Memory"),
+            (Tab::Mastery, "1 / 2 mastered"),
+            (Tab::Relics, "Volt Prime"),
+            (Tab::RelicsEv, "Axi  (1)"),
+            (Tab::BuyOrFarm, "Volt Prime"),
+            (Tab::Sell, "Axi A1"),
+            (Tab::Farm, "Ash Prime Systems Blueprint"),
+            (Tab::Rivens, "Acrid"),
+            (Tab::Ducats, "Ash Prime Systems"),
+            (Tab::Owned, ""),
+        ] {
+            app.tab = tab;
+            // Grids and scroll areas settle their size on the second pass.
+            let mut text = String::new();
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(input(), |ui| app.show_tab(ui));
+                output.textures_delta.clear();
+                text.clear();
+                output.shapes.iter().for_each(|s| collect_text(&s.shape, &mut text));
+            }
+            assert!(text.contains(expected), "{}: no {expected:?} in\n{text}", tab.label());
         }
     }
 }

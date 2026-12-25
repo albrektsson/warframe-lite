@@ -19,6 +19,7 @@ const CACHE_FILE: &str = "riven-market-weapon-slugs-v1.json";
 
 async fn fetch(client: &reqwest::Client, platform: &str) -> anyhow::Result<HashMap<String, String>> {
     let weapons = wf_data::riven_market::weapon_catalogue(client, platform).await?;
+    let weapons = crate::wfcd::non_empty("riven weapon slugs", weapons)?;
     Ok(weapons.into_iter().map(|w| (w.game_ref, w.slug)).collect())
 }
 

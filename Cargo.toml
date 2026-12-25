@@ -10,7 +10,6 @@ members = [
     "crates/wf-gridscan",
     "crates/wf-relic",
     "crates/wf-cache",
-    "crates/wf-settings",
     "crates/wf-tray",
     "crates/wf-browse",
     "crates/wf-mem",
@@ -47,7 +46,6 @@ default-members = [
     "crates/wf-gridscan",
     "crates/wf-relic",
     "crates/wf-cache",
-    "crates/wf-settings",
     "crates/wf-tray",
     "crates/wf-browse",
     "crates/wf-mem",
@@ -71,7 +69,6 @@ wf-gridscan = { path = "crates/wf-gridscan" }
 wf-relic = { path = "crates/wf-relic" }
 wf-cache = { path = "crates/wf-cache" }
 wf-mem = { path = "crates/wf-mem" }
-wf-settings = { path = "crates/wf-settings" }
 wf-tray = { path = "crates/wf-tray" }
 wf-browse = { path = "crates/wf-browse" }
 
@@ -156,14 +153,7 @@ wf-mem = { workspace = true, optional = true }
 # default bare invocation) and `browse` subcommands run them in-process
 # instead of spawning separately-installed sibling binaries (see #69). Their
 # own `[[bin]]` targets stay for standalone dev/embedding builds (`cargo run
-# -p wf-tray`, etc.) — see the map (#68). `wf-settings` is deliberately not
-# listed here (#72): its standalone settings window was folded into
-# `wf-browse`'s tab bar as a Settings tab, so nothing in this binary calls
-# `wf_settings::run()` anymore (`wf-lite`'s `settings` subcommand is now a
-# harmless alias for `browse`, see `src/main.rs`). `wf-settings` itself stays
-# a workspace member — a standalone, independently buildable/testable crate
-# for dev/embedding (`cargo run -p wf-settings`, `cargo test -p
-# wf-settings`) — just no longer wired into the shipped binary.
+# -p wf-tray`, etc.) — see the map (#68).
 wf-tray.workspace = true
 wf-browse.workspace = true
 reqwest.workspace = true

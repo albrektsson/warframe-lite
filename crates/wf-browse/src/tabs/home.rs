@@ -86,8 +86,7 @@ pub(crate) enum HomeSubTab {
 /// starts a run and renders it) and [`poll`] (which runs its last step).
 pub(crate) type SharedScanProgress = Arc<Mutex<Option<Progress>>>;
 
-/// Best-effort: open KDE's global-shortcuts settings module — ported from
-/// `wf-settings` (#72).
+/// Best-effort: open KDE's global-shortcuts settings module.
 pub(crate) fn open_kde_shortcuts(status: &mut String) {
     for (cmd, args) in [
         ("systemsettings", &["kcm_keys"][..]),
@@ -555,9 +554,7 @@ impl BrowseApp {
     }
 
     /// Run `<self> detect-account` (re-execing this process's own binary),
-    /// then reload `self.config` so the detected id appears in the field —
-    /// the same re-exec-and-reload pattern `wf-settings`'
-    /// `SettingsApp::detect_account` uses.
+    /// then reload `self.config` so the detected id appears in the field.
     pub(crate) fn detect_account(&mut self) {
         let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wf-lite"));
         let out = std::process::Command::new(&bin).arg("detect-account").output();

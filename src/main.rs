@@ -13,19 +13,17 @@
 //! child process is still spawned for these subsystems is `wf_tray`'s own
 //! overlay supervision, which re-execs this same binary
 //! (`std::env::current_exe()`) with the `overlay` subcommand so the overlay
-//! can be started/stopped/crash-isolated independently of the tray.
+//! can be started/stopped/crash-isolated independently of the tray. There is at
+//! most one overlay per user, whoever starts it (see [`wf_config::control`]).
 //!
-//! `settings` is a harmless alias for `browse` (#72): the standalone
-//! settings window was folded into `wf-browse`'s tab bar as a Settings tab,
-//! so `wf-lite` no longer depends on the `wf-settings` crate at all — it
-//! stays in the workspace as a standalone, independently
-//! buildable/embeddable crate (`cargo run -p wf-settings`), just not wired
-//! into this binary's command dispatch.
+//! `settings` is an alias for `browse` (#72): settings live on that window's
+//! Home tab.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use wf_config::control::{self, ClaimError, Command};
 use wf_config::Config;
 use wf_data::{http_client, market::MarketClient, poll::backoff_interval, worldstate};
 
@@ -1426,6 +1424,17 @@ fn replay_log(text: &str, screen: &SharedScreen) {
 async fn run_overlay(config: Config) -> Result<()> {
     use std::sync::mpsc;
 
+    let claim = match control::claim() {
+        Ok(claim) => Some(claim),
+        Err(ClaimError::AlreadyRunning) => {
+            anyhow::bail!("an overlay is already running (wf-lite show|hide|toggle controls it)")
+        }
+        Err(ClaimError::Unavailable(e)) => {
+            tracing::warn!("overlay control socket unavailable ({e:#}); toggle disabled");
+            None
+        }
+    };
+
     let font = wf_overlay::load_font()?;
     let client = http_client();
     let platform = config.platform.clone();
@@ -1485,7 +1494,9 @@ async fn run_overlay(config: Config) -> Result<()> {
 
     // Control socket: lets a KDE global shortcut or a running settings tab act
     // on this overlay without a restart.
-    spawn_control_listener(screen.clone(), placement_tx.clone(), config.clone(), client.clone());
+    if let Some(claim) = claim {
+        spawn_control_listener(claim, screen.clone(), placement_tx.clone(), config.clone(), client.clone())?;
+    }
 
     // Relic auto-detection: needs tesseract, an EE.log, and the item catalogue.
     // Delegates to the `ocr` module — the real implementation when the `ocr`
@@ -1621,32 +1632,26 @@ fn placement_of(s: &wf_config::control::LiveOverlaySettings) -> wf_overlay::laye
     wf_overlay::layer::Placement::parse(&s.anchor, s.margin_x, s.margin_y)
 }
 
-/// Listen on the control socket for `toggle` / `show` / `hide` / `copy` /
-/// `apply-settings ...` / `demo-on` / `demo-off` lines and act on `screen`
-/// (re-anchoring the layer surface via `placement_tx` for `apply-settings`).
-/// Demo panels are fetched on their own task, since that hits the network. A
-/// stale socket file from a previous run is removed first. Runs for the life
-/// of the overlay.
+/// Act on each [`Command`] sent to this overlay: on `screen`, re-anchoring the
+/// layer surface via `placement_tx` for new settings. Demo panels are fetched on
+/// their own task, since that hits the network. Holds `claim` for the life of
+/// the overlay.
 fn spawn_control_listener(
+    claim: control::Claim,
     screen: SharedScreen,
     placement_tx: std::sync::mpsc::Sender<wf_overlay::layer::PlacementUpdate>,
     config: Config,
     client: reqwest::Client,
-) {
+) -> Result<()> {
     use std::time::Instant;
     use tokio::io::AsyncReadExt;
 
-    let path = wf_config::control::socket_path();
-    let _ = std::fs::remove_file(&path);
-    let listener = match tokio::net::UnixListener::bind(&path) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!("overlay control socket unavailable ({e}); toggle disabled");
-            return;
-        }
-    };
-    println!("  control:   {} (wf-lite toggle|show|hide|copy)", path.display());
+    let control::Claim { listener, .. } = &claim;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(listener.try_clone()?)?;
+    println!("  control:   wf-lite toggle|show|hide|copy");
     tokio::spawn(async move {
+        let _claim = claim;
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 continue;
@@ -1655,18 +1660,26 @@ fn spawn_control_listener(
             if stream.read_to_string(&mut buf).await.is_err() {
                 continue;
             }
-            match buf.trim() {
-                "toggle" => {
+            // Someone only checking whether an overlay is up says nothing.
+            if buf.is_empty() {
+                continue;
+            }
+            let Some(command) = Command::parse(&buf) else {
+                tracing::warn!("unknown overlay control command {buf:?}");
+                continue;
+            };
+            match command {
+                Command::Toggle => {
                     let shown = screen.lock().toggle();
                     tracing::info!("overlay {}", if shown { "shown" } else { "hidden" });
                 }
-                "show" => screen.lock().set_visible(true),
-                "hide" => screen.lock().set_visible(false),
-                "copy" => {
+                Command::Show => screen.lock().set_visible(true),
+                Command::Hide => screen.lock().set_visible(false),
+                Command::Copy => {
                     let rows = screen.lock().reward(Instant::now()).map(<[_]>::to_vec);
                     copy_best_reward(rows);
                 }
-                wf_config::control::DEMO_ON_CMD => {
+                Command::DemoOn => {
                     if !screen.lock().demo_on(Instant::now()) {
                         continue;
                     }
@@ -1679,35 +1692,34 @@ fn spawn_control_listener(
                         screen.lock().demo_ready(Instant::now(), panels);
                     });
                 }
-                wf_config::control::DEMO_OFF_CMD => {
+                Command::DemoOff => {
                     screen.lock().demo_off();
                     tracing::info!("demo mode off");
                 }
-                other if other.starts_with(wf_config::control::APPLY_SETTINGS_CMD) => {
-                    match wf_config::control::parse_apply_settings(other) {
-                        Some(p) => {
-                            let placement = placement_of(&p);
-                            // Re-query the game window rather than reusing the
-                            // one captured at overlay startup: the overlay is
-                            // deliberately started early, often while the game
-                            // is still on a loading/menu-sized window, so that
-                            // startup snapshot can be stale by the time a
-                            // settings UI pushes a live placement — margins
-                            // recomputed against it then land far from where
-                            // the same anchor/margin values would land against
-                            // the game's actual current window.
-                            let window = wf_capture::warframe_geometry().ok();
-                            let _ = placement_tx.send((placement, window));
-                            tracing::info!("applied live overlay settings: {p:?}");
-                            screen.lock().apply_settings(p);
-                        }
-                        None => tracing::warn!("malformed apply-settings command: {other:?}"),
-                    }
+                Command::ApplySettings(p) => {
+                    let placement = placement_of(&p);
+                    // Re-query the game window rather than reusing the
+                    // one captured at overlay startup: the overlay is
+                    // deliberately started early, often while the game
+                    // is still on a loading/menu-sized window, so that
+                    // startup snapshot can be stale by the time a
+                    // settings UI pushes a live placement — margins
+                    // recomputed against it then land far from where
+                    // the same anchor/margin values would land against
+                    // the game's actual current window.
+                    let window = wf_capture::warframe_geometry().ok();
+                    let _ = placement_tx.send((placement, window));
+                    tracing::info!("applied live overlay settings: {p:?}");
+                    screen.lock().apply_settings(p);
                 }
-                other => tracing::warn!("unknown overlay control command {other:?}"),
+                Command::Quit => {
+                    tracing::info!("asked to quit");
+                    std::process::exit(0);
+                }
             }
         }
     });
+    Ok(())
 }
 
 /// Env var to override the `wl-copy` binary path, for users with a
@@ -1770,7 +1782,7 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
 
 /// Client side of the control socket: send a single command to a running overlay.
 fn overlay_control(cmd: &str) -> Result<()> {
-    wf_config::control::send_command(cmd)?;
+    control::send(&Command::parse(cmd).with_context(|| format!("unknown overlay command {cmd:?}"))?)?;
     println!("sent '{cmd}' to the overlay");
     Ok(())
 }

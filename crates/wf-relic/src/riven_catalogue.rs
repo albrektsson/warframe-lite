@@ -28,9 +28,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-const BASE: &str = "https://raw.githubusercontent.com/WFCD/warframe-items/master/data/json";
 const CACHE_FILE: &str = "riven-catalogue-v1.json";
 
 /// Files carrying weapon records with a `disposition` field. `Archwing.json`
@@ -314,65 +314,18 @@ fn parse_mods(body: &str) -> anyhow::Result<RivenBaseValues> {
 }
 
 async fn fetch(client: &reqwest::Client) -> anyhow::Result<CatalogueData> {
+    let files: Vec<&str> = std::iter::once("Mods").chain(WEAPON_CATEGORIES.iter().copied()).collect();
+    let bodies = crate::wfcd::download(client, &files).await?;
+    let base_values = parse_mods(&bodies[0]).context("riven catalogue: Mods.json")?;
     let mut weapons = Vec::new();
-    for category in WEAPON_CATEGORIES {
-        let url = format!("{BASE}/{category}.json");
-        tracing::debug!("GET {url}");
-        let resp = match client
-            .get(&url)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-        {
-            Ok(resp) => resp,
-            Err(e) => {
-                tracing::warn!("riven catalogue: fetching {category} failed: {e}");
-                continue;
-            }
-        };
-        let body = match resp.text().await {
-            Ok(body) => body,
-            Err(e) => {
-                tracing::warn!("riven catalogue: reading {category} failed: {e}");
-                continue;
-            }
-        };
-        match parse_weapon_category(&body, category) {
-            Ok(mut parsed) => weapons.append(&mut parsed),
-            Err(e) => tracing::warn!("riven catalogue: parsing {category} failed: {e}"),
-        }
-    }
-
-    let mods_url = format!("{BASE}/Mods.json");
-    tracing::debug!("GET {mods_url}");
-    let base_values = match client
-        .get(&mods_url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-    {
-        Ok(resp) => match resp.text().await {
-            Ok(body) => parse_mods(&body).unwrap_or_else(|e| {
-                tracing::warn!("riven catalogue: parsing Mods.json failed: {e}");
-                Vec::new()
-            }),
-            Err(e) => {
-                tracing::warn!("riven catalogue: reading Mods.json failed: {e}");
-                Vec::new()
-            }
-        },
-        Err(e) => {
-            tracing::warn!("riven catalogue: fetching Mods.json failed: {e}");
-            Vec::new()
-        }
-    };
-
-    if weapons.is_empty() && base_values.is_empty() {
-        anyhow::bail!("no riven catalogue data fetched");
+    for (category, body) in WEAPON_CATEGORIES.iter().zip(&bodies[1..]) {
+        let parsed = parse_weapon_category(body, category)
+            .with_context(|| format!("riven catalogue: {category}.json"))?;
+        weapons.extend(parsed);
     }
     Ok(CatalogueData {
-        weapons,
-        base_values,
+        weapons: crate::wfcd::non_empty("riven weapons", weapons)?,
+        base_values: crate::wfcd::non_empty("riven stat values", base_values)?,
     })
 }
 

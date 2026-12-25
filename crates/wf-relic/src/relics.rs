@@ -836,7 +836,7 @@ async fn fetch(client: &reqwest::Client) -> anyhow::Result<Vec<RelicInfo>> {
         .error_for_status()?
         .json()
         .await?;
-    Ok(merge_intact_radiant(file.relics))
+    crate::wfcd::non_empty("relic tables", merge_intact_radiant(file.relics))
 }
 
 /// Which refinement state's drop chance [`expected_value`] weights by.

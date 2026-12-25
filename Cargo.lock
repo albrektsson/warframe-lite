@@ -4190,15 +4190,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wf-settings"
-version = "0.0.1"
-dependencies = [
- "eframe",
- "tracing-subscriber",
- "wf-config",
-]
-
-[[package]]
 name = "wf-tray"
 version = "0.0.1"
 dependencies = [
@@ -4210,6 +4201,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wf-capture",
+ "wf-config",
 ]
 
 [[package]]

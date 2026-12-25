@@ -25,7 +25,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-const URL: &str = "https://raw.githubusercontent.com/WFCD/warframe-items/master/data/json/Relics.json";
 const CACHE_FILE: &str = "relic-names-v1.json";
 
 /// The four known refinement words, in domain order (worst to best) — also
@@ -175,9 +174,8 @@ fn parse(body: &str) -> anyhow::Result<Vec<Entry>> {
 }
 
 async fn fetch(client: &reqwest::Client) -> anyhow::Result<Vec<Entry>> {
-    tracing::debug!("GET {URL}");
-    let body = client.get(URL).send().await?.error_for_status()?.text().await?;
-    parse(&body)
+    let bodies = crate::wfcd::download(client, &["Relics"]).await?;
+    crate::wfcd::non_empty("relic names", parse(&bodies[0])?)
 }
 
 #[cfg(test)]

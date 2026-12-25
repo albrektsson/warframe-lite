@@ -15,12 +15,6 @@ for development or embedding:
   iterating on tray behavior without the rest of the app.
 - **`wf-browse`** (`cargo run -p wf-browse`) — the Mastery/Relics/Sell/
   Settings/Home window on its own.
-- **`wf-settings`** (`cargo run -p wf-settings`, `cargo test -p
-  wf-settings`) — the original standalone settings window. Its UI was
-  folded into `wf-browse`'s tab bar as a "Settings" tab
-  ([#72](https://github.com/albrektsson/warframe-lite/issues/72)), and
-  nothing in `wf-lite`'s own command dispatch calls it anymore — it's kept
-  purely as a standalone, independently buildable/testable crate.
 
 None of these need to be installed or kept next to `wf-lite` for normal use;
 `wf-lite tray`/`wf-lite browse` run the equivalent code in-process.

@@ -51,7 +51,9 @@ impl ItemIndex {
         platform: &str,
     ) -> anyhow::Result<(Self, wf_cache::Origin)> {
         let (items, origin) =
-            wf_cache::load_or_fetch::<Vec<Item>, _>("items.json", ttl, || fetch_items(client, platform)).await?;
+            wf_cache::load_or_fetch::<Vec<Item>, _>("items.json", ttl, || async {
+                crate::wfcd::non_empty("item catalogue", fetch_items(client, platform).await?)
+            }).await?;
         tracing::info!("item catalogue: {} ({} items)", origin.describe(), items.len());
         Ok((Self::new(items), origin))
     }

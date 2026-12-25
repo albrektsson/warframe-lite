@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use ksni::TrayMethods;
 use tokio::signal::unix::{signal, SignalKind};
+use wf_config::control::{self, Command};
 
 const POLL: Duration = Duration::from_secs(2);
 /// Consecutive failed presence polls required before treating the game as
@@ -37,17 +38,24 @@ const POLL: Duration = Duration::from_secs(2);
 /// cadence, ~6 seconds of sustained absence.
 const ABSENCE_DEBOUNCE: u32 = 3;
 
-/// One step of the presence-debounce counter: given this poll's raw result
-/// and the running count of consecutive misses so far, returns the updated
-/// count and whether the game should now be considered gone. Any single
-/// `present` poll resets the count to 0 immediately (auto-start stays
-/// responsive); `false` polls only cross into "gone" after
-/// [`ABSENCE_DEBOUNCE`] in a row. Pulled out of [`WfTray::on_game_state`] as
-/// a pure function so the debounce itself is unit-testable without spawning
-/// a real overlay child process.
-fn debounce_absence(present: bool, absent_polls: u32) -> (u32, bool) {
-    let absent_polls = if present { 0 } else { absent_polls + 1 };
-    (absent_polls, !present && absent_polls >= ABSENCE_DEBOUNCE)
+/// Whether the game is up, judged from repeated window polls: one hit is
+/// believed at once, but only [`ABSENCE_DEBOUNCE`] misses in a row mean it's
+/// gone (see [`WfTray::on_game_state`]).
+#[derive(Default)]
+struct GamePresence {
+    present: bool,
+    /// Misses in a row.
+    misses: u32,
+}
+
+impl GamePresence {
+    /// Take one poll's result; returns whether the game has just exited.
+    fn observe(&mut self, seen: bool) -> bool {
+        self.misses = if seen { 0 } else { self.misses.saturating_add(1) };
+        let was_present = self.present;
+        self.present = seen || (was_present && self.misses < ABSENCE_DEBOUNCE);
+        was_present && !self.present
+    }
 }
 
 /// How much of a failed scan's error message `status_text` shows in the
@@ -93,10 +101,9 @@ fn app_icon() -> Vec<ksni::Icon> {
 pub async fn run() -> anyhow::Result<()> {
     let tray = WfTray {
         auto_start: true,
-        game_present: false,
+        game: GamePresence::default(),
         overlay: None,
         overlay_visible: true,
-        absent_polls: 0,
         scan_status: Arc::new(Mutex::new(None)),
     };
     let handle = tray
@@ -105,7 +112,7 @@ pub async fn run() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("registering tray icon (is a StatusNotifier host running?): {e}"))?;
     tracing::info!("warframe-lite tray running; waiting for the game");
 
-    // The menu's "Quit" item is the only place that calls `stop_overlay()`
+    // The menu's "Quit" item is the only place that stops it on the way out
     // (see its `activate` handler below) — but plenty of ways to end this
     // process skip that click entirely: `kill`/`pkill`, session logout, the
     // desktop launcher's own "stop app" action. Without a signal handler
@@ -137,7 +144,7 @@ pub async fn run() -> anyhow::Result<()> {
                 _ = sigint.recv() => {}
             }
             tracing::info!("received termination signal; stopping overlay before exit");
-            handle.update(|t: &mut WfTray| t.stop_overlay()).await;
+            handle.update(|t: &mut WfTray| t.stop_own_overlay()).await;
             std::process::exit(0);
         });
     }
@@ -158,14 +165,13 @@ pub async fn run() -> anyhow::Result<()> {
 struct WfTray {
     /// Auto-start the overlay when the game appears (and stop it when it exits).
     auto_start: bool,
-    game_present: bool,
-    /// The supervised `overlay` child, if running.
+    game: GamePresence,
+    /// The overlay this tray started, if it is still running. Another one may
+    /// be up instead — started by the browse window's placement preview or by
+    /// hand — see [`WfTray::running`].
     overlay: Option<Child>,
     /// Our intended overlay visibility (what the last show/hide asked for).
     overlay_visible: bool,
-    /// Consecutive presence polls in a row that came back "not found" — see
-    /// [`ABSENCE_DEBOUNCE`] and [`WfTray::on_game_state`]'s docs.
-    absent_polls: u32,
     /// The last `Scan Memory` outcome (#72), `None` until the first click.
     /// `Arc<Mutex<>>` so it can be cloned into the detached reaping thread
     /// [`run_scan`] runs on while the live `WfTray` instance (which `ksni`
@@ -179,8 +185,9 @@ struct WfTray {
 }
 
 impl WfTray {
+    /// Whether an overlay is up, whoever started it.
     fn running(&self) -> bool {
-        self.overlay.is_some()
+        self.overlay.is_some() || control::overlay_running()
     }
 
     fn status_text(&self) -> String {
@@ -190,7 +197,7 @@ impl WfTray {
             } else {
                 "Overlay running (hidden)".to_string()
             }
-        } else if self.game_present {
+        } else if self.game.present {
             "Warframe detected — overlay stopped".to_string()
         } else {
             "Waiting for Warframe…".to_string()
@@ -208,7 +215,7 @@ impl WfTray {
     }
 
     fn start_overlay(&mut self) {
-        if self.overlay.is_some() {
+        if self.running() {
             return;
         }
         match spawn_self(&["overlay"]) {
@@ -221,11 +228,22 @@ impl WfTray {
         }
     }
 
+    /// Stop the overlay this tray started, if any; returns whether there was one.
+    fn stop_own_overlay(&mut self) -> bool {
+        let Some(mut child) = self.overlay.take() else { return false };
+        let _ = child.kill();
+        let _ = child.wait();
+        tracing::info!("overlay stopped");
+        true
+    }
+
+    /// Stop the overlay, whoever started it.
     fn stop_overlay(&mut self) {
-        if let Some(mut child) = self.overlay.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-            tracing::info!("overlay stopped");
+        if !self.stop_own_overlay() && control::overlay_running() {
+            match control::send(&Command::Quit) {
+                Ok(()) => tracing::info!("asked the running overlay to quit"),
+                Err(e) => tracing::error!("could not stop the overlay: {e:#}"),
+            }
         }
     }
 
@@ -243,19 +261,19 @@ impl WfTray {
     /// the control socket (a fresh process only has whatever's on disk) and
     /// presenting as the panel randomly "resetting" position mid-session.
     fn on_game_state(&mut self, present: bool) {
-        let game_gone;
-        (self.absent_polls, game_gone) = debounce_absence(present, self.absent_polls);
-        self.game_present = present || !game_gone;
+        let exited = self.game.observe(present);
         if let Some(child) = &mut self.overlay {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 self.overlay = None;
             }
         }
         if present {
-            if self.auto_start && self.overlay.is_none() {
+            if self.auto_start {
                 self.start_overlay();
             }
-        } else if game_gone && self.overlay.is_some() {
+        } else if exited {
+            // Only when the game exits: an overlay started without the game is
+            // someone previewing it.
             self.stop_overlay();
         }
     }
@@ -299,7 +317,10 @@ impl ksni::Tray for WfTray {
                     checked: self.overlay_visible,
                     activate: Box::new(|this: &mut Self| {
                         this.overlay_visible = !this.overlay_visible;
-                        run_detached(&[if this.overlay_visible { "show" } else { "hide" }]);
+                        let command = if this.overlay_visible { Command::Show } else { Command::Hide };
+                        if let Err(e) = control::send(&command) {
+                            tracing::error!("could not show/hide the overlay: {e:#}");
+                        }
                     }),
                     ..Default::default()
                 }
@@ -393,7 +414,7 @@ impl ksni::Tray for WfTray {
                 label: "Quit".into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|this: &mut Self| {
-                    this.stop_overlay();
+                    this.stop_own_overlay();
                     std::process::exit(0);
                 }),
                 ..Default::default()
@@ -404,17 +425,15 @@ impl ksni::Tray for WfTray {
     }
 }
 
-/// The binary to re-exec for a subcommand (`overlay`, `settings`, `browse`,
-/// `detect-account`, `show`/`hide`): this process's own executable.
+/// The binary to re-exec for a subcommand (`overlay`, `browse`,
+/// `detect-account`, `mem-scan`): this process's own executable.
 ///
 /// Before the single-binary merge (#69) this looked for a sibling `wf-lite`
 /// next to `wf-tray`, falling back to `PATH` — necessary because the tray
 /// and the overlay/GUI subcommands lived in separate installed binaries. Now
 /// that `wf-tray`'s tray logic is reachable *from* `wf-lite` itself (the
 /// merged binary's `tray` subcommand, and its default bare invocation, both
-/// call [`run`] in-process), the binary that understands `overlay` /
-/// `settings` / `browse` / `detect-account` / `show` / `hide` as
-/// subcommands is simply whichever executable is currently running — hence
+/// call [`run`] in-process), the binary that understands those subcommands is simply whichever executable is currently running — hence
 /// `current_exe()` rather than a name lookup. This is a self-re-exec, not a
 /// sibling-binary spawn.
 ///
@@ -436,7 +455,7 @@ fn self_binary() -> PathBuf {
 /// itself if this (tray) process ever dies without running any cleanup code
 /// — `SIGKILL`, an OOM kill, a hard crash. The tray's own `SIGTERM`/`SIGINT`
 /// handler in [`run`] covers the cases where it gets a chance to run
-/// `stop_overlay()` first; this covers the ones where it doesn't. Belt and
+/// `stop_own_overlay()` first; this covers the ones where it doesn't. Belt and
 /// suspenders — either alone would otherwise leave this plain
 /// `Command::spawn()` child (not double-forked) orphaned indefinitely.
 fn spawn_self(args: &[&str]) -> std::io::Result<Child> {
@@ -542,30 +561,26 @@ mod tests {
         assert_eq!(self_binary(), std::env::current_exe().unwrap());
     }
 
-    #[test]
-    fn single_miss_does_not_declare_gone() {
-        // A lone blip (e.g. a mission-end loading screen) mustn't kill the
-        // overlay — only ABSENCE_DEBOUNCE misses in a row do.
-        let (count, gone) = debounce_absence(false, 0);
-        assert_eq!(count, 1);
-        assert!(!gone);
+    /// Which of these polls the game was reported as exiting on.
+    fn exits(polls: &[bool]) -> Vec<bool> {
+        let mut game = GamePresence::default();
+        polls.iter().map(|&seen| game.observe(seen)).collect()
     }
 
     #[test]
-    fn sustained_absence_eventually_declares_gone() {
-        let mut count = 0;
-        let mut gone = false;
-        for _ in 0..ABSENCE_DEBOUNCE {
-            (count, gone) = debounce_absence(false, count);
-        }
-        assert!(gone);
-        assert_eq!(count, ABSENCE_DEBOUNCE);
+    fn a_blip_is_not_an_exit() {
+        // A mission-end loading screen, twice; a sighting restarts the count.
+        assert_eq!(exits(&[true, false, false, true, false, false]), [false; 6]);
     }
 
     #[test]
-    fn a_single_present_poll_resets_the_streak() {
-        let (count, _) = debounce_absence(false, ABSENCE_DEBOUNCE - 1);
-        assert!(!debounce_absence(true, count).1);
-        assert_eq!(debounce_absence(true, count).0, 0);
+    fn sustained_absence_is_one_exit() {
+        assert_eq!(exits(&[true, false, false, false, false]), [false, false, false, true, false]);
+    }
+
+    #[test]
+    fn a_game_that_never_started_never_exits() {
+        // Else an overlay started to preview its placement would be stopped.
+        assert_eq!(exits(&[false; 5]), [false; 5]);
     }
 }

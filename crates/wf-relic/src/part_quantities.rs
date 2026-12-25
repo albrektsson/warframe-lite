@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::prime_part::PrimePart;
 
-const BASE: &str = "https://raw.githubusercontent.com/WFCD/warframe-items/master/data/json";
 // `-v5`: entries also carry the built Prime's own path, which mastery is
 // matched by (see `PartQuantities::prime_at`).
 // `-v4`: entries now carry each part's WFCD `uniqueName` (see
@@ -416,39 +416,19 @@ fn parse_category(
         .collect())
 }
 
-/// GET one `warframe-items` data file's body.
-async fn get_file(client: &reqwest::Client, file: &str) -> anyhow::Result<String> {
-    let url = format!("{BASE}/{file}.json");
-    tracing::debug!("GET {url}");
-    Ok(client.get(&url).send().await?.error_for_status()?.text().await?)
-}
-
 /// Fetch every Prime item's component quantities across the per-category
-/// files that carry Prime items. A single category's fetch/parse failure is
-/// logged and skipped rather than failing the whole load — partial quantity
-/// data (shown only where known, see [`PartQuantities::get`]) beats none.
+/// files that carry Prime items.
 async fn fetch(client: &reqwest::Client) -> anyhow::Result<Vec<Entry>> {
-    // Without the shared component definitions no category file can name its
-    // parts, so this one is fatal rather than skipped.
-    let defs = parse_component_defs(&get_file(client, "Components").await?)?;
+    let files: Vec<&str> = std::iter::once("Components").chain(CATEGORIES.iter().copied()).collect();
+    let bodies = crate::wfcd::download(client, &files).await?;
+    let defs = parse_component_defs(&bodies[0]).context("part quantities: Components.json")?;
     let mut entries = Vec::new();
-    for category in CATEGORIES {
-        let body = match get_file(client, category).await {
-            Ok(body) => body,
-            Err(e) => {
-                tracing::warn!("part quantities: fetching {category} failed: {e}");
-                continue;
-            }
-        };
-        match parse_category(&body, category_for_file(category), &defs) {
-            Ok(mut parsed) => entries.append(&mut parsed),
-            Err(e) => tracing::warn!("part quantities: parsing {category} failed: {e}"),
-        }
+    for (category, body) in CATEGORIES.iter().zip(&bodies[1..]) {
+        let parsed = parse_category(body, category_for_file(category), &defs)
+            .with_context(|| format!("part quantities: {category}.json"))?;
+        entries.extend(parsed);
     }
-    if entries.is_empty() {
-        anyhow::bail!("no part quantity data fetched from any category");
-    }
-    Ok(entries)
+    crate::wfcd::non_empty("part quantities", entries)
 }
 
 #[cfg(test)]

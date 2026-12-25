@@ -44,7 +44,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # ratchet:Swatinem/rust-cache@v2
       # wf-overlay links libwayland-client via smithay-client-toolkit; the
-      # wf-settings GUI (eframe/winit) also wants libxkbcommon at build. wf-ocr
+      # wf-browse GUI (eframe/winit) also wants libxkbcommon at build. wf-ocr
       # links libtesseract/libleptonica in-process via `leptess` (ADR-0008);
       # clang backs its bindgen build step.
       - name: Install system dependencies

@@ -128,8 +128,7 @@ cargo test
 ```
 
 Only `wf-lite` needs installing — this also happens to build a few other
-crates' own standalone `[[bin]]` targets (`wf-tray`, `wf-browse`,
-`wf-settings`) into `target/release/`, but those are dev/embedding-only, not
+crates' own standalone `[[bin]]` targets (`wf-tray`, `wf-browse`) into `target/release/`, but those are dev/embedding-only, not
 part of the distributed product; see [docs/development.md](docs/development.md).
 See [docs/ocr.md](docs/ocr.md) and [docs/mem-scan.md](docs/mem-scan.md) for
 the OCR/mem-scan feature details and build requirements.

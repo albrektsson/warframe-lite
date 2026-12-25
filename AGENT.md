@@ -26,8 +26,6 @@ A single Cargo workspace of focused crates:
 - **wf-cache** — disk-backed caches (item catalogue + stale-serving prices).
 - **wf-overlay** — a dependency-light canvas/renderer and the `wlr-layer-shell`
   display.
-- **wf-settings** — an optional graphical settings window (`eframe`/`egui`, a
-  separate binary so the overlay stays lean) that edits the same config.
 - **wf-tray** — an optional system-tray companion (`ksni`, pure-Rust DBus
   StatusNotifierItem; separate binary) that waits for the game and supervises the
   overlay, with a menu for the app's modes.
