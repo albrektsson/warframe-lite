@@ -406,12 +406,18 @@ pub async fn prewarm_reward_prices(
     cache: &PriceCache,
     opts: PriceOpts,
 ) {
+    let slugs: Vec<String> = names
+        .iter()
+        .filter_map(|n| index.best_match(n).filter(|m| is_prime(m.item)).map(|m| m.item.slug.clone()))
+        .collect();
+    warm_prices(&slugs, market, cache, opts).await;
+}
+
+/// Bring the cached prices of `slugs` up to date, at the same bounded
+/// concurrency (see [`PREWARM_CONCURRENCY`]).
+pub async fn warm_prices(slugs: &[String], market: &MarketClient, cache: &PriceCache, opts: PriceOpts) {
     use futures::stream::StreamExt;
 
-    let slugs: Vec<&str> = names
-        .iter()
-        .filter_map(|n| index.best_match(n).filter(|m| is_prime(m.item)).map(|m| m.item.slug.as_str()))
-        .collect();
     futures::stream::iter(slugs)
         .for_each_concurrent(PREWARM_CONCURRENCY, |slug| async move {
             cached_price(cache, market, slug, opts).await;

@@ -19,7 +19,9 @@ use std::hash::Hash;
 
 use image::RgbaImage;
 
+mod cards;
 mod scan_loop;
+pub use cards::{Card, CardsInView};
 pub use scan_loop::{run_scan_loop, ScanCadence, ScanDeadline, ScanLoopBody};
 
 /// An ownership-signal detector: does this slot's search window show a
@@ -68,6 +70,13 @@ pub enum ObsKind {
 pub struct Observation<T> {
     pub key: T,
     pub kind: ObsKind,
+}
+
+/// What one frame of a card grid showed.
+pub struct GridScan<T> {
+    pub observations: Vec<Observation<T>>,
+    /// The cards that resolved, and where.
+    pub cards: Vec<Card<T>>,
 }
 
 /// Per-call-site configuration: geometry and identity resolution differ by
@@ -236,11 +245,11 @@ pub fn scan_grid<T: Clone + Eq + Hash + Send>(
     ocr: &wf_ocr::Ocr,
     slots_for_phase: impl Fn(u32, u32, f32) -> Vec<Slot>,
     cfg: &GridConfig<'_, T>,
-) -> Vec<Observation<T>> {
+) -> GridScan<T> {
     let phase = best_phase(image, &slots_for_phase, cfg);
     let slots = slots_for_phase(image.width(), image.height(), phase);
 
-    let resolved: Vec<Option<(T, ObsKind)>> = std::thread::scope(|scope| {
+    let resolved: Vec<Option<(Card<T>, ObsKind)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = slots
             .iter()
             .map(|slot| {
@@ -253,14 +262,16 @@ pub fn scan_grid<T: Clone + Eq + Hash + Send>(
                     }
                     let key = read_name(&name_crop, ocr, cfg)?;
                     let kind = read_slot_badge(image, slot, ocr, cfg);
-                    Some((key, kind))
+                    Some((Card { key, name: slot.name }, kind))
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    dedupe_frame(resolved.into_iter().flatten())
+    let (cards, kinds): (Vec<_>, Vec<_>) = resolved.into_iter().flatten().unzip();
+    let observations = dedupe_frame(cards.iter().map(|c| c.key.clone()).zip(kinds));
+    GridScan { observations, cards }
 }
 
 /// Resolve one already-identified slot's ownership state: an ownership
@@ -673,6 +684,6 @@ mod tests {
         };
         let ocr = wf_ocr::Ocr::empty_for_test();
         let out = scan_grid(&img, &ocr, slots_for_phase, &cfg);
-        assert!(out.is_empty());
+        assert!(out.observations.is_empty() && out.cards.is_empty());
     }
 }

@@ -9,6 +9,10 @@ main point). They cover:
 - The overlay's automatic reward picker (the 2–4 rewards ranked by plat
   price, mastery emblems) and owned-relic/Prime-Part grid scanning (the Void
   Relics screen, the in-mission relic picker, and the Inventory/Sell screen).
+- Labels on the relic cards of the Void Relics screen and the relic picker:
+  `VLT` for a vaulted relic, and its lowest warframe.market price. Refined
+  relics get no price, since listings aren't told apart by refinement. The
+  labels go away while the list scrolls, and `wf-lite hide` hides them too.
 - The `ocr`, `ocr-file`, `relic-file`, `relic-scan`, `relic-grid-file`, and
   `inventory-grid-file` CLI commands.
 

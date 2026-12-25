@@ -143,6 +143,12 @@ impl Screen {
         self.visible
     }
 
+    /// How opaque to draw things over the game; `None` if the overlay is hidden.
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    pub(crate) fn opacity(&self) -> Option<f32> {
+        self.visible.then_some(self.settings.opacity)
+    }
+
     pub(crate) fn settings(&self) -> &LiveOverlaySettings {
         &self.settings
     }

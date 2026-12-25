@@ -10,6 +10,6 @@ pub mod render;
 
 pub use canvas::Canvas;
 pub use render::{
-    load_font, render_panel, render_relic_panel, render_relic_scanning_panel, render_reward_panel,
-    RelicRow, RewardRow, ScanProgress,
+    load_font, render_panel, render_relic_labels, render_relic_panel, render_relic_scanning_panel, render_reward_panel,
+    RelicLabel, RelicRow, RewardRow, ScanProgress,
 };

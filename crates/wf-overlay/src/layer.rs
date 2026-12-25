@@ -7,10 +7,12 @@
 //! fresh without the caller driving Wayland directly.
 
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use smithay_client_toolkit::reexports::calloop::{
+    channel,
     timer::{TimeoutAction, Timer},
     EventLoop,
 };
@@ -117,88 +119,87 @@ pub fn run(
     placement_rx: Receiver<PlacementUpdate>,
     window: Option<WindowRect>,
 ) -> Result<()> {
-    let conn = Connection::connect_to_env().context("connecting to Wayland ($WAYLAND_DISPLAY)")?;
-    let (globals, mut event_queue) = registry_queue_init(&conn).context("registry init")?;
-    let qh: QueueHandle<State> = event_queue.handle();
-
-    let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor missing")?;
-    let layer_shell =
-        LayerShell::bind(&globals, &qh).context("wlr-layer-shell not supported by compositor")?;
-    let shm = Shm::bind(&globals, &qh).context("wl_shm missing")?;
-
-    let (width, height) = (initial.width, initial.height);
-    let pool = SlotPool::new((width * height * 4) as usize, &shm).context("creating shm pool")?;
-
-    let mut state = State {
-        registry_state: RegistryState::new(&globals),
-        output_state: OutputState::new(&globals, &qh),
-        shm,
-        pool,
-        layer: None,
-        width,
-        height,
-        canvas: initial,
-        rx,
-        placement_rx,
-        window,
-        placement,
-        qh: qh.clone(),
-        compositor: None,
-        layer_shell: None,
-        chosen_output: None,
-        chosen_geom: None,
-        configured: false,
-        closed: false,
-    };
-
-    // Learn the output layout (needs a couple of roundtrips for xdg-output info),
-    // then pick the monitor containing the game window and create the surface.
-    for _ in 0..2 {
-        event_queue.roundtrip(&mut state).context("output roundtrip")?;
-    }
-    state.create_layer(&compositor, &layer_shell);
-    state.compositor = Some(compositor);
-    state.layer_shell = Some(layer_shell);
-
-    let mut event_loop: EventLoop<State> =
-        EventLoop::try_new().context("creating calloop event loop")?;
-    WaylandSource::new(conn, event_queue)
-        .insert(event_loop.handle())
-        .map_err(|e| anyhow::anyhow!("inserting Wayland source: {e}"))?;
+    let (mut state, mut event_loop) = State::connect(initial, placement, window)?;
+    state.create_layer();
 
     // Redraw timer: drain pending frames/placement updates and repaint/reposition.
     event_loop
         .handle()
-        .insert_source(Timer::from_duration(Duration::from_millis(250)), |_, _, state| {
-            let mut latest = None;
-            while let Ok(c) = state.rx.try_recv() {
-                latest = Some(c);
-            }
-            if let Some(c) = latest {
-                state.canvas = c;
+        .insert_source(Timer::from_duration(Duration::from_millis(250)), move |_, _, state| {
+            if let Some(canvas) = rx.try_iter().last() {
+                state.canvas = canvas;
                 if state.configured {
                     state.draw();
                 }
             }
-            let mut latest_placement = None;
-            while let Ok(p) = state.placement_rx.try_recv() {
-                latest_placement = Some(p);
-            }
-            if let Some((p, w)) = latest_placement {
-                state.apply_placement(p, w);
+            if let Some((placement, window)) = placement_rx.try_iter().last() {
+                state.apply_placement(placement, window);
             }
             TimeoutAction::ToDuration(Duration::from_millis(250))
         })
         .map_err(|e| anyhow::anyhow!("inserting timer: {e}"))?;
 
-    tracing::info!("overlay running ({width}x{height})");
-    loop {
+    tracing::info!("overlay running ({}x{})", state.width, state.height);
+    while !state.closed {
         event_loop
             .dispatch(Duration::from_millis(500), &mut state)
             .context("event loop dispatch")?;
-        if state.closed {
-            tracing::info!("overlay closed by compositor");
-            break;
+        state.closed = state.layer_closed;
+    }
+    tracing::info!("overlay closed by compositor");
+    Ok(())
+}
+
+/// A picture to lay over part of the game, with its top-left corner at `(x, y)`
+/// on the X root.
+pub struct Cover {
+    pub canvas: Canvas,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A second click-through surface, for [`Cover`]s. It exists only while there is
+/// one to show, so it can't cost the game anything the rest of the time.
+#[derive(Clone)]
+pub struct CoverSurface(Arc<channel::Sender<Option<Cover>>>);
+
+impl CoverSurface {
+    /// Start the surface on its own thread. If that fails it's logged, and
+    /// covers are ignored.
+    pub fn start() -> Self {
+        let (tx, rx) = channel::channel();
+        std::thread::spawn(move || {
+            if let Err(e) = run_covers(rx) {
+                tracing::warn!("can't draw over the game: {e:#}");
+            }
+        });
+        Self(Arc::new(tx))
+    }
+
+    /// Show `cover`, or nothing, from right now on.
+    pub fn set(&self, cover: Option<Cover>) {
+        let _ = self.0.send(cover);
+    }
+}
+
+fn run_covers(rx: channel::Channel<Option<Cover>>) -> Result<()> {
+    let placement = Placement { anchor: Anchor::TOP.union(Anchor::LEFT), margin_x: 0.0, margin_y: 0.0 };
+    let (mut state, mut event_loop) = State::connect(Canvas::new(1, 1), placement, None)?;
+    // Placed by the pixel: desktop panels mustn't push it aside.
+    state.exclusive_zone = -1;
+    event_loop
+        .handle()
+        .insert_source(rx, |event, _, state| match event {
+            channel::Event::Msg(cover) => state.cover(cover),
+            channel::Event::Closed => state.closed = true,
+        })
+        .map_err(|e| anyhow::anyhow!("inserting channel: {e}"))?;
+    while !state.closed {
+        event_loop.dispatch(None, &mut state).context("event loop dispatch")?;
+        // The compositor taking the surface away (e.g. its monitor is gone)
+        // only ends this cover.
+        if std::mem::take(&mut state.layer_closed) {
+            state.layer = None;
         }
     }
     Ok(())
@@ -213,11 +214,6 @@ struct State {
     width: u32,
     height: u32,
     canvas: Canvas,
-    rx: Receiver<Canvas>,
-    /// New [`Placement`]s pushed live by a settings UI, paired with a
-    /// freshly re-queried game window rectangle (see [`run`]'s docs and
-    /// [`Self::apply_placement`]).
-    placement_rx: Receiver<PlacementUpdate>,
     /// The game window's rectangle. Set once at startup, then overwritten by
     /// [`Self::apply_placement`] with whatever the caller re-queried just
     /// before pushing a live [`Placement`] — the startup snapshot alone
@@ -234,9 +230,11 @@ struct State {
     /// monitor (see [`Self::apply_placement`]) keeps the same anchor/margins.
     placement: Placement,
     qh: QueueHandle<State>,
-    /// Bound once in [`run`]; `None` only before the first surface exists.
-    compositor: Option<CompositorState>,
-    layer_shell: Option<LayerShell>,
+    compositor: CompositorState,
+    layer_shell: LayerShell,
+    /// How the surface treats space reserved by desktop panels: 0 avoids it, -1
+    /// ignores it.
+    exclusive_zone: i32,
     /// The output the layer surface was created on (`None`: compositor's
     /// choice, because the game window wasn't found or sat on no known output).
     chosen_output: Option<wl_output::WlOutput>,
@@ -244,10 +242,79 @@ struct State {
     /// (re)created.
     chosen_geom: Option<((i32, i32), (i32, i32))>,
     configured: bool,
+    /// The compositor closed the surface.
+    layer_closed: bool,
+    /// The event loop should end.
     closed: bool,
 }
 
 impl State {
+    /// Connect to the compositor and learn the output layout. No surface yet.
+    fn connect(
+        canvas: Canvas,
+        placement: Placement,
+        window: Option<WindowRect>,
+    ) -> Result<(State, EventLoop<'static, State>)> {
+        let conn = Connection::connect_to_env().context("connecting to Wayland ($WAYLAND_DISPLAY)")?;
+        let (globals, mut event_queue) = registry_queue_init(&conn).context("registry init")?;
+        let qh: QueueHandle<State> = event_queue.handle();
+        let shm = Shm::bind(&globals, &qh).context("wl_shm missing")?;
+        let (width, height) = (canvas.width, canvas.height);
+
+        let mut state = State {
+            registry_state: RegistryState::new(&globals),
+            output_state: OutputState::new(&globals, &qh),
+            pool: SlotPool::new((width * height * 4) as usize, &shm).context("creating shm pool")?,
+            shm,
+            layer: None,
+            width,
+            height,
+            canvas,
+            window,
+            placement,
+            compositor: CompositorState::bind(&globals, &qh).context("wl_compositor missing")?,
+            layer_shell: LayerShell::bind(&globals, &qh)
+                .context("wlr-layer-shell not supported by compositor")?,
+            exclusive_zone: 0, // don't reserve desktop space
+            qh,
+            chosen_output: None,
+            chosen_geom: None,
+            configured: false,
+            layer_closed: false,
+            closed: false,
+        };
+        // A couple of roundtrips, for the xdg-output info.
+        for _ in 0..2 {
+            event_queue.roundtrip(&mut state).context("output roundtrip")?;
+        }
+
+        let event_loop = EventLoop::try_new().context("creating calloop event loop")?;
+        WaylandSource::new(conn, event_queue)
+            .insert(event_loop.handle())
+            .map_err(|e| anyhow::anyhow!("inserting Wayland source: {e}"))?;
+        Ok((state, event_loop))
+    }
+
+    /// Show `cover` in place of the current one, or nothing.
+    fn cover(&mut self, cover: Option<Cover>) {
+        let Some(Cover { canvas, x, y }) = cover else {
+            self.layer = None; // destroys it
+            return;
+        };
+        let window = Some((x, y, canvas.width, canvas.height));
+        (self.width, self.height) = (canvas.width, canvas.height);
+        self.canvas = canvas;
+        if self.layer.is_some() && self.window == window {
+            if self.configured {
+                self.draw();
+            }
+            return;
+        }
+        self.window = window;
+        self.layer = None;
+        self.create_layer();
+    }
+
     /// Blit the current canvas into a fresh shm buffer and commit it.
     fn draw(&mut self) {
         if self.layer.is_none() {
@@ -288,20 +355,20 @@ impl State {
 
     /// Create the layer surface on the monitor holding `self.window` (or the
     /// compositor's choice when that's unknown) at `self.placement`.
-    fn create_layer(&mut self, compositor: &CompositorState, layer_shell: &LayerShell) {
+    fn create_layer(&mut self) {
         let chosen = self.output_for_window();
         self.chosen_geom = chosen
             .as_ref()
             .and_then(|o| self.output_state.info(o))
             .and_then(|i| Some((i.logical_position?, i.logical_size?)));
         if chosen.is_some() {
-            tracing::info!("overlay placed on the monitor containing the game window {:?}", self.window);
+            tracing::debug!("overlay placed on the monitor containing the game window {:?}", self.window);
         }
         let (top, right, bottom, left) =
             edge_margins(self.placement, self.window, self.chosen_geom, (self.width, self.height));
 
-        let surface = compositor.create_surface(&self.qh);
-        let layer = layer_shell.create_layer_surface(
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             surface,
             Layer::Overlay,
@@ -312,10 +379,10 @@ impl State {
         layer.set_size(self.width, self.height);
         layer.set_margin(top, right, bottom, left);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_exclusive_zone(0); // don't reserve desktop space
+        layer.set_exclusive_zone(self.exclusive_zone);
 
         // Empty input region → fully click-through (input passes to the game).
-        if let Ok(region) = Region::new(compositor) {
+        if let Ok(region) = Region::new(&self.compositor) {
             layer.wl_surface().set_input_region(Some(region.wl_region()));
             region.wl_region().destroy();
         }
@@ -348,17 +415,11 @@ impl State {
         }
         let target = self.output_for_window();
         if target.is_some() && target != self.chosen_output {
-            if let (Some(compositor), Some(layer_shell)) =
-                (self.compositor.take(), self.layer_shell.take())
-            {
-                // Dropping the old LayerSurface destroys it.
-                self.layer = None;
-                self.create_layer(&compositor, &layer_shell);
-                self.compositor = Some(compositor);
-                self.layer_shell = Some(layer_shell);
-                tracing::info!("overlay moved to the game window's monitor");
-                return;
-            }
+            // Dropping the old LayerSurface destroys it.
+            self.layer = None;
+            self.create_layer();
+            tracing::info!("overlay moved to the game window's monitor");
+            return;
         }
         let layer = self.layer.as_ref().unwrap();
         let (top, right, bottom, left) =
@@ -441,18 +502,22 @@ fn pick_output(
 }
 
 impl LayerShellHandler for State {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
-        self.closed = true;
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        // Not for one we've already replaced.
+        self.layer_closed = self.layer.as_ref() == Some(layer);
     }
 
     fn configure(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if self.layer.as_ref() != Some(layer) {
+            return; // meant for one we've already replaced
+        }
         // Honor a non-zero size hint from the compositor; otherwise keep ours.
         let (w, h) = configure.new_size;
         if w != 0 && h != 0 {

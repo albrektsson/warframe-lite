@@ -14,10 +14,12 @@ use wf_config::Config;
 use wf_data::market::MarketClient;
 
 mod relic_grid_watch;
+mod relic_labels;
 mod reward_watch;
 mod scan_session;
 
 use relic_grid_watch::{RelicGrid, RelicGridWatch, Scan};
+use relic_labels::RelicLabels;
 use reward_watch::{read_rewards, RewardWatch, MIN_REWARDS};
 
 use crate::catalogues::{load_mastery, load_vaulted, mastery_with};
@@ -198,6 +200,17 @@ fn grid_pre() -> wf_ocr::Preprocess {
     wf_gridscan::default_grid_preprocess()
 }
 
+/// A relic card that was read, and where; and all of those in view.
+type RelicCard = wf_gridscan::Card<(String, wf_relic::Refinement)>;
+type RelicView = wf_gridscan::CardsInView<(String, wf_relic::Refinement)>;
+
+/// How often to read the same cards before there's nothing more to learn: past
+/// the most frames that any count needs to agree on.
+const ENOUGH_READS: u32 = 12;
+
+/// How much longer to keep scanning while relics are in view.
+const STILL_OPEN: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn relic_grid_regions(grid: RelicGrid) -> wf_relic::RelicGridRegions {
     match grid {
         RelicGrid::VoidRelics => wf_relic::RelicGridRegions::default_calibration(),
@@ -218,7 +231,7 @@ fn scan_relic_grid(
     ocr: &wf_ocr::Ocr,
     grid: RelicGrid,
     index: &wf_relic::RelicIndex,
-) -> Vec<RelicObservation> {
+) -> (Vec<RelicObservation>, Vec<RelicCard>) {
     let regions = relic_grid_regions(grid);
     let resolve = |raw: &str| -> Option<(String, wf_relic::Refinement)> {
         let (base, refinement) = wf_relic::parse_refinement(raw);
@@ -240,14 +253,17 @@ fn scan_relic_grid(
         regions.slots(w, h, phase).into_iter().map(Into::into).collect()
     };
 
-    wf_gridscan::scan_grid(image, ocr, slots_for_phase, &cfg)
+    let scan = wf_gridscan::scan_grid(image, ocr, slots_for_phase, &cfg);
+    let observations = scan
+        .observations
         .into_iter()
         // The mission moves behind the picker's see-through cards and can pass
         // for the eye (issue #124), so there it proves nothing, least of all
         // that the player owns none.
         .filter(|obs| grid != RelicGrid::Picker || obs.kind != ObsKind::Unowned)
         .map(|obs| (obs.key, obs.kind))
-        .collect()
+        .collect();
+    (observations, scan.cards)
 }
 
 /// Upper bound on a plausible owned-count reading on the Inventory/Sell
@@ -290,6 +306,7 @@ fn scan_inventory_grid(
     };
 
     wf_gridscan::scan_grid(image, ocr, slots_for_phase, &cfg)
+        .observations
         .into_iter()
         .map(|obs| (obs.key, obs.kind))
         .collect()
@@ -386,7 +403,7 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
         );
     }
 
-    let found = scan_relic_grid(&image, &ocr, grid, &index);
+    let (found, _) = scan_relic_grid(&image, &ocr, grid, &index);
     println!("  resolved {} card observations:", found.len());
     for o in &found {
         let what = match o.1 {
@@ -625,7 +642,8 @@ pub(crate) async fn start_relic_watch(
         tokio::spawn(relic_scan_loop(
             control.clone(),
             ocr.clone(),
-            relic_index,
+            relic_index.clone(),
+            RelicLabels::new(relic_index, index.clone(), market.clone(), cache.clone(), screen.clone()),
             screen.clone(),
             wf_relic::OwnedInventory::open(),
         ));
@@ -816,7 +834,12 @@ impl RewardScanner {
 struct RelicScanBody {
     ocr: Arc<wf_ocr::Ocr>,
     relic_index: Arc<wf_relic::RelicIndex>,
-    grid: Arc<Mutex<RelicGrid>>,
+    control: RelicScanControl,
+    labels: RelicLabels,
+    /// The cards on screen now, as far as they've been read.
+    view: Option<RelicView>,
+    /// When the scan last learned something, for its progress panel.
+    last_news: std::time::Instant,
     screen: SharedScreen,
     // Only this visit's votes are held here, never the owned set itself: it
     // lives on disk, where a mem-scan can rewrite it while the overlay runs.
@@ -827,38 +850,77 @@ struct RelicScanBody {
 impl wf_gridscan::ScanLoopBody for RelicScanBody {
     fn activate(&mut self) {
         self.session = RelicSession::new();
+        self.last_news = std::time::Instant::now();
         // Show scanning has started before the first capture even completes,
         // rather than nothing until a relic clears its trust bar.
         self.screen.lock().set_scan(Some(wf_overlay::ScanProgress::default()));
         tracing::info!(
             "relic grid opened ({:?}) — scanning as you scroll ({} relics known from before)",
-            *self.grid.lock().unwrap(),
+            *self.control.grid.lock().unwrap(),
             self.inventory.relics().map_or(0, |s| s.value.len())
         );
     }
 
     fn deactivate(&mut self) {
         self.screen.lock().set_scan(None);
+        self.view = None;
+        self.labels.close();
     }
 
     async fn tick(&mut self) -> bool {
-        let grid = *self.grid.lock().unwrap();
+        let grid = *self.control.grid.lock().unwrap();
+
+        // First, and quickly: are the labels still on the right cards?
+        let view = self.view.take();
+        let looked = tokio::task::spawn_blocking(move || {
+            let t0 = std::time::Instant::now();
+            let cap = wf_capture::capture_warframe(None)?;
+            let view = view.filter(|v| v.still_in(&cap.image));
+            tracing::debug!("relic scan: captured and compared in {:?}", t0.elapsed());
+            Ok::<_, anyhow::Error>((cap, view))
+        })
+        .await;
+        let (cap, view) = match looked {
+            Ok(Ok(looked)) => looked,
+            failed => {
+                if let Ok(Err(e)) = failed {
+                    tracing::debug!("relic scan: no picture of the game: {e:#}");
+                }
+                self.labels.hide();
+                return false;
+            }
+        };
+        match &view {
+            Some(view) => {
+                self.labels.show(&view.cards().collect::<Vec<_>>(), (cap.root_x.into(), cap.root_y.into()));
+                self.keep_scanning(grid);
+            }
+            None => self.labels.hide(),
+        }
+        if self.last_news.elapsed() > wf_gridscan::ScanCadence::default().idle {
+            self.screen.lock().set_scan(None);
+        }
+        if view.as_ref().is_some_and(|v| v.reads() >= ENOUGH_READS) {
+            self.view = view;
+            return true;
+        }
+
         let (ocr2, ridx2) = (self.ocr.clone(), self.relic_index.clone());
         let scanned = tokio::task::spawn_blocking(move || {
             let t0 = std::time::Instant::now();
-            let cap = wf_capture::capture_warframe(None)?;
-            let captured = t0.elapsed();
-            let found = scan_relic_grid(&cap.image, &ocr2, grid, &ridx2);
-            tracing::debug!(
-                "relic scan cycle: capture {captured:?}, scan {:?}",
-                t0.elapsed() - captured
-            );
-            Ok::<_, anyhow::Error>(found)
+            let (found, cards) = scan_relic_grid(&cap.image, &ocr2, grid, &ridx2);
+            tracing::debug!("relic scan: read {} cards in {:?}", cards.len(), t0.elapsed());
+            let view = match view {
+                Some(mut view) => view.read_again(&cap.image, cards).then_some(view),
+                None => RelicView::new(&cap.image, cards),
+            };
+            (found, view)
         })
         .await;
-        let Ok(Ok(found)) = scanned else {
+        let Ok((found, view)) = scanned else {
             return false;
         };
+        self.view = view;
 
         let mut owned_len = 0;
         let changed = self
@@ -874,13 +936,27 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
                 false
             });
         if changed {
+            self.last_news = std::time::Instant::now();
             self.screen.lock().set_scan(Some(wf_overlay::ScanProgress {
                 seen: self.session.seen(),
                 confirmed: self.session.confirmed(),
             }));
             tracing::info!("relic scan: {owned_len} relics owned");
         }
-        changed
+        // Relics in view need their labels kept in place, news or not.
+        changed || self.view.is_some()
+    }
+}
+
+impl RelicScanBody {
+    /// The Void Relics screen is still up: don't let the scan run out. (The
+    /// picker's ends with its countdown, and the log says when.)
+    fn keep_scanning(&self, grid: RelicGrid) {
+        if grid == RelicGrid::VoidRelics {
+            if let Some(until) = self.control.deadline.lock().unwrap().as_mut() {
+                *until = (*until).max(std::time::Instant::now() + STILL_OPEN);
+            }
+        }
     }
 }
 
@@ -888,11 +964,21 @@ async fn relic_scan_loop(
     control: RelicScanControl,
     ocr: Arc<wf_ocr::Ocr>,
     relic_index: Arc<wf_relic::RelicIndex>,
+    labels: RelicLabels,
     screen: SharedScreen,
     inventory: wf_relic::OwnedInventory,
 ) {
-    let session = RelicSession::new();
-    let body = RelicScanBody { ocr, relic_index, grid: control.grid, screen, inventory, session };
+    let body = RelicScanBody {
+        ocr,
+        relic_index,
+        control: control.clone(),
+        labels,
+        view: None,
+        last_news: std::time::Instant::now(),
+        screen,
+        inventory,
+        session: RelicSession::new(),
+    };
     wf_gridscan::run_scan_loop(control.deadline, wf_gridscan::ScanCadence::default(), body).await;
 }
 
