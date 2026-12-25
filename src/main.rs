@@ -330,11 +330,11 @@ async fn mem_scan_cmd(config: &Config) -> Result<()> {
     print_owned_parts(&parts);
 
     println!("\n== mem-scan: Owned but Unmastered ==");
-    let mastery = load_mastery(config, &client).await;
-    if mastery.is_known() {
-        print_owned_but_unmastered(&owned_but_unmastered(&equipment, &mastery, &load_quantities(&client).await));
-    } else {
-        println!("  unknown — your mastery could not be read");
+    let quantities = load_quantities(&client).await;
+    let mastery = mastery_with(config, &client, &quantities).await;
+    match mastery.unknown_because() {
+        None => print_owned_but_unmastered(&owned_but_unmastered(&equipment, &mastery, &quantities)),
+        Some(why) => println!("  unknown — {why}"),
     }
 
     // A non-zero exit is how the tray learns that part of the scan was lost.
@@ -706,7 +706,7 @@ async fn relic_eval(config: &Config) -> Result<()> {
 
     println!("\n== Relic reward evaluation ==");
     let client = http_client();
-    let index = wf_relic::ItemIndex::load_cached(&client, CATALOGUE_TTL, &config.market_platform).await?;
+    let index = wf_relic::ItemIndex::load_cached(&client, &config.market_platform).await?;
     println!("  catalogue: {} items", index.len());
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
     let cache = wf_relic::price_cache();
@@ -732,12 +732,12 @@ async fn relic_eval(config: &Config) -> Result<()> {
 /// every relic that contains an unmastered reward (no prices).
 async fn relics_cmd(config: &Config) -> Result<()> {
     let client = http_client();
-    let index = wf_relic::RelicIndex::load_cached(&client, CATALOGUE_TTL).await?;
+    let index = wf_relic::RelicIndex::load_cached(&client).await?;
     let mastery = load_mastery(config, &client).await;
     println!(
-        "\n== Relic guide ({} relics; {} mastered) ==",
+        "\n== Relic guide ({} relics; {}) ==",
         index.len(),
-        mastery.len()
+        mastery.summary()
     );
 
     // Args are relic codes (owned). Adjacent tokens like "axi h3" join into one.
@@ -814,7 +814,7 @@ fn relic_rows(picks: &[wf_relic::RelicPick]) -> Vec<wf_overlay::RelicRow> {
 async fn relic_guide_png(config: &Config) -> Result<()> {
     println!("\n== Rendering relic guide panel ==");
     let client = http_client();
-    let index = wf_relic::RelicIndex::load_cached(&client, CATALOGUE_TTL).await?;
+    let index = wf_relic::RelicIndex::load_cached(&client).await?;
     let mastery = load_mastery(config, &client).await;
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
     let cache = wf_relic::price_cache();
@@ -902,14 +902,9 @@ async fn mastery_plan_cmd(config: &Config) -> Result<()> {
     };
     println!("\n== Mastery plan (owned relics scanned {age_note}) ==");
     let client = http_client();
-    let index = wf_relic::RelicIndex::load_cached(&client, CATALOGUE_TTL).await?;
-    let mastery = load_mastery(config, &client).await;
-    let quantities = wf_relic::PartQuantities::load_cached(&client, CATALOGUE_TTL)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("part quantity load failed: {e:#}");
-            wf_relic::PartQuantities::empty()
-        });
+    let index = wf_relic::RelicIndex::load_cached(&client).await?;
+    let quantities = load_quantities(&client).await;
+    let mastery = mastery_with(config, &client, &quantities).await;
     let evidence = wf_relic::owned_evidence(&owned.value);
     let owned_parts = inventory.parts();
 
@@ -1179,7 +1174,7 @@ async fn reward_png(config: &Config) -> Result<()> {
     ];
     println!("\n== Rendering reward panel ==");
     let client = http_client();
-    let index = wf_relic::ItemIndex::load_cached(&client, CATALOGUE_TTL, &config.market_platform).await?;
+    let index = wf_relic::ItemIndex::load_cached(&client, &config.market_platform).await?;
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
     let cache = wf_relic::price_cache();
     let vaulted = load_vaulted(&client, &index).await;
@@ -1226,7 +1221,7 @@ const DEMO_REWARD_NAMES: &[&str] = &[
 /// spread of synthetic Fissures for the fissures panel.
 async fn build_demo_panels(config: &Config, client: &reqwest::Client) -> Result<DemoPanels> {
     let names: Vec<String> = DEMO_REWARD_NAMES.iter().map(|s| s.to_string()).collect();
-    let index = wf_relic::ItemIndex::load_cached(client, CATALOGUE_TTL, &config.market_platform).await?;
+    let index = wf_relic::ItemIndex::load_cached(client, &config.market_platform).await?;
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
     let cache = wf_relic::price_cache();
     let vaulted = load_vaulted(client, &index).await;
@@ -1310,11 +1305,6 @@ const OVERLAY_H: u32 = 340;
 /// How long the overlay polls for the game window before falling back to the
 /// compositor's default output (lets it be launched together with the game).
 const WINDOW_WAIT: Duration = Duration::from_secs(30);
-/// Item catalogue is refetched at most this often (new primes are rare).
-const CATALOGUE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-
-/// Mastery data is refreshed at most this often (it changes slowly).
-const MASTERY_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// Ceiling on the worldstate-refresh backoff (see [`wf_data::poll::backoff_interval`])
 /// — long enough to stop hammering a struggling warframestat.us, short enough
@@ -1332,7 +1322,7 @@ const STARTUP_JITTER_MAX: Duration = Duration::from_secs(3);
 
 /// Load the Prime Part catalogue (cached), empty if unavailable.
 async fn load_quantities(client: &reqwest::Client) -> wf_relic::PartQuantities {
-    wf_relic::PartQuantities::load_cached(client, CATALOGUE_TTL).await.unwrap_or_else(|e| {
+    wf_relic::PartQuantities::load_cached(client).await.unwrap_or_else(|e| {
         tracing::warn!("Prime Part catalogue load failed: {e:#}");
         wf_relic::PartQuantities::empty()
     })
@@ -1341,17 +1331,21 @@ async fn load_quantities(client: &reqwest::Client) -> wf_relic::PartQuantities {
 /// Load the player's mastered set (cached), unknown without an account id or a
 /// readable profile.
 async fn load_mastery(config: &Config, client: &reqwest::Client) -> wf_relic::MasterySet {
-    let loaded = match &config.account_id {
-        Some(id) => {
-            let catalogue = load_quantities(client).await;
-            wf_relic::mastery::load_cached(client, id, MASTERY_TTL, &catalogue).await
-        }
-        None => Err(anyhow::anyhow!("no account id set; see `wf-lite detect-account`")),
-    };
-    loaded.unwrap_or_else(|e| {
-        tracing::warn!("mastery unknown, treating every Prime as if unmastered: {e:#}");
-        wf_relic::MasterySet::unknown()
-    })
+    mastery_with(config, client, &load_quantities(client).await).await
+}
+
+/// [`load_mastery`], for callers that already have the Prime Part catalogue.
+async fn mastery_with(
+    config: &Config,
+    client: &reqwest::Client,
+    quantities: &wf_relic::PartQuantities,
+) -> wf_relic::MasterySet {
+    let (mastery, _) = wf_relic::mastery::load(client, config.account_id.as_deref(), quantities).await;
+    if let Some(why) = mastery.unknown_because() {
+        let hint = if config.account_id.is_none() { "; see `wf-lite detect-account`" } else { "" };
+        tracing::warn!("mastery unknown, treating every Prime as if unmastered: {why}{hint}");
+    }
+    mastery
 }
 
 /// Best-effort reward-name → vaulted-status lookup (see
@@ -1360,7 +1354,7 @@ async fn load_mastery(config: &Config, client: &reqwest::Client) -> wf_relic::Ma
 /// returned if the relic tables can't be loaded, so the reward panel still
 /// renders normally.
 async fn load_vaulted(client: &reqwest::Client, items: &wf_relic::ItemIndex) -> HashMap<String, bool> {
-    match wf_relic::RelicIndex::load_cached(client, CATALOGUE_TTL).await {
+    match wf_relic::RelicIndex::load_cached(client).await {
         Ok(relics) => wf_relic::vaulted_rewards(&relics, items),
         Err(e) => {
             tracing::warn!("relic table load failed ({e:#}); vaulted status unavailable");
@@ -1375,7 +1369,7 @@ async fn load_vaulted(client: &reqwest::Client, items: &wf_relic::ItemIndex) -> 
 /// catalogue can't be loaded, so `mem-scan` still runs.
 #[cfg(feature = "mem-scan")]
 async fn load_relic_names(client: &reqwest::Client) -> wf_relic::RelicNameIndex {
-    match wf_relic::RelicNameIndex::load_cached(client, CATALOGUE_TTL).await {
+    match wf_relic::RelicNameIndex::load_cached(client).await {
         Ok(index) => index,
         Err(e) => {
             tracing::warn!("relic name index load failed ({e:#}); owned relics shown undecoded");

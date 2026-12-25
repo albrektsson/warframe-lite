@@ -32,26 +32,25 @@ impl ItemIndex {
         Ok(Self::new(fetch_items(client, platform).await?))
     }
 
-    /// Build the index from a disk cache when fresh (younger than `ttl`),
+    /// Build the index from a disk cache when fresh (younger than
+    /// [`crate::CATALOGUE_TTL`]),
     /// otherwise refetch and update the cache. On a failed refetch, fall back to
     /// a stale cache if one exists.
     pub async fn load_cached(
         client: &reqwest::Client,
-        ttl: std::time::Duration,
         platform: &str,
     ) -> anyhow::Result<Self> {
-        Ok(Self::load_cached_with_origin(client, ttl, platform).await?.0)
+        Ok(Self::load_cached_with_origin(client, platform).await?.0)
     }
 
     /// [`Self::load_cached`], also reporting whether the catalogue came from
     /// the local cache or a download (see [`wf_cache::load_or_fetch`]).
     pub async fn load_cached_with_origin(
         client: &reqwest::Client,
-        ttl: std::time::Duration,
         platform: &str,
     ) -> anyhow::Result<(Self, wf_cache::Origin)> {
         let (items, origin) =
-            wf_cache::load_or_fetch::<Vec<Item>, _>("items.json", ttl, || async {
+            wf_cache::load_or_fetch::<Vec<Item>, _>("items.json", crate::CATALOGUE_TTL, || async {
                 crate::wfcd::non_empty("item catalogue", fetch_items(client, platform).await?)
             }).await?;
         tracing::info!("item catalogue: {} ({} items)", origin.describe(), items.len());

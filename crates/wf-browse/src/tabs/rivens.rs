@@ -483,7 +483,7 @@ impl BrowseApp {
         let state = self.riven_bulk_stats.clone();
         let client = self.client.clone();
         self.rt_handle.spawn(async move {
-            let stats = wf_relic::RivenBulkStats::load_cached(&client, CATALOGUE_TTL)
+            let stats = wf_relic::RivenBulkStats::load_cached(&client)
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!("riven bulk stats load failed: {e:#}");

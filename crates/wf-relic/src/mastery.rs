@@ -69,7 +69,8 @@ const FRAME_CAP: u64 = 900_000;
 /// `Default`.
 #[derive(Debug, Clone)]
 pub struct MasterySet {
-    known: bool,
+    /// Why nothing is known, if nothing is.
+    unknown_because: Option<String>,
     paths: HashSet<String>,
     primes: HashSet<String>,
 }
@@ -84,20 +85,34 @@ impl MasterySet {
         self.primes.is_empty()
     }
 
-    /// Nothing is known about what the player has mastered.
-    pub fn unknown() -> Self {
-        Self { known: false, paths: HashSet::new(), primes: HashSet::new() }
+    /// Nothing is known about what the player has mastered, for this reason.
+    pub fn unknown(because: impl Into<String>) -> Self {
+        Self { unknown_because: Some(because.into()), paths: HashSet::new(), primes: HashSet::new() }
     }
 
     pub fn is_known(&self) -> bool {
-        self.known
+        self.unknown_because.is_none()
+    }
+
+    /// Why mastery is unknown; `None` when it's known.
+    pub fn unknown_because(&self) -> Option<&str> {
+        self.unknown_because.as_deref()
+    }
+
+    /// `"12 mastered"`, or that it isn't known.
+    pub fn summary(&self) -> String {
+        if self.is_known() {
+            format!("{} mastered", self.len())
+        } else {
+            "mastery unknown".to_string()
+        }
     }
 
     /// The set for a profile's mastered item paths, with Primes named by
     /// `catalogue`.
     fn new(paths: Vec<String>, catalogue: &PartQuantities) -> Self {
         let primes = paths.iter().filter_map(|p| catalogue.prime_at(p)).map(str::to_string).collect();
-        Self { known: true, paths: paths.into_iter().collect(), primes }
+        Self { unknown_because: None, paths: paths.into_iter().collect(), primes }
     }
 
     /// Build a set from a profile's `(item_path, lifetime_affinity)` pairs.
@@ -107,13 +122,13 @@ impl MasterySet {
 
     /// A set in which exactly these Primes are mastered, for tests.
     pub fn of_primes_for_test(primes: &[&str]) -> Self {
-        Self { known: true, paths: HashSet::new(), primes: primes.iter().map(|p| p.to_string()).collect() }
+        Self { unknown_because: None, paths: HashSet::new(), primes: primes.iter().map(|p| p.to_string()).collect() }
     }
 
     /// Whether the Prime that `name` — its own name, or a reward that builds
     /// it — refers to has been mastered; `None` when mastery is unknown.
     pub fn status(&self, name: &str) -> Option<bool> {
-        self.known.then(|| self.is_mastered(name))
+        self.is_known().then(|| self.is_mastered(name))
     }
 
     /// Whether `name` (see [`Self::status`]) is known to be mastered. Anything
@@ -248,34 +263,41 @@ const MASTERY_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(1
 /// within a session.
 const MASTERY_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
-/// Load the mastered set from a disk cache when fresh (younger than `ttl`),
-/// otherwise refetch, falling back to a stale cache on network failure. A
-/// failed fetch also persists a retry-backoff marker (see
+/// Mastery data is refreshed at most this often (it changes slowly).
+const MASTERY_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// The mastery of `account_id`'s player, and where it came from. With no
+/// account, or nothing to read, the set is [`MasterySet::unknown`] and says why.
+pub async fn load(
+    client: &reqwest::Client,
+    account_id: Option<&str>,
+    catalogue: &PartQuantities,
+) -> (MasterySet, Option<wf_cache::Origin>) {
+    let Some(account_id) = account_id else {
+        return (MasterySet::unknown("no account id is set"), None);
+    };
+    match load_cached(client, account_id, catalogue).await {
+        Ok((set, origin)) => (set, Some(origin)),
+        Err(e) => (MasterySet::unknown(format!("{e:#}")), None),
+    }
+}
+
+/// Load the mastered set from a disk cache when fresh (younger than
+/// [`MASTERY_TTL`]), otherwise refetch, falling back to a stale cache on network
+/// failure. A failed fetch also persists a retry-backoff marker (see
 /// [`retry_cooldown_remaining`]) to disk, so a *process restart* within the
 /// cooldown window skips the network call instead of re-attempting it: this
 /// function is called fresh on every CLI subcommand invocation and every
 /// tray relaunch, so without persisting the backoff to disk, a user
 /// restarting every few minutes during a DE-side outage would silently
-/// re-hit a blocked endpoint every single time.
+/// re-hit a blocked endpoint every single time. The cooldown counts as a
+/// stale-cache fallback (no request is sent while it runs).
 ///
 /// An error means mastery is unknown: there is neither a cache nor a profile
 /// to read, or no `catalogue` to tie its paths to Primes.
-pub async fn load_cached(
+async fn load_cached(
     client: &reqwest::Client,
     account_id: &str,
-    ttl: std::time::Duration,
-    catalogue: &PartQuantities,
-) -> anyhow::Result<MasterySet> {
-    Ok(load_cached_with_origin(client, account_id, ttl, catalogue).await?.0)
-}
-
-/// [`load_cached`], also reporting whether the set came from the cache or a
-/// download (see [`wf_cache::Origin`]). The retry cooldown after a failed fetch
-/// counts as a stale-cache fallback (no request is sent while it runs).
-pub async fn load_cached_with_origin(
-    client: &reqwest::Client,
-    account_id: &str,
-    ttl: std::time::Duration,
     catalogue: &PartQuantities,
 ) -> anyhow::Result<(MasterySet, wf_cache::Origin)> {
     anyhow::ensure!(!catalogue.is_empty(), "the Prime catalogue is unavailable");
@@ -283,7 +305,7 @@ pub async fn load_cached_with_origin(
     let file = format!("mastery-v6-{account_id}.json");
     let cached = wf_cache::load_blob::<Vec<String>>(&file);
     if let Some(cached) = &cached {
-        if cached.age() < ttl {
+        if cached.age() < MASTERY_TTL {
             tracing::debug!("mastery from cache ({} items)", cached.value.len());
             let origin = wf_cache::Origin::Cache { age: cached.age() };
             return Ok((MasterySet::new(cached.value.clone(), catalogue), origin));
@@ -485,19 +507,29 @@ mod tests {
 
     #[test]
     fn unknown_mastery_is_not_nothing_mastered() {
-        assert_eq!(MasterySet::unknown().status("Bo Prime"), None);
+        assert_eq!(MasterySet::unknown("").status("Bo Prime"), None);
         assert_eq!(MasterySet::of_primes_for_test(&[]).status("Bo Prime"), Some(false));
         assert_eq!(MasterySet::of_primes_for_test(&["Bo Prime"]).status("Bo Prime Handle"), Some(true));
     }
 
     #[tokio::test]
-    async fn mastery_that_cannot_be_read_is_an_error() {
+    async fn mastery_that_cannot_be_read_is_unknown_and_says_why() {
         // Within the cooldown of a failed fetch, so no request is made.
         let id = test_account_id("unreadable");
         record_retry_failure(&id);
-        let result = load_cached(&reqwest::Client::new(), &id, MASTERY_RETRY_BASE, &catalogue()).await;
+        let client = reqwest::Client::new();
+        let (set, origin) = load(&client, Some(&id), &catalogue()).await;
         cleanup_retry_state(&id);
-        assert!(result.unwrap_err().to_string().contains("next retry"));
+        assert!(set.unknown_because().unwrap().contains("next retry"));
+        assert!(origin.is_none());
+        assert_eq!(set.summary(), "mastery unknown");
+
+        for (account, catalogue, why) in
+            [(None, catalogue(), "no account id"), (Some("x"), PartQuantities::empty(), "catalogue is unavailable")]
+        {
+            let (set, _) = load(&client, account, &catalogue).await;
+            assert!(set.unknown_because().unwrap().contains(why));
+        }
     }
 
     #[test]

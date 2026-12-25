@@ -7,7 +7,6 @@
 //! the in-game Relics screen); this module is network/screen-agnostic and pure.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -102,16 +101,22 @@ impl RelicIndex {
 
     /// Fetch + cache the drop tables (weekly TTL, stale-served on failure),
     /// mirroring [`crate::ItemIndex::load_cached`].
-    pub async fn load_cached(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<Self> {
-        Ok(Self::load_cached_with_origin(client, ttl).await?.0)
+    pub async fn load_cached(client: &reqwest::Client) -> anyhow::Result<Self> {
+        Ok(Self::load_cached_with_origin(client).await?.0)
     }
 
     /// [`Self::load_cached`], also reporting whether the data came from the
     /// local cache or a download (see [`wf_cache::load_or_fetch`]).
-    pub async fn load_cached_with_origin(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<(Self, wf_cache::Origin)> {
-        let (data, origin) = wf_cache::load_or_fetch::<Vec<RelicInfo>, _>(CACHE_FILE, ttl, || fetch(client)).await?;
+    pub async fn load_cached_with_origin(client: &reqwest::Client) -> anyhow::Result<(Self, wf_cache::Origin)> {
+        let (data, origin) = wf_cache::load_or_fetch::<Vec<RelicInfo>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client)).await?;
         tracing::info!("relic tables: {}", origin.describe());
         Ok((Self::new(data), origin))
+    }
+
+    /// Today's drop tables, past the cache.
+    #[cfg(test)]
+    pub(crate) async fn download(client: &reqwest::Client) -> anyhow::Result<Self> {
+        Ok(Self::new(fetch(client).await?))
     }
 
     /// Best fuzzy match for an OCR'd relic label (e.g. `"AXI H3"`). Relic codes

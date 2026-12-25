@@ -21,7 +21,6 @@
 //! Intact/Exceptional/Flawless/Radiant.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -123,14 +122,14 @@ impl RelicNameIndex {
 
     /// Fetch + cache (weekly TTL, stale-served on failure), mirroring
     /// [`crate::RelicIndex::load_cached`].
-    pub async fn load_cached(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<Self> {
-        Ok(Self::load_cached_with_origin(client, ttl).await?.0)
+    pub async fn load_cached(client: &reqwest::Client) -> anyhow::Result<Self> {
+        Ok(Self::load_cached_with_origin(client).await?.0)
     }
 
     /// [`Self::load_cached`], also reporting whether the data came from the
     /// local cache or a download (see [`wf_cache::load_or_fetch`]).
-    pub async fn load_cached_with_origin(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<(Self, wf_cache::Origin)> {
-        let (data, origin) = wf_cache::load_or_fetch::<Vec<Entry>, _>(CACHE_FILE, ttl, || fetch(client)).await?;
+    pub async fn load_cached_with_origin(client: &reqwest::Client) -> anyhow::Result<(Self, wf_cache::Origin)> {
+        let (data, origin) = wf_cache::load_or_fetch::<Vec<Entry>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client)).await?;
         tracing::info!("relic name index: {}", origin.describe());
         Ok((Self::new(data), origin))
     }

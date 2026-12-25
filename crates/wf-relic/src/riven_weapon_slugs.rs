@@ -13,7 +13,6 @@
 //! stale-served-on-failure pattern exactly.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 const CACHE_FILE: &str = "riven-market-weapon-slugs-v1.json";
 
@@ -31,9 +30,8 @@ async fn fetch(client: &reqwest::Client, platform: &str) -> anyhow::Result<HashM
 pub async fn load_cached(
     client: &reqwest::Client,
     platform: &str,
-    ttl: Duration,
 ) -> anyhow::Result<HashMap<String, String>> {
-    Ok(load_cached_with_origin(client, platform, ttl).await?.0)
+    Ok(load_cached_with_origin(client, platform).await?.0)
 }
 
 /// [`load_cached`], also reporting whether the map came from the local cache
@@ -41,10 +39,9 @@ pub async fn load_cached(
 pub async fn load_cached_with_origin(
     client: &reqwest::Client,
     platform: &str,
-    ttl: Duration,
 ) -> anyhow::Result<(HashMap<String, String>, wf_cache::Origin)> {
     let (map, origin) =
-        wf_cache::load_or_fetch::<HashMap<String, String>, _>(CACHE_FILE, ttl, || fetch(client, platform)).await?;
+        wf_cache::load_or_fetch::<HashMap<String, String>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client, platform)).await?;
     tracing::info!("riven market weapon slugs: {} ({} weapons)", origin.describe(), map.len());
     Ok((map, origin))
 }

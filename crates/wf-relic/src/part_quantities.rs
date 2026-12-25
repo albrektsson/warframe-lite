@@ -4,7 +4,6 @@
 //! names and rarities, but not how many of each a build recipe needs.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -314,14 +313,14 @@ impl PartQuantities {
 
     /// Fetch + cache (weekly TTL, stale-served on failure), mirroring
     /// [`crate::RelicIndex::load_cached`].
-    pub async fn load_cached(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<Self> {
-        Ok(Self::load_cached_with_origin(client, ttl).await?.0)
+    pub async fn load_cached(client: &reqwest::Client) -> anyhow::Result<Self> {
+        Ok(Self::load_cached_with_origin(client).await?.0)
     }
 
     /// [`Self::load_cached`], also reporting whether the data came from the
     /// local cache or a download (see [`wf_cache::load_or_fetch`]).
-    pub async fn load_cached_with_origin(client: &reqwest::Client, ttl: Duration) -> anyhow::Result<(Self, wf_cache::Origin)> {
-        let (data, origin) = wf_cache::load_or_fetch::<Vec<Entry>, _>(CACHE_FILE, ttl, || fetch(client)).await?;
+    pub async fn load_cached_with_origin(client: &reqwest::Client) -> anyhow::Result<(Self, wf_cache::Origin)> {
+        let (data, origin) = wf_cache::load_or_fetch::<Vec<Entry>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client)).await?;
         tracing::info!("part quantities: {}", origin.describe());
         Ok((Self::new(data), origin))
     }
@@ -677,7 +676,7 @@ mod tests {
         assert_eq!(paths.len(), quantities.primes().len(), "every Prime has its own path");
         assert_eq!(paths.len(), quantities.prime_by_path.len(), "no Prime has two paths");
 
-        let relics = crate::RelicIndex::load_cached(&client, Duration::ZERO).await.unwrap();
+        let relics = crate::RelicIndex::download(&client).await.unwrap();
         let unknown: std::collections::BTreeSet<&str> = relics
             .all()
             .iter()

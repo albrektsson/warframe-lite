@@ -3,10 +3,6 @@
 
 use crate::*;
 
-pub(crate) const CATALOGUE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-
-pub(crate) const MASTERY_TTL: Duration = Duration::from_secs(24 * 3600);
-
 /// How often the Relics & Plan, Sell, and Farm tabs' Owned relic counts and
 /// active-Fissure flag refresh while the window stays open. Only these two (a
 /// local file and a lightweight world-state fetch) are cheap enough to poll;
@@ -46,8 +42,6 @@ pub(crate) type PriceTargets = Vec<(String, String)>;
 #[derive(Clone)]
 pub(crate) struct Mastery {
     pub(crate) set: Arc<MasterySet>,
-    /// Why `set` is unknown, if it is.
-    pub(crate) unknown_because: Option<String>,
     /// The account it was read for.
     pub(crate) account: Option<String>,
 }
@@ -60,18 +54,15 @@ impl Mastery {
         account: Option<String>,
         quantities: &PartQuantities,
     ) -> (Self, Option<wf_cache::Origin>) {
-        let loaded = match &account {
-            Some(id) => wf_relic::mastery::load_cached_with_origin(client, id, MASTERY_TTL, quantities)
-                .await
-                .map_err(|e| format!("{e:#}")),
-            None => Err("no account id is set (Home tab)".to_string()),
-        };
-        match loaded {
-            Ok((set, origin)) => (Self { set: Arc::new(set), unknown_because: None, account }, Some(origin)),
-            Err(e) => {
-                (Self { set: Arc::new(MasterySet::unknown()), unknown_because: Some(e), account }, None)
-            }
-        }
+        let (set, origin) = wf_relic::mastery::load(client, account.as_deref(), quantities).await;
+        (Self { set: Arc::new(set), account }, origin)
+    }
+
+    /// Why mastery is unknown, if it is, and what to do about it.
+    pub(crate) fn unknown_because(&self) -> Option<String> {
+        let why = self.set.unknown_because()?;
+        let hint = if self.account.is_none() { " (add it on the Home tab)" } else { "" };
+        Some(format!("{why}{hint}"))
     }
 }
 
@@ -551,7 +542,7 @@ pub(crate) async fn load_data(
     let client = wf_data::http_client();
 
     progress.start(st::RELICS);
-    let index = match RelicIndex::load_cached_with_origin(&client, CATALOGUE_TTL).await {
+    let index = match RelicIndex::load_cached_with_origin(&client).await {
         Ok((index, origin)) => {
             progress.origin(st::RELICS, &origin, &format!("{} relics", index.all().len()));
             index
@@ -564,7 +555,7 @@ pub(crate) async fn load_data(
     };
 
     progress.start(st::QUANTITIES);
-    let quantities = match PartQuantities::load_cached_with_origin(&client, CATALOGUE_TTL).await {
+    let quantities = match PartQuantities::load_cached_with_origin(&client).await {
         Ok((q, origin)) => {
             progress.origin(st::QUANTITIES, &origin, &format!("{} Primes", q.primes().len()));
             q
@@ -579,10 +570,16 @@ pub(crate) async fn load_data(
     progress.start(st::MASTERY);
     let current_account = account.borrow_and_update().clone();
     let (mastery, origin) = Mastery::load(&client, current_account, &quantities).await;
-    match (&origin, &mastery.unknown_because) {
+    match (&origin, mastery.unknown_because()) {
         (Some(origin), _) => progress.origin(st::MASTERY, origin, &format!("{} Primes", mastery.set.len())),
-        (None, Some(why)) if mastery.account.is_some() => progress.fail(st::MASTERY, format!("unknown — {why}")),
-        (None, _) => progress.skip(st::MASTERY, "unknown — no account id is set (Home tab)"),
+        (None, why) => {
+            let detail = format!("unknown — {}", why.unwrap_or_default());
+            if mastery.account.is_some() {
+                progress.fail(st::MASTERY, detail);
+            } else {
+                progress.skip(st::MASTERY, detail);
+            }
+        }
     }
 
     progress.start(st::OWNED);
@@ -617,7 +614,7 @@ pub(crate) async fn load_data(
 
     progress.start(st::ITEMS);
     let item_index =
-        match ItemIndex::load_cached_with_origin(&client, CATALOGUE_TTL, &config.market_platform).await {
+        match ItemIndex::load_cached_with_origin(&client, &config.market_platform).await {
             Ok((items, origin)) => {
                 progress.origin(st::ITEMS, &origin, &format!("{} items", items.len()));
                 items
@@ -644,7 +641,6 @@ pub(crate) async fn load_data(
     let riven_slug_by_weapon = match wf_relic::riven_weapon_slugs::load_cached_with_origin(
         &client,
         &config.market_platform,
-        CATALOGUE_TTL,
     )
     .await
     {

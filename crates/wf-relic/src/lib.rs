@@ -88,6 +88,10 @@ pub fn riven_price_cache() -> RivenPriceCache {
     RivenPriceCache::load("riven-prices.json")
 }
 
+/// Game catalogues are downloaded at most this often: they only change with a
+/// game update. Every `load_cached` here uses it.
+pub(crate) const CATALOGUE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+
 /// Tuning for cached price lookups.
 #[derive(Debug, Clone, Copy)]
 pub struct PriceOpts {

@@ -595,7 +595,7 @@ impl BrowseApp {
 impl BrowseApp {
     fn show_tab(&mut self, ui: &mut egui::Ui) {
         if self.tab.uses_mastery() {
-            let unknown = lock_loaded(&self.loaded).as_ref().and_then(|l| l.mastery.unknown_because.clone());
+            let unknown = lock_loaded(&self.loaded).as_ref().and_then(|l| l.mastery.unknown_because());
             if let Some(why) = unknown {
                 ui.colored_label(
                     STALE_COLOR,
@@ -824,7 +824,7 @@ mod tests {
 
     fn known_mastery() -> Mastery {
         let set = Arc::new(MasterySet::of_primes_for_test(&["Ash Prime"]));
-        Mastery { set, unknown_because: None, account: None }
+        Mastery { set, account: None }
     }
 
     #[test]
@@ -855,9 +855,8 @@ mod tests {
     fn unknown_mastery_is_said_and_never_shown_as_unmastered() {
         let rt = idle_runtime();
         let unknown = Mastery {
-            set: Arc::new(MasterySet::unknown()),
-            unknown_because: Some("the profile is down".to_string()),
-            account: None,
+            set: Arc::new(MasterySet::unknown("the profile is down")),
+            account: Some("someone".to_string()),
         };
         let mut app = app(&rt, unknown);
         for tab in [Tab::Mastery, Tab::Relics, Tab::BuyOrFarm, Tab::Sell, Tab::Farm, Tab::Ducats] {

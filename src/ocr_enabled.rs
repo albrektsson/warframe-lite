@@ -18,7 +18,7 @@ mod scan_session;
 
 use reward_watch::{read_rewards, RewardWatch, MIN_REWARDS};
 
-use crate::{load_mastery, print_reward_table, reward_rows, SharedScreen, CATALOGUE_TTL};
+use crate::{load_mastery, mastery_with, print_reward_table, reward_rows, SharedScreen};
 
 /// Build the reward-screen candidate-centre geometry, applying any
 /// `[overlay]` config overrides (see issue #6) on top of the built-in
@@ -48,7 +48,7 @@ pub(crate) async fn relic_file(config: &Config) -> Result<()> {
 
     let client = wf_data::http_client();
     let index =
-        wf_relic::ItemIndex::load_cached(&client, CATALOGUE_TTL, &config.market_platform).await?;
+        wf_relic::ItemIndex::load_cached(&client, &config.market_platform).await?;
     let regions = reward_regions(config);
     let ocr = wf_ocr::Ocr::new()?;
 
@@ -282,7 +282,7 @@ pub(crate) async fn inventory_grid_file() -> Result<()> {
     println!("\n== Inventory grid file: {path} ==");
     let image = image::open(&path).with_context(|| format!("opening {path}"))?.to_rgba8();
     let client = wf_data::http_client();
-    let quantities = wf_relic::PartQuantities::load_cached(&client, CATALOGUE_TTL).await?;
+    let quantities = wf_relic::PartQuantities::load_cached(&client).await?;
     let ocr = wf_ocr::Ocr::new()?;
     let regions = wf_relic::InventoryGridRegions::default_calibration();
 
@@ -310,7 +310,7 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
         .with_context(|| format!("opening {path}"))?
         .to_rgba8();
     let client = wf_data::http_client();
-    let index = wf_relic::RelicIndex::load_cached(&client, CATALOGUE_TTL).await?;
+    let index = wf_relic::RelicIndex::load_cached(&client).await?;
     let ocr = wf_ocr::Ocr::new()?;
     let regions = wf_relic::RelicGridRegions::default_calibration();
 
@@ -383,7 +383,7 @@ pub(crate) async fn relic_scan(config: &Config) -> Result<()> {
 
     let client = wf_data::http_client();
     let index =
-        wf_relic::ItemIndex::load_cached(&client, CATALOGUE_TTL, &config.market_platform).await?;
+        wf_relic::ItemIndex::load_cached(&client, &config.market_platform).await?;
     let regions = reward_regions(config);
     let ocr = wf_ocr::Ocr::new()?;
 
@@ -520,7 +520,7 @@ pub(crate) async fn start_relic_watch(
             return None;
         }
     };
-    let index = match wf_relic::ItemIndex::load_cached(client, CATALOGUE_TTL, &config.market_platform).await {
+    let index = match wf_relic::ItemIndex::load_cached(client, &config.market_platform).await {
         Ok(index) => Arc::new(index),
         Err(e) => {
             println!("  relic auto-detect: OFF (item catalogue load failed: {e:#})");
@@ -528,10 +528,9 @@ pub(crate) async fn start_relic_watch(
         }
     };
     let cache = Arc::new(wf_relic::price_cache());
-    let mastery = load_mastery(config, client).await;
     // Relic drop tables, for the owned-relic scan, vaulted badges and price
     // pre-warming; the reward screen is read without them.
-    let relic_index = wf_relic::RelicIndex::load_cached(client, CATALOGUE_TTL)
+    let relic_index = wf_relic::RelicIndex::load_cached(client)
         .await
         .inspect_err(|e| tracing::warn!("relic drop tables unavailable; owned-relic scanning is off: {e:#}"))
         .ok()
@@ -541,17 +540,19 @@ pub(crate) async fn start_relic_watch(
     let vaulted = relic_index.as_ref().map(|ri| wf_relic::vaulted_rewards(ri, &index)).unwrap_or_default();
     // Prime Part build quantities, doubling as the Inventory/Sell scanner's
     // catalog-matching authority (see `wf_relic::inventory_prime_part`).
-    let part_quantities = wf_relic::PartQuantities::load_cached(client, CATALOGUE_TTL)
+    let part_quantities = wf_relic::PartQuantities::load_cached(client)
         .await
         .inspect_err(|e| tracing::warn!("Prime Part catalogue unavailable; owned-part scanning is off: {e:#}"))
         .ok()
         .map(Arc::new);
+    let mastery =
+        mastery_with(config, client, &part_quantities.clone().unwrap_or_else(|| Arc::new(wf_relic::PartQuantities::empty()))).await;
     println!(
-        "  relic auto-detect: ON ({} items; {} relics; {} cached prices; {} mastered; watching {})",
+        "  relic auto-detect: ON ({} items; {} relics; {} cached prices; {}; watching {})",
         index.len(),
         relic_index.as_ref().map_or(0, |r| r.len()),
         cache.len(),
-        mastery.len(),
+        mastery.summary(),
         ee_log.display()
     );
     let market = MarketClient::new(client.clone(), config.market_platform.clone());

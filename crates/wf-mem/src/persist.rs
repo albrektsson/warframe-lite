@@ -8,7 +8,6 @@
 //! others, because the payload can't be fetched again for
 //! [`crate::SCAN_COOLDOWN`]. Callers only render the [`SectionReport`]s.
 
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use wf_cache::Origin;
@@ -17,8 +16,6 @@ use wf_relic::{OwnedInventory, PartQuantities, RelicNameIndex, RivenCatalogue};
 use crate::owned_parts::OwnedPartsState;
 use crate::RivenState;
 
-/// How old a name catalogue may be before a scan refreshes it.
-const CATALOGUE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// One independently saved part of the inventory, in the order it's saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,21 +101,21 @@ pub async fn save_inventory(
 
     on_start(Section::Rivens);
     let (outcome, origin) =
-        with_catalogue(RivenCatalogue::load_cached_with_origin(client, CATALOGUE_TTL).await, |c| {
+        with_catalogue(RivenCatalogue::load_cached_with_origin(client).await, |c| {
             save_rivens(raw, c, inventory)
         });
     finish(Section::Rivens, outcome, origin);
 
     on_start(Section::Relics);
     let (outcome, origin) =
-        with_catalogue(RelicNameIndex::load_cached_with_origin(client, CATALOGUE_TTL).await, |names| {
+        with_catalogue(RelicNameIndex::load_cached_with_origin(client).await, |names| {
             save_relics(raw, names, inventory)
         });
     finish(Section::Relics, outcome, origin);
 
     on_start(Section::Parts);
     let (outcome, origin) =
-        with_catalogue(PartQuantities::load_cached_with_origin(client, CATALOGUE_TTL).await, |q| {
+        with_catalogue(PartQuantities::load_cached_with_origin(client).await, |q| {
             save_parts(raw, q, inventory)
         });
     finish(Section::Parts, outcome, origin);
