@@ -4129,6 +4129,7 @@ name = "wf-mem"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "memchr",
  "reqwest",
  "serde",
  "serde_json",

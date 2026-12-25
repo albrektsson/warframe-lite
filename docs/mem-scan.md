@@ -6,7 +6,8 @@ account id and session token the game already holds, then asks DE's own server f
 the inventory:
 
 1. Find `Warframe.x64.exe` and search its readable memory (`/proc/<pid>/mem`, opened
-   for reading only) for `?accountId=…&nonce=…`.
+   for reading only) for your session's account id
+   and nonce.
 2. Request `https://api.warframe.com/api/inventory.php` with those two values. If
    that fails or comes back empty, try `mobile.warframe.com` once.
 3. Save relics, Prime Parts and rivens under `~/.cache/warframe-lite/`. The rest is

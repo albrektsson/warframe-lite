@@ -1,6 +1,8 @@
 //! Locates the running `Warframe.x64.exe` process and reads its session
-//! authz marker (`?accountId=...&nonce=...`) straight out of `/proc/[pid]/mem`
-//! — the technique validated in issue #52, reimplemented from scratch here.
+//! authz straight out of `/proc/[pid]/mem` — the technique validated in issue
+//! #52, reimplemented from scratch here. It's found as the game's login
+//! response (`{"id":"...",...,"Nonce":...}`) or, before Update 45, as a query
+//! string (`?accountId=...&nonce=...`).
 //!
 //! Read-only per ADR-0001: this module only ever opens `/proc/[pid]/mem` for
 //! reading, never writes to it, and never attaches as a tracer — the
@@ -9,9 +11,12 @@
 //! sends it a signal).
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io;
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
 
 use anyhow::{bail, Context, Result};
+use memchr::memmem;
 
 /// The process name to look for, as it appears in `/proc/[pid]/cmdline`
 /// (Warframe under Proton/Wine keeps its Windows executable name; matching
@@ -23,19 +28,25 @@ const PROCESS_NAME: &str = "Warframe.x64.exe";
 const MARKER_PREFIX: &str = "?accountId=";
 /// Literal separating the account id from the nonce.
 const NONCE_SEP: &str = "&nonce=";
-/// Generous upper bound on a real marker's byte length (prefix + a Mongo
-/// ObjectId-shaped 24-hex-char id + separator + a multi-digit nonce), used to
-/// size the overlap between memory-scan chunks so a marker straddling a
-/// chunk boundary is never missed.
-const MARKER_MAX_LEN: usize = 96;
+/// The account id and nonce as fields of the login response.
+const ID_FIELD: &[u8] = br#""id":""#;
+const NONCE_FIELD: &[u8] = br#""Nonce":"#;
+/// An account id is a Mongo ObjectId: this many hex digits.
+const ACCOUNT_ID_LEN: usize = 24;
+/// How far apart the two fields may be.
+const MAX_FIELD_DISTANCE: usize = 8 << 10;
+/// Overlap between memory-scan chunks, so authz straddling a chunk boundary is
+/// never missed: the longest [`find_authz`] can match, and some.
+const OVERLAP: usize = MAX_FIELD_DISTANCE + 256;
 
 /// Memory is read in fixed-size chunks (rather than one allocation per
 /// region) so a single huge reserved region can't force a multi-gigabyte
 /// allocation.
 const CHUNK_SIZE: usize = 4 << 20;
+const PAGE_SIZE: u64 = 4096;
 
-/// Session authz extracted from process memory: the exact query-string
-/// fragment DE's inventory endpoint expects.
+/// Session authz extracted from process memory: what DE's inventory endpoint
+/// expects as its query string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authz {
     pub account_id: String,
@@ -64,7 +75,7 @@ pub fn find_pids() -> Result<Vec<i32>> {
         let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
             continue;
         };
-        if contains_bytes(&cmdline, PROCESS_NAME.as_bytes()) {
+        if memmem::find(&cmdline, PROCESS_NAME.as_bytes()).is_some() {
             pids.push(pid);
         }
     }
@@ -76,10 +87,7 @@ pub fn find_pids() -> Result<Vec<i32>> {
 }
 
 /// One readable region of a process's address space, from `/proc/[pid]/maps`.
-struct Region {
-    start: u64,
-    end: u64,
-}
+type Region = Range<u64>;
 
 /// Parse `/proc/[pid]/maps`, keeping only regions this process may read.
 fn readable_regions(pid: i32) -> Result<Vec<Region>> {
@@ -101,7 +109,7 @@ fn readable_regions(pid: i32) -> Result<Vec<Region>> {
         else {
             continue;
         };
-        regions.push(Region { start, end });
+        regions.push(start..end);
     }
     Ok(regions)
 }
@@ -121,107 +129,170 @@ fn permission_hint(e: std::io::Error, pid: i32) -> anyhow::Error {
     }
 }
 
-/// Scan every readable region of `pid`'s memory for the
-/// `?accountId=...&nonce=...` marker and parse the first match into an
-/// [`Authz`]. Single linear pass, no retry: a scan that finds nothing is a
-/// plain error, not something this function retries on its own.
+/// Scan every readable region of `pid`'s memory for the session authz and
+/// return the first found. Single linear pass, no retry: a scan that finds
+/// nothing is a plain error, not something this function retries on its own.
 pub fn scan_authz(pid: i32) -> Result<Authz> {
     let regions = readable_regions(pid)?;
-    let mem_path = format!("/proc/{pid}/mem");
-    let mut mem = fs::File::open(&mem_path).map_err(|e| permission_hint(e, pid))?;
+    let mem = fs::File::open(format!("/proc/{pid}/mem")).map_err(|e| permission_hint(e, pid))?;
     let mut buf = vec![0u8; CHUNK_SIZE];
 
-    for region in &regions {
-        let mut offset = region.start;
-        while offset < region.end {
-            let want = ((region.end - offset) as usize).min(CHUNK_SIZE);
-            if mem.seek(SeekFrom::Start(offset)).is_err() {
-                break;
-            }
-            // A failed or short read here is an expected, ordinary outcome —
-            // Wine's own address space reserves ranges that look mapped in
-            // `maps` but aren't fully backed — so this skips ahead rather
-            // than treating it as fatal for the whole scan.
-            let n = match mem.read(&mut buf[..want]) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            if let Some(authz) = find_marker(&buf[..n]) {
-                return Ok(authz);
-            }
-            let step = n.saturating_sub(MARKER_MAX_LEN).max(1);
-            offset += step as u64;
+    let found = regions
+        .into_iter()
+        .find_map(|region| scan_region(region, &mut buf, |buf, offset| mem.read_at(buf, offset)));
+    found.with_context(|| {
+        format!(
+            "scanned {PROCESS_NAME} (pid {pid}) but found no session marker — make sure you're \
+             logged in and have loaded into the orbiter or a mission at least once this session. \
+             If you have, a game update may have changed the marker"
+        )
+    })
+}
+
+/// Scan one region with `read_at`, a chunk of `buf`'s size at a time.
+fn scan_region(
+    region: Region,
+    buf: &mut [u8],
+    read_at: impl Fn(&mut [u8], u64) -> io::Result<usize>,
+) -> Option<Authz> {
+    let mut offset = region.start;
+    // Where the unreadable stretch we're in started, if we're in one.
+    let mut gap: Option<u64> = None;
+    while offset < region.end {
+        let want = buf.len().min((region.end - offset) as usize);
+        // A failed or short read is an ordinary outcome: Wine's address space
+        // has ranges that `maps` calls readable but aren't fully backed.
+        let n = read_at(&mut buf[..want], offset).unwrap_or(0);
+        if n == 0 {
+            // There may be more after it. Page by page at first, then in steps
+            // that grow with the gap, as some are many gigabytes.
+            let skipped = offset - *gap.get_or_insert(offset);
+            offset += PAGE_SIZE.max(skipped / 256 / PAGE_SIZE * PAGE_SIZE);
+            continue;
         }
-    }
-
-    bail!(
-        "scanned {PROCESS_NAME} (pid {pid}) but found no session marker — make sure you're \
-         logged in and have loaded into the orbiter or a mission at least once this session"
-    )
-}
-
-fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    find_bytes(hay, needle).is_some()
-}
-
-fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
-/// Find and parse the first `?accountId=<hex>&nonce=<digits>` marker in `buf`.
-fn find_marker(buf: &[u8]) -> Option<Authz> {
-    let prefix = MARKER_PREFIX.as_bytes();
-    let mut search_from = 0;
-    while let Some(rel) = find_bytes(&buf[search_from..], prefix) {
-        let id_start = search_from + rel + prefix.len();
-        if let Some(authz) = parse_marker_at(buf, id_start) {
+        gap = None;
+        if let Some(authz) = find_authz(&buf[..n]) {
             return Some(authz);
         }
-        search_from = id_start;
+        let reached_end = offset + n as u64 >= region.end;
+        offset += if reached_end || n <= OVERLAP { n } else { n - OVERLAP } as u64;
     }
     None
 }
 
-/// Parse an account id + nonce starting right after a matched `?accountId=`
-/// prefix at `id_start`. `None` means this occurrence of the prefix wasn't
-/// followed by a well-formed marker (e.g. a coincidental substring) — the
-/// caller keeps scanning past it.
-fn parse_marker_at(buf: &[u8], id_start: usize) -> Option<Authz> {
-    let rest = &buf[id_start..];
-    let id_len = rest.iter().position(|b| !b.is_ascii_hexdigit())?;
-    if id_len == 0 {
-        return None;
-    }
-    let after_id = &rest[id_len..];
-    let sep = NONCE_SEP.as_bytes();
-    if !after_id.starts_with(sep) {
-        return None;
-    }
-    let nonce_start = id_len + sep.len();
-    let nonce_rest = &rest[nonce_start..];
-    let nonce_len = nonce_rest.iter().position(|b| !b.is_ascii_digit()).unwrap_or(nonce_rest.len());
-    if nonce_len == 0 {
-        return None;
-    }
+/// The first session authz in `buf`, in either of its forms.
+fn find_authz(buf: &[u8]) -> Option<Authz> {
+    find_login_response(buf).or_else(|| find_query_string(buf))
+}
 
-    let account_id = std::str::from_utf8(&rest[..id_len]).ok()?.to_string();
-    let nonce = std::str::from_utf8(&nonce_rest[..nonce_len]).ok()?.to_string();
-    Some(Authz { account_id, nonce })
+/// `{"id":"<account id>",...,"Nonce":<digits>,...}`. Plenty of other data has an
+/// `"id"`, so it only counts as a field of the same object as the nonce.
+fn find_login_response(buf: &[u8]) -> Option<Authz> {
+    memmem::find_iter(buf, NONCE_FIELD).find_map(|nonce_field| {
+        let nonce = digits(&buf[nonce_field + NONCE_FIELD.len()..])?;
+        let before = &buf[nonce_field.saturating_sub(MAX_FIELD_DISTANCE)..nonce_field];
+        let account_id = memmem::rfind_iter(before, ID_FIELD).find_map(|id_field| {
+            let value = id_field + ID_FIELD.len();
+            let id = account_id(&before[value..], b"\"")?;
+            same_object(&before[value + ACCOUNT_ID_LEN + 1..]).then_some(id)
+        })?;
+        Some(Authz { account_id, nonce })
+    })
+}
+
+/// `?accountId=<account id>&nonce=<digits>`.
+fn find_query_string(buf: &[u8]) -> Option<Authz> {
+    memmem::find_iter(buf, MARKER_PREFIX.as_bytes()).find_map(|marker| {
+        let value = &buf[marker + MARKER_PREFIX.len()..];
+        let account_id = account_id(value, NONCE_SEP.as_bytes())?;
+        let nonce = digits(&value[ACCOUNT_ID_LEN + NONCE_SEP.len()..])?;
+        Some(Authz { account_id, nonce })
+    })
+}
+
+/// The account id `text` starts with, if `end` follows it.
+fn account_id(text: &[u8], end: &[u8]) -> Option<String> {
+    let (id, rest) = text.split_at_checked(ACCOUNT_ID_LEN)?;
+    (id.iter().all(u8::is_ascii_hexdigit) && rest.starts_with(end))
+        .then(|| String::from_utf8_lossy(id).into_owned())
+}
+
+/// The digits `text` starts with; `None` if there are none, or they run to its
+/// end and so may have been cut off.
+fn digits(text: &[u8]) -> Option<String> {
+    let len = text.iter().position(|b| !b.is_ascii_digit())?;
+    (len > 0).then(|| String::from_utf8_lossy(&text[..len]).into_owned())
+}
+
+/// Whether the fields before and after `between` are in the same JSON object:
+/// it's unbroken text that closes everything it opens, and nothing else.
+fn same_object(between: &[u8]) -> bool {
+    let mut depth = 0i32;
+    for byte in between {
+        match byte {
+            0 => return false,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    depth == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const ID: &str = "5f1b2c3d4e5f6a7b8c9d0e1f"; //gitleaks:allow
+    const OTHER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn authz(nonce: &str) -> Option<Authz> {
+        Some(Authz { account_id: ID.into(), nonce: nonce.into() })
+    }
+
+    fn login_response() -> String {
+        format!(r#"{{"id":"{ID}","DisplayName":"x","Settings":[{{"a":1}}],"Nonce":1234567890,"IRC":[]}}"#)
+    }
+
     #[test]
-    fn parses_a_clean_marker() {
-        let hay = b"garbage before ?accountId=5f1b2c3d4e5f6a7b8c9d0e1f&nonce=1234567890 garbage after";
-        let authz = find_marker(hay).expect("marker found");
-        assert_eq!(authz.account_id, "5f1b2c3d4e5f6a7b8c9d0e1f"); //gitleaks:allow
-        assert_eq!(authz.nonce, "1234567890");
+    fn finds_the_login_response_among_other_data() {
+        let hay = format!("\0junk{}\0junk", login_response());
+        assert_eq!(find_authz(hay.as_bytes()), authz("1234567890"));
+    }
+
+    #[test]
+    fn finds_the_query_string_of_older_versions() {
+        let hay = format!("?accountId=nothex!!! junk ?accountId={ID}&nonce=99 trailing");
+        assert_eq!(find_authz(hay.as_bytes()), authz("99"));
+    }
+
+    #[test]
+    fn an_id_from_another_object_is_never_used() {
+        for hay in [
+            // A nested object's id is closer to the nonce than the account's.
+            format!(r#"{{"id":"{ID}","Clan":{{"id":"{OTHER_ID}"}},"Nonce":7}}"#),
+            format!(r#"{{"id":"{OTHER_ID}"}} {{"id":"{ID}","Nonce":7}}"#),
+        ] {
+            assert_eq!(find_authz(hay.as_bytes()), authz("7"), "{hay}");
+        }
+        for hay in [
+            format!(r#"{{"id":"{ID}"}},{{"Nonce":7}}"#),
+            format!(r#"{{"id":"{ID}","Clan":{{"Nonce":7}}}}"#),
+            format!("{{\"id\":\"{ID}\",\0\"Nonce\":7}}"),
+            r#"{"id":"12","Nonce":7}"#.to_string(),
+        ] {
+            assert_eq!(find_authz(hay.as_bytes()), None, "{hay}");
+        }
+    }
+
+    #[test]
+    fn a_nonce_that_may_be_cut_off_is_not_used() {
+        assert_eq!(find_authz(format!(r#"{{"id":"{ID}","Nonce":123"#).as_bytes()), None);
+        assert_eq!(find_authz(format!("?accountId={ID}&nonce=123").as_bytes()), None);
+        assert_eq!(find_authz(format!("?accountId={ID}&nonce= ").as_bytes()), None);
     }
 
     #[test]
@@ -230,24 +301,45 @@ mod tests {
         assert_eq!(authz.query_string(), "?accountId=abc123&nonce=42");
     }
 
-    #[test]
-    fn ignores_a_prefix_with_no_well_formed_marker_after_it() {
-        // The literal appears, but with no nonce following — a coincidental
-        // or truncated match should not parse into an `Authz`.
-        let hay = b"...?accountId=deadbeef but no nonce here...";
-        assert!(find_marker(hay).is_none());
+    /// Scan `memory`, mapped at 1 MiB, in chunks of 64 KiB, with the pages in
+    /// `holes` unreadable: a read stops at one, or fails if it starts there.
+    fn scan(memory: &[u8], holes: Range<u64>) -> Option<Authz> {
+        const BASE: u64 = 1 << 20;
+        let read_at = |buf: &mut [u8], offset: u64| {
+            let from = offset - BASE;
+            if holes.contains(&(from / PAGE_SIZE)) {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            let mut end = (from + buf.len() as u64).min(memory.len() as u64);
+            if from / PAGE_SIZE < holes.start {
+                end = end.min(holes.start * PAGE_SIZE);
+            }
+            let read = &memory[from as usize..end as usize];
+            buf[..read.len()].copy_from_slice(read);
+            Ok(read.len())
+        };
+        scan_region(BASE..BASE + memory.len() as u64, &mut vec![0; 64 << 10], read_at)
+    }
+
+    fn memory_with_authz_at(at: usize) -> Vec<u8> {
+        let mut memory = vec![0; 512 << 10];
+        let text = login_response();
+        memory[at..at + text.len()].copy_from_slice(text.as_bytes());
+        memory
     }
 
     #[test]
-    fn skips_a_malformed_occurrence_and_finds_the_real_one_after_it() {
-        let hay = b"?accountId=nothex!!! junk ?accountId=cafebabe&nonce=99 trailing";
-        let authz = find_marker(hay).expect("marker found");
-        assert_eq!(authz.account_id, "cafebabe");
-        assert_eq!(authz.nonce, "99");
+    fn finds_authz_straddling_chunks() {
+        for at in (64 << 10) - 140..(64 << 10) + 5 {
+            assert_eq!(scan(&memory_with_authz_at(at), 0..0), authz("1234567890"), "at {at}");
+        }
     }
 
     #[test]
-    fn finds_nothing_in_unrelated_bytes() {
-        assert!(find_marker(b"nothing interesting in here").is_none());
+    fn keeps_looking_after_an_unreadable_stretch() {
+        let memory = memory_with_authz_at(400 << 10);
+        assert_eq!(scan(&memory, 3..4), authz("1234567890"));
+        assert_eq!(scan(&memory, 0..90), authz("1234567890"));
+        assert_eq!(scan(&memory, 90..128), None);
     }
 }

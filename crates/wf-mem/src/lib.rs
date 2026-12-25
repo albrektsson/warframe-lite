@@ -1,7 +1,7 @@
 //! Reads Warframe account inventory state from the live game process's
 //! memory, via the token-relay technique validated in issue #52: scan
-//! `Warframe.x64.exe`'s `/proc/[pid]/mem` for the `?accountId=...&nonce=...`
-//! session marker, then echo it once to DE's own `inventory.php` endpoint.
+//! `Warframe.x64.exe`'s `/proc/[pid]/mem` for the session's account id and
+//! nonce, then echo it once to DE's own `inventory.php` endpoint.
 //!
 //! Read-only per [ADR-0001](../../../docs/adr/0001-observe-only-never-touch-game-process.md);
 //! the nonce is never held as a credential
