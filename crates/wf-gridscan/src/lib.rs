@@ -41,7 +41,8 @@ pub struct Slot {
     /// The item name text.
     pub name: Rect,
     /// The owned-count badge (e.g. relic's `xNN`, Inventory's `✓N`).
-    pub badge: Rect,
+    /// `None` if it's out of view: nothing to read, but not a missing badge.
+    pub badge: Option<Rect>,
     /// Search window for an optional ownership-signal icon (present for the
     /// Void Relics screen's "unowned" eye; `None` for screens with no such
     /// signal, like the Inventory/Sell screen, which never lists a 0-owned
@@ -84,6 +85,9 @@ pub struct GridConfig<'a, T> {
     /// names here are single lines (a few may wrap). Aligns rows exactly, and
     /// tells names from artwork that lines up just as well.
     pub name_line_height: Option<f32>,
+    /// The character every badge on this screen starts with, if it is one the
+    /// text reader knows. Badges are then read as that and digits only.
+    pub badge_marker: Option<char>,
     /// Plausibility cap for a parsed badge value (see [`wf_ocr::parse_badge`]).
     pub badge_cap: u32,
     /// Resolve a card's raw OCR'd (block-mode, newline-joined) name text to
@@ -247,12 +251,7 @@ pub fn scan_grid<T: Clone + Eq + Hash + Send>(
                     if !wf_ocr::looks_like_text(&name_crop, cfg.pre, cfg.max_name_coverage) {
                         return None;
                     }
-                    // Read as a block: some names wrap onto two lines.
-                    let raw = ocr
-                        .recognize(&name_crop, cfg.pre, wf_ocr::PageMode::Block)
-                        .unwrap_or_default()
-                        .replace('\n', " ");
-                    let key = (cfg.resolve)(&raw)?;
+                    let key = read_name(&name_crop, ocr, cfg)?;
                     let kind = read_slot_badge(image, slot, ocr, cfg);
                     Some((key, kind))
                 })
@@ -277,7 +276,7 @@ fn read_slot_badge<T>(
 ) -> ObsKind {
     match (cfg.ownership_signal, slot.ownership) {
         (Some(signal), Some(window)) if signal(image, &window) => ObsKind::Unowned,
-        _ => read_badge(image, &slot.badge, ocr, cfg.pre, cfg.badge_cap),
+        _ => slot.badge.map_or(ObsKind::Abstain, |badge| read_badge(image, &badge, ocr, cfg)),
     }
 }
 
@@ -285,22 +284,55 @@ fn read_slot_badge<T>(
 /// one (both known screens' convention for "no badge shown"); otherwise a
 /// strict parse, abstaining on anything unreadable rather than guessing (see
 /// [`wf_ocr::parse_badge`]).
-pub fn read_badge(
+pub fn read_badge<T>(
     image: &RgbaImage,
     badge: &Rect,
     ocr: &wf_ocr::Ocr,
-    pre: wf_ocr::Preprocess,
-    cap: u32,
+    cfg: &GridConfig<'_, T>,
 ) -> ObsKind {
     let crop = crop_rect(image, badge);
-    if wf_ocr::is_blank(&crop, pre) {
+    if wf_ocr::is_blank(&crop, cfg.pre) {
         return ObsKind::Count(1);
     }
-    let text = ocr.recognize(&crop, pre, wf_ocr::PageMode::Line).unwrap_or_default();
-    match wf_ocr::parse_badge(&text, cap) {
+    let text = match cfg.badge_marker {
+        Some(marker) => {
+            // Not upscaled: badges are large as they are, and measurably read
+            // worse enlarged (issue #124).
+            let pre = wf_ocr::Preprocess { scale: 1, ..cfg.pre };
+            ocr.recognize_only(&crop, pre, wf_ocr::PageMode::Line, &format!("{marker}0123456789"))
+                .ok()
+                .filter(|text| text.starts_with(marker))
+        }
+        None => ocr.recognize(&crop, cfg.pre, wf_ocr::PageMode::Line).ok(),
+    };
+    match wf_ocr::parse_badge(&text.unwrap_or_default(), cfg.badge_cap) {
         Some(n) => ObsKind::Count(n),
         None => ObsKind::Abstain,
     }
+}
+
+/// Read and resolve a card's name. `None` if it doesn't read as one.
+pub fn read_name<T>(crop: &RgbaImage, ocr: &wf_ocr::Ocr, cfg: &GridConfig<'_, T>) -> Option<T> {
+    let resolve = |crop: &RgbaImage| {
+        let raw = ocr.recognize(crop, cfg.pre, wf_ocr::PageMode::Block).unwrap_or_default();
+        (cfg.resolve)(&raw.replace('\n', " "))
+    };
+    // The line alone first: scraps of the artwork above it confuse the reader.
+    // Otherwise the whole crop, as some names wrap onto a second line.
+    single_line(crop, cfg).and_then(|line| resolve(&line)).or_else(|| resolve(crop))
+}
+
+/// The line of text in the middle of a name crop. `None` if this screen's names
+/// aren't single lines, or if there is anything below the line: this could then
+/// be the first line of two, and its text alone would pass for another name (a
+/// relic's refinement is on the second).
+fn single_line<T>(crop: &RgbaImage, cfg: &GridConfig<'_, T>) -> Option<RgbaImage> {
+    let (w, h) = crop.dimensions();
+    let line_h = ((h as f32 * cfg.name_line_height? * 1.25).round() as u32).min(h);
+    let top = (h - line_h) / 2;
+    let below = image::imageops::crop_imm(crop, 0, top + line_h, w, h - top - line_h).to_image();
+    wf_ocr::is_blank(&below, cfg.pre)
+        .then(|| image::imageops::crop_imm(crop, 0, top, w, line_h).to_image())
 }
 
 /// Collapse a frame's per-slot reads to one [`Observation`] per identity.
@@ -375,6 +407,7 @@ mod tests {
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
             name_line_height: None,
+            badge_marker: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: None,
@@ -384,7 +417,7 @@ mod tests {
             (0..4)
                 .map(|col| Slot {
                     name: Rect { x: col * 100, y: y.saturating_sub(4), w: 70, h: 9 },
-                    badge: Rect { x: col * 100, y: 0, w: 1, h: 1 },
+                    badge: Some(Rect { x: col * 100, y: 0, w: 1, h: 1 }),
                     ownership: None,
                 })
                 .collect()
@@ -408,6 +441,7 @@ mod tests {
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
             name_line_height: Some(0.3),
+            badge_marker: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: None,
@@ -431,7 +465,7 @@ mod tests {
                 (0..12)
                     .map(|i| Slot {
                         name: Rect { x: i % 4 * 100, y: first + i / 4 * PITCH - 15, w: 60, h: 30 },
-                        badge: Rect { x: 0, y: 0, w: 1, h: 1 },
+                        badge: Some(Rect { x: 0, y: 0, w: 1, h: 1 }),
                         ownership: None,
                     })
                     .collect()
@@ -443,16 +477,43 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_a_second_line_is_never_read_as_its_first_alone() {
+        let cfg: GridConfig<'_, ()> = GridConfig {
+            pre: default_grid_preprocess(),
+            max_name_coverage: 0.30,
+            min_name_hspan: 0.35,
+            name_line_height: Some(0.3),
+            badge_marker: None,
+            badge_cap: 99,
+            resolve: &|_| None,
+            ownership_signal: None,
+        };
+        let mut crop = solid(100, 80, [10, 10, 10]);
+        (36..44).for_each(|y| paint_text_line(&mut crop, 10, y, 80));
+        (0..6).for_each(|y| paint_text_line(&mut crop, 30, y, 10)); // artwork above
+        let line = single_line(&crop, &cfg).expect("one line");
+        assert_eq!(line.dimensions(), (100, 30));
+        assert!(line.pixels().any(|p| p.0[0] == 240));
+
+        (66..74).for_each(|y| paint_text_line(&mut crop, 30, y, 40));
+        assert!(single_line(&crop, &cfg).is_none());
+    }
+
+    #[test]
     fn read_badge_blank_crop_means_one() {
         let ocr = wf_ocr::Ocr::empty_for_test();
         let img = solid(40, 20, [10, 10, 10]);
-        let kind = read_badge(
-            &img,
-            &Rect { x: 0, y: 0, w: 40, h: 20 },
-            &ocr,
-            default_grid_preprocess(),
-            99,
-        );
+        let cfg: GridConfig<'_, ()> = GridConfig {
+            pre: default_grid_preprocess(),
+            max_name_coverage: 0.30,
+            min_name_hspan: 0.35,
+            name_line_height: None,
+            badge_marker: Some('x'),
+            badge_cap: 99,
+            resolve: &|_| None,
+            ownership_signal: None,
+        };
+        let kind = read_badge(&img, &Rect { x: 0, y: 0, w: 40, h: 20 }, &ocr, &cfg);
         assert_eq!(kind, ObsKind::Count(1));
     }
 
@@ -468,7 +529,7 @@ mod tests {
         let img = solid(40, 20, [10, 10, 10]);
         let slot = Slot {
             name: Rect { x: 0, y: 0, w: 1, h: 1 },
-            badge: Rect { x: 0, y: 0, w: 40, h: 20 },
+            badge: Some(Rect { x: 0, y: 0, w: 40, h: 20 }),
             ownership: None,
         };
         let ocr = wf_ocr::Ocr::empty_for_test();
@@ -477,11 +538,29 @@ mod tests {
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
             name_line_height: None,
+            badge_marker: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: None,
         };
         assert_eq!(read_slot_badge(&img, &slot, &ocr, &cfg), ObsKind::Count(1));
+    }
+
+    #[test]
+    fn a_badge_out_of_view_is_unknown_not_one() {
+        let slot = Slot { name: Rect { x: 0, y: 0, w: 1, h: 1 }, badge: None, ownership: None };
+        let cfg: GridConfig<'_, ()> = GridConfig {
+            pre: default_grid_preprocess(),
+            max_name_coverage: 0.30,
+            min_name_hspan: 0.35,
+            name_line_height: None,
+            badge_marker: None,
+            badge_cap: 99,
+            resolve: &|_| None,
+            ownership_signal: None,
+        };
+        let kind = read_slot_badge(&solid(40, 20, [10, 10, 10]), &slot, &wf_ocr::Ocr::empty_for_test(), &cfg);
+        assert_eq!(kind, ObsKind::Abstain);
     }
 
     #[test]
@@ -491,7 +570,7 @@ mod tests {
         let img = solid(40, 20, [10, 10, 10]);
         let slot = Slot {
             name: Rect { x: 0, y: 0, w: 1, h: 1 },
-            badge: Rect { x: 0, y: 0, w: 40, h: 20 },
+            badge: Some(Rect { x: 0, y: 0, w: 40, h: 20 }),
             ownership: Some(Rect { x: 0, y: 0, w: 10, h: 10 }),
         };
         let ocr = wf_ocr::Ocr::empty_for_test();
@@ -501,6 +580,7 @@ mod tests {
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
             name_line_height: None,
+            badge_marker: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: Some(&always_eye),
@@ -513,7 +593,7 @@ mod tests {
         let img = solid(40, 20, [10, 10, 10]);
         let slot = Slot {
             name: Rect { x: 0, y: 0, w: 1, h: 1 },
-            badge: Rect { x: 0, y: 0, w: 40, h: 20 },
+            badge: Some(Rect { x: 0, y: 0, w: 40, h: 20 }),
             ownership: Some(Rect { x: 0, y: 0, w: 10, h: 10 }),
         };
         let ocr = wf_ocr::Ocr::empty_for_test();
@@ -523,6 +603,7 @@ mod tests {
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
             name_line_height: None,
+            badge_marker: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: Some(&never_eye),
@@ -578,6 +659,7 @@ mod tests {
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
             name_line_height: None,
+            badge_marker: None,
             badge_cap: 99,
             resolve: &panics_if_called,
             ownership_signal: None,
@@ -585,7 +667,7 @@ mod tests {
         let slots_for_phase = |_w: u32, _h: u32, _phase: f32| -> Vec<Slot> {
             vec![Slot {
                 name: Rect { x: 0, y: 45, w: 120, h: 10 },
-                badge: Rect { x: 200, y: 200, w: 20, h: 10 },
+                badge: Some(Rect { x: 200, y: 200, w: 20, h: 10 }),
                 ownership: None,
             }]
         };

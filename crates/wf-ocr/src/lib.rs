@@ -101,6 +101,19 @@ impl Ocr {
     /// frame are legitimately blank (empty grid cells, or slots that land on
     /// artwork rather than text while the list scrolls).
     pub fn recognize(&self, img: &RgbaImage, pre: Preprocess, mode: PageMode) -> Result<String> {
+        self.recognize_only(img, pre, mode, "")
+    }
+
+    /// [`Self::recognize`], limited to the characters in `allowed` (empty for
+    /// no limit). Something else in the image comes out as one of them, or as
+    /// nothing, so check that the result has the expected form.
+    pub fn recognize_only(
+        &self,
+        img: &RgbaImage,
+        pre: Preprocess,
+        mode: PageMode,
+        allowed: &str,
+    ) -> Result<String> {
         let processed = preprocess(img, pre);
         if text_fraction(&processed) < MIN_TEXT_FRACTION {
             return Ok(String::new());
@@ -114,6 +127,10 @@ impl Ocr {
         engine
             .set_variable(leptess::Variable::TesseditPagesegMode, mode.psm())
             .map_err(|_| anyhow::anyhow!("setting libtesseract page-segmentation mode"))?;
+        // Always set: the engine may come back from a call with another limit.
+        engine
+            .set_variable(leptess::Variable::TesseditCharWhitelist, allowed)
+            .map_err(|_| anyhow::anyhow!("limiting libtesseract's characters"))?;
         let text = engine
             .get_utf8_text()
             .map_err(|e| anyhow::anyhow!("reading libtesseract output: {e}"))?;

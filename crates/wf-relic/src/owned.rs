@@ -140,17 +140,20 @@ fn nearest_refined(inside: &str) -> Refinement {
     .unwrap_or(Refinement::Radiant)
 }
 
-/// Strip a trailing "Relic"/"Relics" word from an OCR'd relic label so it matches
-/// a [`crate::RelicIndex`] code, e.g. `"Neo T2 Relic"` → `"Neo T2"`.
+/// Strip the word after the relic's era and code, so the label matches a
+/// [`crate::RelicIndex`] code, e.g. `"Neo T2 Relic"` → `"Neo T2"`. It goes if it
+/// is anything like "Relic": the OCR garbles that word like any other, and left
+/// in, it would count against the code.
 fn strip_relic_word(s: &str) -> String {
     let t = s.trim();
-    let lower = t.to_lowercase();
-    for suf in [" relics", " relic"] {
-        if let Some(stripped) = lower.strip_suffix(suf) {
-            return t[..stripped.len()].trim().to_string();
+    match t.rsplit_once(' ') {
+        Some((code, word))
+            if code.trim().contains(' ') && levenshtein(word.to_lowercase().as_bytes(), b"relic") <= 2 =>
+        {
+            code.trim().to_string()
         }
+        _ => t.to_string(),
     }
-    t.to_string()
 }
 
 /// Project the owned set to a `display → count` map the planners
@@ -360,6 +363,14 @@ mod tests {
             parse_refinement("Lith K1 Relic [Flawless]"),
             ("Lith K1".to_string(), Refinement::Flawless)
         );
+    }
+
+    #[test]
+    fn parse_refinement_strips_a_garbled_relic_word_but_never_the_code() {
+        for name in ["Axi N10 Re|i<", "Axi N10 Rell", "Axi N10 RELICS", "Axi N10"] {
+            assert_eq!(parse_refinement(name), ("Axi N10".to_string(), Refinement::Intact));
+        }
+        assert_eq!(parse_refinement("Meso C9 Reli [Radiant]"), ("Meso C9".to_string(), Refinement::Radiant));
     }
 
     #[test]

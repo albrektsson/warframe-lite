@@ -86,8 +86,9 @@ impl RewardRegions {
 pub struct RelicSlot {
     /// The relic name text, e.g. "Neo T2 Relic".
     pub name: Rect,
-    /// The owned-count badge, e.g. "x62".
-    pub count: Rect,
+    /// The owned-count badge, e.g. "x62". `None` if this card is scrolled so far
+    /// that its badge is out of view, which isn't the same as having no badge.
+    pub count: Option<Rect>,
     /// Search window for the "unowned" eye icon (present only on relics the
     /// player does *not* own). A match here means the card should be skipped.
     pub eye: Rect,
@@ -108,6 +109,8 @@ pub struct RelicGridRegions {
     pub ref_height: u32,
     pub cols: u32,
     pub rows: u32,
+    /// Where the scrolling list begins: cards are cut off above this y.
+    pub list_top: u32,
     /// Centre x of the first column.
     pub col0_cx: u32,
     /// Distance between adjacent column centres.
@@ -139,6 +142,7 @@ impl RelicGridRegions {
             ref_width: 3440,
             ref_height: 1440,
             cols: 8,
+            list_top: 257,
             col0_cx: 241,
             col_pitch: 282,
             // Phase-tiling anchor: the first name band near the top of the grid.
@@ -208,6 +212,9 @@ impl RelicGridRegions {
                     self.count_w as f32 * sx,
                     self.count_h as f32 * sy,
                 );
+                // The text is about half as tall as its crop.
+                let text_top = ncy + (self.count_dy as f32 - self.count_h as f32 / 4.0) * sy;
+                let count = (text_top >= self.list_top as f32 * sy).then_some(count);
                 let eye = rect_centered(
                     cx + self.eye_dx as f32 * sx,
                     ncy + self.eye_dy as f32 * sy,
@@ -235,7 +242,7 @@ pub struct InventorySlot {
 
 impl From<InventorySlot> for wf_gridscan::Slot {
     fn from(s: InventorySlot) -> Self {
-        wf_gridscan::Slot { name: s.name, badge: s.count, ownership: None }
+        wf_gridscan::Slot { name: s.name, badge: Some(s.count), ownership: None }
     }
 }
 
@@ -379,9 +386,11 @@ mod tests {
         let n0 = slots[0].name;
         assert_eq!(n0.x + n0.w / 2, g.col0_cx);
         assert_eq!(n0.y + n0.h / 2, g.name_cy0);
-        // Count badge sits up-and-left of the name.
-        let c0 = slots[0].count;
-        assert!((c0.x + c0.w / 2) < g.col0_cx && (c0.y + c0.h / 2) < g.name_cy0);
+        // Count badge sits up-and-left of the name; this row's is out of view.
+        assert!(slots[0].count.is_none());
+        let n0 = slots[g.cols as usize].name;
+        let c0 = slots[g.cols as usize].count.expect("in view");
+        assert!((c0.x + c0.w / 2) < g.col0_cx && (c0.y + c0.h / 2) < n0.y);
         // Second column is one pitch right.
         assert_eq!(slots[1].name.x + slots[1].name.w / 2, 241 + 282);
     }

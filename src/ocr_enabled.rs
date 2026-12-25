@@ -231,6 +231,7 @@ fn scan_relic_grid(
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
         name_line_height: Some(RELIC_NAME_LINE_HEIGHT),
+        badge_marker: Some('x'),
         badge_cap: RELIC_COUNT_CAP,
         resolve: &resolve,
         ownership_signal: Some(&ownership_signal),
@@ -279,6 +280,7 @@ fn scan_inventory_grid(
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
         name_line_height: None,
+        badge_marker: None,
         badge_cap: INVENTORY_COUNT_CAP,
         resolve: &resolve,
         ownership_signal: None,
@@ -352,6 +354,7 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
         name_line_height: Some(RELIC_NAME_LINE_HEIGHT),
+        badge_marker: Some('x'),
         badge_cap: RELIC_COUNT_CAP,
         resolve: &resolve,
         ownership_signal: Some(&ownership_signal),
@@ -362,22 +365,19 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
     let phase = wf_gridscan::best_phase(&image, slots_for_phase, &cfg);
     for (i, slot) in regions.slots(image.width(), image.height(), phase).iter().enumerate() {
         let ncc = eye_ncc(&image, &slot.eye);
-        let raw = ocr
-            .recognize(
-                &image::imageops::crop_imm(&image, slot.name.x, slot.name.y, slot.name.w, slot.name.h)
-                    .to_image(),
-                pre,
-                wf_ocr::PageMode::Block,
-            )
-            .unwrap_or_default()
-            .replace('\n', " ");
-        let (base, refinement) = wf_relic::parse_refinement(&raw);
-        let matched = index.best_match(&base).map(|r| r.display.as_str());
-        let badge = wf_gridscan::read_badge(&image, &slot.count, &ocr, pre, RELIC_COUNT_CAP);
+        let crop = wf_gridscan::crop_rect(&image, &slot.name);
+        let raw = ocr.recognize(&crop, pre, wf_ocr::PageMode::Block).unwrap_or_default().replace('\n', " ");
+        let (matched, refinement) = match wf_gridscan::read_name(&crop, &ocr, &cfg) {
+            Some((code, refinement)) => (code, refinement),
+            None => ("—".to_string(), wf_relic::Refinement::Intact),
+        };
+        let badge = slot
+            .count
+            .map_or(ObsKind::Abstain, |badge| wf_gridscan::read_badge(&image, &badge, &ocr, &cfg));
         println!(
             "  slot {i:2}: eye={ncc:+.2} {} ocr={raw:?} -> {} [{refinement:?}] {}",
             if ncc >= EYE_THRESHOLD { "UNOWNED" } else { "owned  " },
-            matched.unwrap_or("—"),
+            matched,
             match badge {
                 ObsKind::Count(n) => format!("x{n}"),
                 ObsKind::Abstain => "badge?".to_string(),
