@@ -76,3 +76,13 @@ stays screen-specific — captured behind `ScanLoopBody::tick` — is each
 screen's own confirmed-observation handling: the relic scanner's Seen tier
 (ADR-0009) on top of the shared tally/agreement bookkeeping, which the
 simpler Inventory/Sell scanner doesn't need.
+
+**Revised by issue #124**, from the first captures of the in-mission relic
+picker. The row pitch was wrong (283px; both relic screens measure 270px), which
+blurred the count of name-like crops enough to hide a flaw in it: with the right
+pitch, relic orbs line up as regularly as names do and tie with them. For grids
+whose names are single lines (`GridConfig::name_line_height`), the phase is now
+the one whose crops keep their ink within one line's height near the centre, and
+is then corrected by where that line actually sits. That is exact to about a
+pixel instead of the nearest of 12 samples. The Inventory/Sell grid keeps the
+old scoring until there is a capture to check it against.

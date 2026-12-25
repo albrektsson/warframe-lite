@@ -80,6 +80,10 @@ pub struct GridConfig<'a, T> {
     /// to count as a name *line* rather than a narrower label (e.g. a count
     /// badge) during phase alignment.
     pub min_name_hspan: f32,
+    /// The height of one line of name text as a fraction of the name crop, if
+    /// names here are single lines (a few may wrap). Aligns rows exactly, and
+    /// tells names from artwork that lines up just as well.
+    pub name_line_height: Option<f32>,
     /// Plausibility cap for a parsed badge value (see [`wf_ocr::parse_badge`]).
     pub badge_cap: u32,
     /// Resolve a card's raw OCR'd (block-mode, newline-joined) name text to
@@ -120,6 +124,9 @@ pub fn best_phase<T>(
     cfg: &GridConfig<'_, T>,
 ) -> f32 {
     let coarse = wf_ocr::Preprocess { scale: 1, threshold: 140, light_text: true };
+    if let Some(line_height) = cfg.name_line_height {
+        return phase_of_lines(image, slots_for_phase, cfg, coarse, line_height);
+    }
     (0..PHASE_SAMPLES)
         .map(|p| {
             let phase = p as f32 / PHASE_SAMPLES as f32;
@@ -141,6 +148,78 @@ pub fn best_phase<T>(
         .max_by_key(|&(_, score)| score)
         .map(|(p, _)| p as f32 / PHASE_SAMPLES as f32)
         .unwrap_or(0.0)
+}
+
+/// [`best_phase`] for a grid whose names are known to be single lines of text.
+/// Artwork can look like text by coverage and spread alone, and lines up card
+/// after card just as names do; what it doesn't do is keep its ink within the
+/// height of one line. Where that line sits in the crop also says how far off
+/// the sampled phase is, so the result is exact rather than the nearest sample.
+fn phase_of_lines<T>(
+    image: &RgbaImage,
+    slots_for_phase: impl Fn(u32, u32, f32) -> Vec<Slot>,
+    cfg: &GridConfig<'_, T>,
+    pre: wf_ocr::Preprocess,
+    line_height: f32,
+) -> f32 {
+    let slots = |phase| slots_for_phase(image.width(), image.height(), phase);
+    let total = |lines: &[Line]| lines.iter().map(|l| l.weight).sum::<f32>();
+
+    let mut best = (0.0, Vec::new());
+    for p in 0..PHASE_SAMPLES {
+        let phase = p as f32 / PHASE_SAMPLES as f32;
+        let lines: Vec<Line> = slots(phase)
+            .iter()
+            .map(|s| crop_rect(image, &s.name))
+            .filter(|crop| wf_ocr::looks_like_name_line(crop, pre, cfg.max_name_coverage, cfg.min_name_hspan))
+            .filter_map(|crop| find_line(&crop, pre, line_height))
+            .collect();
+        if total(&lines) > total(&best.1) {
+            best = (phase, lines);
+        }
+    }
+    let (phase, mut lines) = best;
+
+    // The weighted median, so a few names wrapped onto a second line, or cut
+    // off by the edge of the list, don't pull the rest along.
+    lines.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    let half = total(&lines) / 2.0;
+    let mut sum = 0.0;
+    let offset = lines.iter().find(|l| {
+        sum += l.weight;
+        sum >= half
+    });
+    let row_pitch = match (slots(0.0).first(), slots(0.5).first()) {
+        (Some(a), Some(b)) if b.name.y > a.name.y => 2.0 * (b.name.y - a.name.y) as f32,
+        _ => return phase,
+    };
+    (phase + offset.map_or(0.0, |l| l.offset) / row_pitch).rem_euclid(1.0)
+}
+
+/// The line of text a name crop most likely holds.
+struct Line {
+    /// How much the crop looks like one centred line, `0.0..=1.0`.
+    weight: f32,
+    /// How far below the crop's centre the line sits, in pixels.
+    offset: f32,
+}
+
+/// Find the `line_height` (a fraction of the crop's height) of `crop` that
+/// holds the most ink. `None` if that's no more than half of it.
+fn find_line(crop: &RgbaImage, pre: wf_ocr::Preprocess, line_height: f32) -> Option<Line> {
+    let ink = wf_ocr::preprocess(crop, pre);
+    let rows: Vec<u32> = ink.rows().map(|row| row.filter(|p| p.0[0] == 0).count() as u32).collect();
+    let band = ((rows.len() as f32 * line_height).round() as usize).max(1);
+    let sums: Vec<u32> = rows.windows(band).map(|w| w.iter().sum()).collect();
+    let most = *sums.iter().max()?;
+    // Text shorter than the band fits in several places: take the middle one.
+    let (first, last) = (sums.iter().position(|s| *s == most)?, sums.iter().rposition(|s| *s == most)?);
+
+    let half_height = rows.len() as f32 / 2.0;
+    let offset = (first + last) as f32 / 2.0 + band as f32 / 2.0 - half_height;
+    let share = most as f32 / rows.iter().sum::<u32>().max(1) as f32;
+    let weight = (share - 0.5) * 2.0 * (1.0 - offset.abs() / half_height);
+    (weight > 0.0).then_some(Line { weight, offset })
 }
 
 /// OCR every visible card in `image` at its best-aligned phase (see
@@ -295,6 +374,7 @@ mod tests {
             pre: default_grid_preprocess(),
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
+            name_line_height: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: None,
@@ -316,6 +396,50 @@ mod tests {
             (picked_y - true_offset as i32).abs() <= 9,
             "picked phase landed at y={picked_y}, expected near {true_offset}"
         );
+    }
+
+    /// Rows of artwork right above rows of names, at every scroll offset: the
+    /// artwork is as wide and as evenly spaced, but isn't a line of text.
+    #[test]
+    fn best_phase_finds_single_line_names_exactly_among_artwork() {
+        const PITCH: u32 = 100;
+        let cfg: GridConfig<'_, ()> = GridConfig {
+            pre: default_grid_preprocess(),
+            max_name_coverage: 0.30,
+            min_name_hspan: 0.35,
+            name_line_height: Some(0.3),
+            badge_cap: 99,
+            resolve: &|_| None,
+            ownership_signal: None,
+        };
+        for scroll in (0..PITCH).step_by(7) {
+            let mut img = solid(400, 460, [10, 10, 10]);
+            let mut dot = |x: u32, y: i64| {
+                if (0..460).contains(&y) {
+                    img.put_pixel(x, y as u32, image::Rgba([240, 240, 240, 255]));
+                }
+            };
+            for row in -1..5i64 {
+                let name_y = row * i64::from(PITCH) + i64::from(scroll);
+                for x in (0..400).filter(|x| x % 100 < 60 && x % 2 == 0) {
+                    (-4..4).for_each(|dy| dot(x, name_y + dy));
+                    (-55..-10).step_by(4).for_each(|dy| dot(x, name_y + dy));
+                }
+            }
+            let slots_for_phase = |_w: u32, _h: u32, phase: f32| -> Vec<Slot> {
+                let first = (100.0 + PITCH as f32 * phase).round() as u32;
+                (0..12)
+                    .map(|i| Slot {
+                        name: Rect { x: i % 4 * 100, y: first + i / 4 * PITCH - 15, w: 60, h: 30 },
+                        badge: Rect { x: 0, y: 0, w: 1, h: 1 },
+                        ownership: None,
+                    })
+                    .collect()
+            };
+            let off = best_phase(&img, slots_for_phase, &cfg) * PITCH as f32 - scroll as f32;
+            let off = off.rem_euclid(PITCH as f32);
+            assert!(off.min(PITCH as f32 - off) <= 1.0, "off by {off} at scroll {scroll}");
+        }
     }
 
     #[test]
@@ -352,6 +476,7 @@ mod tests {
             pre: default_grid_preprocess(),
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
+            name_line_height: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: None,
@@ -375,6 +500,7 @@ mod tests {
             pre: default_grid_preprocess(),
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
+            name_line_height: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: Some(&always_eye),
@@ -396,6 +522,7 @@ mod tests {
             pre: default_grid_preprocess(),
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
+            name_line_height: None,
             badge_cap: 99,
             resolve: &|_| None,
             ownership_signal: Some(&never_eye),
@@ -450,6 +577,7 @@ mod tests {
             pre: default_grid_preprocess(),
             max_name_coverage: 0.30,
             min_name_hspan: 0.35,
+            name_line_height: None,
             badge_cap: 99,
             resolve: &panics_if_called,
             ownership_signal: None,

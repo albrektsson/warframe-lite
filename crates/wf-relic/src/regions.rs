@@ -132,20 +132,21 @@ pub struct RelicGridRegions {
 }
 
 impl RelicGridRegions {
-    /// Default calibration, measured on 3440×1440 Relics screens (8 columns).
+    /// Default calibration, measured on 3440×1440 Relics screens (8 columns):
+    /// name text centres 281.6px apart across and 270.3px down.
     pub fn default_calibration() -> Self {
         Self {
             ref_width: 3440,
             ref_height: 1440,
             cols: 8,
-            col0_cx: 238,
-            col_pitch: 283,
+            col0_cx: 241,
+            col_pitch: 282,
             // Phase-tiling anchor: the first name band near the top of the grid.
             // With continuous scroll the real rows sit at an arbitrary sub-pitch
             // offset from here, so absolute placement matters far less than the
             // dense `row_phases` sampling that tiles a whole `row_pitch` (below).
             name_cy0: 350,
-            row_pitch: 283,
+            row_pitch: 270,
             name_w: 250,
             // Tall enough for a two-line name: a refined relic wraps its
             // "[Radiant]"/"[Exceptional]"/… suffix onto a second line, and the
@@ -168,6 +169,13 @@ impl RelicGridRegions {
             // (see `scan_relic_grid`) rather than baking one fixed offset in.
             rows: 6,
         }
+    }
+
+    /// The in-mission relic picker: the same cards in the same places, but only
+    /// 7 columns. An 8th would land on the rewards panel to their right, whose
+    /// text pulls the phase alignment off the cards (issue #124).
+    pub fn picker_calibration() -> Self {
+        Self { cols: 7, ..Self::default_calibration() }
     }
 
     /// Name + count + eye rectangles for every visible card at one vertical
@@ -375,7 +383,18 @@ mod tests {
         let c0 = slots[0].count;
         assert!((c0.x + c0.w / 2) < g.col0_cx && (c0.y + c0.h / 2) < g.name_cy0);
         // Second column is one pitch right.
-        assert_eq!(slots[1].name.x + slots[1].name.w / 2, 238 + 283);
+        assert_eq!(slots[1].name.x + slots[1].name.w / 2, 241 + 282);
+    }
+
+    #[test]
+    fn picker_slots_are_the_relic_grids_without_its_last_column() {
+        let names = |g: RelicGridRegions| -> Vec<Rect> {
+            g.slots(3440, 1440, 0.25).into_iter().map(|s| s.name).collect()
+        };
+        let mut expected = names(RelicGridRegions::default_calibration());
+        let mut column = 0..;
+        expected.retain(|_| column.next().unwrap() % 8 != 7);
+        assert_eq!(names(RelicGridRegions::picker_calibration()), expected);
     }
 
     #[test]

@@ -8,7 +8,7 @@ main point). They cover:
 
 - The overlay's automatic reward picker (the 2–4 rewards ranked by plat
   price, mastery emblems) and owned-relic/Prime-Part grid scanning (the Void
-  Relics and Inventory/Sell screens).
+  Relics screen, the in-mission relic picker, and the Inventory/Sell screen).
 - The `ocr`, `ocr-file`, `relic-file`, `relic-scan`, `relic-grid-file`, and
   `inventory-grid-file` CLI commands.
 

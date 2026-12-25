@@ -13,9 +13,11 @@ use anyhow::{Context, Result};
 use wf_config::Config;
 use wf_data::market::MarketClient;
 
+mod relic_grid_watch;
 mod reward_watch;
 mod scan_session;
 
+use relic_grid_watch::{RelicGrid, RelicGridWatch, Scan};
 use reward_watch::{read_rewards, RewardWatch, MIN_REWARDS};
 
 use crate::catalogues::{load_mastery, load_vaulted, mastery_with};
@@ -177,6 +179,10 @@ const MAX_NAME_COVERAGE: f32 = 0.30;
 /// this stops phase selection from locking onto the badge row.
 const MIN_NAME_HSPAN: f32 = 0.35;
 
+/// One line of a relic's name (~20px at the reference height, plus slack) as a
+/// fraction of its two-line crop. Most relics are Intact and need just the one.
+const RELIC_NAME_LINE_HEIGHT: f32 = 24.0 / 84.0;
+
 /// What a single frame concluded about one card — the relic and Inventory/
 /// Sell scanners share this exact shape, so both use [`wf_gridscan::ObsKind`]
 /// directly rather than each keeping their own copy.
@@ -192,7 +198,14 @@ fn grid_pre() -> wf_ocr::Preprocess {
     wf_gridscan::default_grid_preprocess()
 }
 
-/// OCR the Void Relics grid in `image` and resolve each visible card to a
+fn relic_grid_regions(grid: RelicGrid) -> wf_relic::RelicGridRegions {
+    match grid {
+        RelicGrid::VoidRelics => wf_relic::RelicGridRegions::default_calibration(),
+        RelicGrid::Picker => wf_relic::RelicGridRegions::picker_calibration(),
+    }
+}
+
+/// OCR the relic grid in `image` and resolve each visible card to a
 /// `(relic, refinement)` observation, via [`wf_gridscan::scan_grid`] — the
 /// screen-agnostic phase-anchored scan/OCR-confirm loop shared with the
 /// Inventory/Sell scanner (see ADR-0006). Reads *every* card — including ones
@@ -203,9 +216,10 @@ fn grid_pre() -> wf_ocr::Preprocess {
 fn scan_relic_grid(
     image: &image::RgbaImage,
     ocr: &wf_ocr::Ocr,
-    regions: &wf_relic::RelicGridRegions,
+    grid: RelicGrid,
     index: &wf_relic::RelicIndex,
 ) -> Vec<RelicObservation> {
+    let regions = relic_grid_regions(grid);
     let resolve = |raw: &str| -> Option<(String, wf_relic::Refinement)> {
         let (base, refinement) = wf_relic::parse_refinement(raw);
         let info = index.best_match(&base)?;
@@ -216,6 +230,7 @@ fn scan_relic_grid(
         pre: grid_pre(),
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
+        name_line_height: Some(RELIC_NAME_LINE_HEIGHT),
         badge_cap: RELIC_COUNT_CAP,
         resolve: &resolve,
         ownership_signal: Some(&ownership_signal),
@@ -226,6 +241,10 @@ fn scan_relic_grid(
 
     wf_gridscan::scan_grid(image, ocr, slots_for_phase, &cfg)
         .into_iter()
+        // The mission moves behind the picker's see-through cards and can pass
+        // for the eye (issue #124), so there it proves nothing, least of all
+        // that the player owns none.
+        .filter(|obs| grid != RelicGrid::Picker || obs.kind != ObsKind::Unowned)
         .map(|obs| (obs.key, obs.kind))
         .collect()
 }
@@ -259,6 +278,7 @@ fn scan_inventory_grid(
         pre: grid_pre(),
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
+        name_line_height: None,
         badge_cap: INVENTORY_COUNT_CAP,
         resolve: &resolve,
         ownership_signal: None,
@@ -302,11 +322,13 @@ pub(crate) async fn inventory_grid_file() -> Result<()> {
 }
 
 /// Calibration: OCR the Void Relics grid from a PNG and print what resolved.
-/// `wf-lite relic-grid-file <path-to-relics.png>`.
+/// `wf-lite relic-grid-file <path-to-relics.png> [--picker]`, with `--picker`
+/// for a capture of the in-mission relic picker.
 pub(crate) async fn relic_grid_file() -> Result<()> {
     let path = std::env::args()
         .nth(2)
-        .context("usage: relic-grid-file <path-to-relics.png>")?;
+        .context("usage: relic-grid-file <path-to-relics.png> [--picker]")?;
+    let grid = if std::env::args().any(|a| a == "--picker") { RelicGrid::Picker } else { RelicGrid::VoidRelics };
     println!("\n== Relic grid file: {path} ==");
     let image = image::open(&path)
         .with_context(|| format!("opening {path}"))?
@@ -314,7 +336,7 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
     let client = wf_data::http_client();
     let index = wf_relic::RelicIndex::load_cached(&client).await?;
     let ocr = wf_ocr::Ocr::new()?;
-    let regions = wf_relic::RelicGridRegions::default_calibration();
+    let regions = relic_grid_regions(grid);
 
     // Per-slot debug (eye NCC + OCR) to calibrate ownership + regions, at the
     // same best-aligned phase the live scanner picks.
@@ -329,6 +351,7 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
         pre,
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
+        name_line_height: Some(RELIC_NAME_LINE_HEIGHT),
         badge_cap: RELIC_COUNT_CAP,
         resolve: &resolve,
         ownership_signal: Some(&ownership_signal),
@@ -363,7 +386,7 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
         );
     }
 
-    let found = scan_relic_grid(&image, &ocr, &regions, &index);
+    let found = scan_relic_grid(&image, &ocr, grid, &index);
     println!("  resolved {} card observations:", found.len());
     for o in &found {
         let what = match o.1 {
@@ -476,6 +499,30 @@ pub(crate) fn ocr_test() -> Result<()> {
 /// `relic_watch_loop` (which extends it from `EE.log`) and `relic_scan_loop`
 /// (which reads it every iteration to decide whether to scan or idle).
 type RelicDeadline = Arc<Mutex<Option<std::time::Instant>>>;
+
+/// How `relic_watch_loop` steers `relic_scan_loop`.
+#[derive(Clone, Default)]
+struct RelicScanControl {
+    deadline: RelicDeadline,
+    /// The grid to expect on screen, read for every frame.
+    grid: Arc<Mutex<RelicGrid>>,
+}
+
+impl RelicScanControl {
+    fn apply(&self, scan: Scan) {
+        tracing::debug!("relic scan: {scan:?}");
+        let deadline = match scan {
+            Scan::Until(until, grid) => {
+                // Before the deadline, so a scan never starts with the old one.
+                *self.grid.lock().unwrap() = grid;
+                Some(until)
+            }
+            Scan::Stop => None,
+        };
+        *self.deadline.lock().unwrap() = deadline;
+    }
+}
+
 /// Deadline the owned-Prime-Part scan should keep running until — the
 /// Inventory/Sell screen's counterpart to [`RelicDeadline`], extended by
 /// whatever detects the Inventory/Sell screen opening and read every
@@ -573,17 +620,16 @@ pub(crate) async fn start_relic_watch(
     // POLL_INTERVAL or by how long a scan itself takes — the Relics list
     // scrolls continuously, so sampling as fast as possible is what actually
     // catches it, not waiting out a fixed interval.
-    let relic_deadline = relic_index.map(|relic_index| {
-        let deadline: RelicDeadline = Arc::new(Mutex::new(None));
+    let relic_scan = relic_index.map(|relic_index| {
+        let control = RelicScanControl::default();
         tokio::spawn(relic_scan_loop(
-            deadline.clone(),
+            control.clone(),
             ocr.clone(),
             relic_index,
-            wf_relic::RelicGridRegions::default_calibration(),
             screen.clone(),
             wf_relic::OwnedInventory::open(),
         ));
-        deadline
+        control
     });
 
     // The owned-Prime-Part scan mirrors it: its own task, armed by an EE.log
@@ -601,7 +647,7 @@ pub(crate) async fn start_relic_watch(
     });
 
     let rewards = RewardScanner { ocr, regions: reward_regions(config), index, market, cache, mastery, vaulted };
-    tokio::spawn(relic_watch_loop(ee_log, rewards, screen, relic_deadline, inventory_deadline));
+    tokio::spawn(relic_watch_loop(ee_log, rewards, screen, relic_scan, inventory_deadline));
 
     prewarm_ctx
 }
@@ -636,17 +682,14 @@ pub(crate) async fn prewarm_new_tiers(ctx: PrewarmCtx, tiers: std::collections::
     wf_relic::prewarm_reward_prices(&names, &ctx.item_index, &ctx.market, &ctx.cache, opts).await;
 }
 
-/// How long a relic-inventory-open event keeps [`relic_scan_loop`] scanning
-/// (shared: `relic_watch_loop` extends the deadline, `relic_scan_loop` reads it).
-const RELIC_SCAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(180);
-/// [`RELIC_SCAN_WINDOW`]'s counterpart for [`inventory_scan_loop`], armed by
-/// `Event::InventorySellOpen`.
+/// How long an `Event::InventorySellOpen` keeps [`inventory_scan_loop`]
+/// scanning.
 const INVENTORY_SCAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Watch the EE.log for a relic **crack** / reward-screen line, which opens a
 /// poll window scanned until the 4-choice screen resolves (publishing the
-/// ranked reward to `screen`). A **Relics inventory** open
-/// (`RelicInventoryOpen`) instead extends `relic_deadline`, and an
+/// ranked reward to `screen`). A relic grid opening or closing instead steers
+/// `relic_scan` (see [`RelicGridWatch`]), and an
 /// **Inventory/Sell** open (`InventorySellOpen`) extends `inventory_deadline`
 /// the same way — the actual owned-relic/owned-Prime-Part scanning happens in
 /// their own separate, tightly-looped tasks ([`relic_scan_loop`],
@@ -657,7 +700,7 @@ async fn relic_watch_loop(
     ee_log: std::path::PathBuf,
     rewards: RewardScanner,
     screen: SharedScreen,
-    relic_deadline: Option<RelicDeadline>,
+    relic_scan: Option<RelicScanControl>,
     inventory_deadline: Option<InventoryDeadline>,
 ) {
     use std::time::{Duration, Instant};
@@ -671,23 +714,23 @@ async fn relic_watch_loop(
 
     let mut tailer = wf_log::LogTailer::from_end(&ee_log);
     let mut watch = RewardWatch::default();
+    let mut relic_grid = RelicGridWatch::default();
 
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
 
         for line in tailer.poll().unwrap_or_default() {
-            match wf_log::event_from_line(&line) {
-                Some(Event::RelicCrack) | Some(Event::RelicRewardScreen) => {
+            let Some(event) = wf_log::event_from_line(&line) else { continue };
+            if let (Some(control), Some(scan)) = (&relic_scan, relic_grid.event(&event, Instant::now())) {
+                control.apply(scan);
+            }
+            match event {
+                Event::RelicCrack | Event::RelicRewardScreen => {
                     if watch.relic_activity(Instant::now()) {
                         tracing::info!("relic activity — watching for the reward screen");
                     }
                 }
-                Some(Event::RelicInventoryOpen) => {
-                    if let Some(d) = &relic_deadline {
-                        *d.lock().unwrap() = Some(Instant::now() + RELIC_SCAN_WINDOW);
-                    }
-                }
-                Some(Event::InventorySellOpen) => {
+                Event::InventorySellOpen => {
                     if let Some(d) = &inventory_deadline {
                         *d.lock().unwrap() = Some(Instant::now() + INVENTORY_SCAN_WINDOW);
                     }
@@ -773,7 +816,7 @@ impl RewardScanner {
 struct RelicScanBody {
     ocr: Arc<wf_ocr::Ocr>,
     relic_index: Arc<wf_relic::RelicIndex>,
-    relic_regions: wf_relic::RelicGridRegions,
+    grid: Arc<Mutex<RelicGrid>>,
     screen: SharedScreen,
     // Only this visit's votes are held here, never the owned set itself: it
     // lives on disk, where a mem-scan can rewrite it while the overlay runs.
@@ -788,7 +831,8 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
         // rather than nothing until a relic clears its trust bar.
         self.screen.lock().set_scan(Some(wf_overlay::ScanProgress::default()));
         tracing::info!(
-            "relics screen opened — scanning as you scroll ({} relics known from before)",
+            "relic grid opened ({:?}) — scanning as you scroll ({} relics known from before)",
+            *self.grid.lock().unwrap(),
             self.inventory.relics().map_or(0, |s| s.value.len())
         );
     }
@@ -798,13 +842,13 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
     }
 
     async fn tick(&mut self) -> bool {
-        let (ocr2, regions2, ridx2) =
-            (self.ocr.clone(), self.relic_regions.clone(), self.relic_index.clone());
+        let grid = *self.grid.lock().unwrap();
+        let (ocr2, ridx2) = (self.ocr.clone(), self.relic_index.clone());
         let scanned = tokio::task::spawn_blocking(move || {
             let t0 = std::time::Instant::now();
             let cap = wf_capture::capture_warframe(None)?;
             let captured = t0.elapsed();
-            let found = scan_relic_grid(&cap.image, &ocr2, &regions2, &ridx2);
+            let found = scan_relic_grid(&cap.image, &ocr2, grid, &ridx2);
             tracing::debug!(
                 "relic scan cycle: capture {captured:?}, scan {:?}",
                 t0.elapsed() - captured
@@ -841,16 +885,15 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
 }
 
 async fn relic_scan_loop(
-    relic_deadline: RelicDeadline,
+    control: RelicScanControl,
     ocr: Arc<wf_ocr::Ocr>,
     relic_index: Arc<wf_relic::RelicIndex>,
-    relic_regions: wf_relic::RelicGridRegions,
     screen: SharedScreen,
     inventory: wf_relic::OwnedInventory,
 ) {
     let session = RelicSession::new();
-    let body = RelicScanBody { ocr, relic_index, relic_regions, screen, inventory, session };
-    wf_gridscan::run_scan_loop(relic_deadline, wf_gridscan::ScanCadence::default(), body).await;
+    let body = RelicScanBody { ocr, relic_index, grid: control.grid, screen, inventory, session };
+    wf_gridscan::run_scan_loop(control.deadline, wf_gridscan::ScanCadence::default(), body).await;
 }
 
 /// [`wf_gridscan::ScanLoopBody`] for the Inventory/Sell screen's Prime Parts

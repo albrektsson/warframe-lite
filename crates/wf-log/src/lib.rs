@@ -76,7 +76,18 @@ pub enum Event {
     /// The Void **Relics inventory** screen was opened (the relic-management
     /// grid). Confirmed marker: `ThemedProjectionManager.lua` populates its
     /// inventory grid when the screen appears — used to start an owned-relic scan.
+    ///
+    /// The in-mission relic picker fills the same grid and logs the same line,
+    /// with [`Event::RelicCountdownStarted`]s around it.
     RelicInventoryOpen,
+
+    /// A countdown of this many seconds started. The in-mission relic picker
+    /// has one (20s), but so do other screens between rotations, fissure or not
+    /// (15s to stay or extract, 15s to choose a reward, 5s before that).
+    RelicCountdownStarted(u32),
+
+    /// That countdown went away: it ran out, or every player chose.
+    RelicCountdownClosed,
 
     /// The **Inventory/Sell** screen was opened (or its grid repopulated by a
     /// category-tab switch). Confirmed marker (issue #37's region-calibration
@@ -136,6 +147,15 @@ pub const RELIC_CRACK_MARKERS: &[&str] = &["DVRCAftermath"];
 /// debounces, so a double-fire is harmless.)
 pub const RELIC_INVENTORY_MARKER: &str = "ThemedProjectionManager.lua: PopulateInventoryGrid";
 
+/// Substring that marks a relic countdown starting; the line ends in its length
+/// in seconds. A length of 0 is the game clearing it. See
+/// [`Event::RelicCountdownStarted`].
+pub const RELIC_COUNTDOWN_STARTED_MARKER: &str = "ProjectionsCountdown.lua: Initialize timer";
+
+/// Substring that marks a relic countdown going away. See
+/// [`Event::RelicCountdownClosed`].
+pub const RELIC_COUNTDOWN_CLOSED_MARKER: &str = "ProjectionsCountdown.lua: Relic timer closed";
+
 /// Substring that marks the **Inventory/Sell** screen's grid (re)populating —
 /// on open, and again on every category-tab switch (e.g. to Prime Parts).
 /// Empirically confirmed against a real `EE.log` capture (issue #37's
@@ -167,6 +187,15 @@ pub fn classify(line: &LogLine<'_>) -> Option<Event> {
     }
     if line.message.contains(RELIC_INVENTORY_MARKER) {
         return Some(Event::RelicInventoryOpen);
+    }
+    if line.message.contains(RELIC_COUNTDOWN_STARTED_MARKER) {
+        return match line.message.split_whitespace().last()?.parse().ok()? {
+            0 => Some(Event::RelicCountdownClosed),
+            seconds => Some(Event::RelicCountdownStarted(seconds)),
+        };
+    }
+    if line.message.contains(RELIC_COUNTDOWN_CLOSED_MARKER) {
+        return Some(Event::RelicCountdownClosed);
     }
     if line.message.contains(INVENTORY_SELL_MARKER) {
         return Some(Event::InventorySellOpen);
@@ -255,6 +284,32 @@ mod tests {
         assert_eq!(
             event_from_line("49.306 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGridEnd"),
             Some(Event::RelicInventoryOpen)
+        );
+    }
+
+    #[test]
+    fn detects_relic_countdown() {
+        // Real lines, including the tab.
+        assert_eq!(
+            event_from_line("5652.157 Script [Info]: ProjectionsCountdown.lua: Initialize timer nil\t20"),
+            Some(Event::RelicCountdownStarted(20))
+        );
+        assert_eq!(
+            event_from_line("770.879 Script [Info]: ProjectionsCountdown.lua: Initialize timer true\t5"),
+            Some(Event::RelicCountdownStarted(5))
+        );
+        assert_eq!(
+            event_from_line("801.883 Script [Info]: ProjectionsCountdown.lua: Initialize timer nil\t0"),
+            Some(Event::RelicCountdownClosed)
+        );
+        assert_eq!(
+            event_from_line("395.377 Script [Info]: ProjectionsCountdown.lua: Relic timer closed"),
+            Some(Event::RelicCountdownClosed)
+        );
+        // Running out is followed by the "closed" line, so it's no event itself.
+        assert_eq!(
+            event_from_line("1801.510 Script [Info]: ProjectionsCountdown.lua: Countdown timer expired"),
+            None
         );
     }
 

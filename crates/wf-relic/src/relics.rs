@@ -21,7 +21,7 @@ const RELICS_URL: &str =
 // `-v2`: rewards gained `intact_chance`/`radiant_chance` (see `fetch`'s
 // Intact+Radiant merge) — bump so an old-format cache isn't deserialized into
 // the new shape.
-const CACHE_FILE: &str = "relics-v2.json";
+pub const CACHE_FILE: &str = "relics-v2.json";
 
 /// One reward inside a relic. `intact_chance`/`radiant_chance` are drop-chance
 /// percentages (e.g. `20.0` for 20%) at those two refinement states — fixed

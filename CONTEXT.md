@@ -82,6 +82,12 @@ once the exact number is known (see ADR-0009).
 _Avoid_: Relic inventory (reads as authoritative/API-sourced; "owned relic"
 keeps it clear the count is scan-derived and can lag or miss entries).
 
+**Relic picker**:
+The in-mission "Select Relic" grid between rotations of an endless fissure
+mission, up for 20 seconds. Shows the same cards as the Void Relics screen, in
+fewer columns.
+_Avoid_: Reward picker (that one chooses among the cracked relics' rewards).
+
 **Memory scan**:
 A player-requested, exact reading of everything they own, fetched from DE's
 inventory API with the running game's session token. Because it lists
