@@ -851,6 +851,52 @@ mod tests {
         }
     }
 
+    /// How far right the Home tab's text goes in a window `width` wide.
+    fn home_right_edge(app: &mut BrowseApp, width: f32) -> (f32, String) {
+        fn widest(shape: &egui::Shape, edge: &mut (f32, String)) {
+            match shape {
+                egui::Shape::Text(text) if text.visual_bounding_rect().right() > edge.0 => {
+                    *edge = (text.visual_bounding_rect().right(), text.galley.text().to_string());
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| widest(s, edge)),
+                _ => {}
+            }
+        }
+        app.tab = Tab::Home;
+        let ctx = egui::Context::default();
+        let mut edge = (0.0, String::new());
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 2000.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.show_tab(ui));
+            output.textures_delta.clear();
+            edge = (0.0, String::new());
+            output.shapes.iter().for_each(|s| widest(&s.shape, &mut edge));
+        }
+        edge
+    }
+
+    #[test]
+    fn long_errors_stay_inside_the_window() {
+        let rt = idle_runtime();
+        let mut app = app(&rt, known_mastery());
+        let error = "scanned the game but found no session marker, make sure you are logged in. ".repeat(4);
+        let scan = scan_progress_steps();
+        apply_scan_stage(&scan, wf_mem::ScanStage::FindingGame);
+        apply_scan_stage(&scan, wf_mem::ScanStage::ReadingMemory { pid: 4242 });
+        scan.fail_current(error.clone());
+        scan.finish();
+        *app.scan_progress.lock().unwrap() = Some(scan);
+        app.settings_status = error;
+        // The window's default and smallest widths.
+        for width in [1040.0, 760.0] {
+            let (edge, text) = home_right_edge(&mut app, width);
+            assert!(edge <= width, "text goes to {edge} of {width}: {text}");
+        }
+    }
+
     #[test]
     fn unknown_mastery_is_said_and_never_shown_as_unmastered() {
         let rt = idle_runtime();

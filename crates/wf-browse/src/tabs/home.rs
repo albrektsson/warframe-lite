@@ -229,12 +229,18 @@ pub(crate) fn log_heading(log: &StepLog) -> String {
     }
 }
 
+/// Widest the source column of [`progress_grid`] gets.
+const SOURCE_WIDTH: f32 = 240.0;
+
 /// Render a [`StepLog`] as a 4-column grid: status, step, source (where the
-/// data can come from) and what actually happened / how long it took.
+/// data can come from) and what actually happened / how long it took. The last
+/// two wrap: a source is often a sentence, and an error several.
 pub(crate) fn progress_grid(ui: &mut egui::Ui, log: &StepLog) {
     let ok = egui::Color32::from_rgb(110, 200, 130);
     let warn = ui.visuals().warn_fg_color;
     let err = ui.visuals().error_fg_color;
+    let weak = ui.visuals().weak_text_color();
+    let normal = ui.visuals().text_color();
     egui::Grid::new(format!("progress_{}", log.title)).num_columns(4).spacing([12.0, 4.0]).striped(true).show(
         ui,
         |ui| {
@@ -260,28 +266,22 @@ pub(crate) fn progress_grid(ui: &mut egui::Ui, log: &StepLog) {
                     }
                 }
                 ui.label(&step.label);
-                ui.weak(&step.source);
+                ui.vertical(|ui| {
+                    ui.set_max_width(SOURCE_WIDTH);
+                    ui.add(egui::Label::new(egui::RichText::new(&step.source).weak()).wrap());
+                });
                 let took = step.took.map(|t| format!("  ({})", progress::format_took(t))).unwrap_or_default();
-                match &step.state {
-                    StepState::Pending => {
-                        ui.weak("waiting");
-                    }
+                let (color, text) = match &step.state {
+                    StepState::Pending => (weak, "waiting".to_string()),
                     StepState::Running { detail } => {
-                        ui.label(detail.clone().unwrap_or_else(|| "working…".to_string()));
+                        (normal, detail.clone().unwrap_or_else(|| "working…".to_string()))
                     }
-                    StepState::Done { detail } => {
-                        ui.label(format!("{detail}{took}"));
-                    }
-                    StepState::Warn { detail } => {
-                        ui.colored_label(warn, format!("{detail}{took}"));
-                    }
-                    StepState::Failed { detail } => {
-                        ui.colored_label(err, format!("{detail}{took}"));
-                    }
-                    StepState::Skipped { detail } => {
-                        ui.weak(detail);
-                    }
-                }
+                    StepState::Done { detail } => (normal, format!("{detail}{took}")),
+                    StepState::Warn { detail } => (warn, format!("{detail}{took}")),
+                    StepState::Failed { detail } => (err, format!("{detail}{took}")),
+                    StepState::Skipped { detail } => (weak, detail.to_string()),
+                };
+                ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
                 ui.end_row();
             }
         },
@@ -435,12 +435,11 @@ impl BrowseApp {
         }
 
         ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
-                self.save_settings();
-            }
-            ui.label(egui::RichText::new(&self.settings_status).weak());
-        });
+        if ui.button("Save").clicked() {
+            self.save_settings();
+        }
+        // Below the button, not beside it, so that a long error wraps.
+        ui.label(egui::RichText::new(&self.settings_status).weak());
 
         ui.add_space(14.0);
         ui.separator();
