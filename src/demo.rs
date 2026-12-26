@@ -1,7 +1,7 @@
 //! The synthetic panels shown while the overlay is being placed, and `reward-png`.
 
 use anyhow::{Context, Result};
-use wf_config::Config;
+use wf_data::config::Config;
 use wf_data::{http_client, worldstate};
 use wf_data::market::MarketClient;
 

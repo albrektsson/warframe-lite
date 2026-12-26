@@ -67,7 +67,7 @@ use wf_data::market::{MarketClient, PriceSummary};
 use wf_data::riven_market::RivenMarketClient;
 
 /// A disk-backed cache of per-item price summaries.
-pub type PriceCache = wf_cache::KeyedCache<PriceSummary>;
+pub type PriceCache = wf_data::cache::KeyedCache<PriceSummary>;
 
 /// Load the shared on-disk price cache every price lookup (relic or reward)
 /// reads from and writes back to.
@@ -81,7 +81,7 @@ pub fn price_cache() -> PriceCache {
 /// `rivens.json`: identity/decoded-stat data persists across sessions, but
 /// price/Verdict data is explicitly live-only (spec §6) — this cache exists
 /// purely for the stale-serves-instantly pattern, not as a source of truth.
-pub type RivenPriceCache = wf_cache::KeyedCache<RivenTypeVerdict>;
+pub type RivenPriceCache = wf_data::cache::KeyedCache<RivenTypeVerdict>;
 
 /// Load the shared on-disk riven-price cache.
 pub fn riven_price_cache() -> RivenPriceCache {
@@ -346,7 +346,7 @@ pub enum FetchStatus {
 /// Resolve `key` via its cache: fresh → instant; stale/missing → run `fetch`
 /// under a timeout, falling back to any stale value if it fails.
 async fn cached_or_fetch<V>(
-    cache: &wf_cache::KeyedCache<V>,
+    cache: &wf_data::cache::KeyedCache<V>,
     key: &str,
     opts: PriceOpts,
     fetch: impl Future<Output = anyhow::Result<V>>,

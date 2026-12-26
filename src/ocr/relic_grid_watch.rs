@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use wf_log::Event;
+use crate::ee_log::Event;
 
 /// How long to keep scanning after the Void Relics screen last filled its grid.
 const SCAN_FOR: Duration = Duration::from_secs(180);
@@ -90,7 +90,7 @@ mod tests {
         let mut changes = Vec::new();
         for line in log.lines() {
             let at: f64 = line.split(' ').next().unwrap().parse().unwrap();
-            let event = wf_log::event_from_line(line).expect(line);
+            let event = crate::ee_log::event_from_line(line).expect(line);
             let what = match watch.event(&event, start + Duration::from_secs_f64(at)) {
                 Some(Scan::Until(_, RelicGrid::Picker)) => "picker",
                 Some(Scan::Until(_, RelicGrid::VoidRelics)) => "void relics",

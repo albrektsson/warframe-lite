@@ -61,7 +61,7 @@ const COOLDOWN_MARKER_FILE: &str = "mem-scan-last.json";
 /// `Some(time left)` if a scan within [`SCAN_COOLDOWN`] already landed,
 /// `None` if a scan may proceed now (including when no marker exists yet).
 fn cooldown_remaining(marker_file: &str) -> Option<Duration> {
-    let cached = wf_cache::load_blob::<()>(marker_file)?;
+    let cached = wf_data::cache::load_blob::<()>(marker_file)?;
     SCAN_COOLDOWN.checked_sub(cached.age())
 }
 
@@ -69,11 +69,11 @@ fn cooldown_remaining(marker_file: &str) -> Option<Duration> {
 /// [`SCAN_COOLDOWN`] marker), if one ever has — e.g. for a "last memory scan
 /// 2h ago" readout.
 pub fn last_scan_age() -> Option<Duration> {
-    wf_cache::load_blob::<()>(COOLDOWN_MARKER_FILE).map(|s| s.age())
+    wf_data::cache::load_blob::<()>(COOLDOWN_MARKER_FILE).map(|s| s.age())
 }
 
 fn record_scan(marker_file: &str) {
-    let _ = wf_cache::save_blob(marker_file, &());
+    let _ = wf_data::cache::save_blob(marker_file, &());
 }
 
 /// End-to-end: find the running game, scan its memory for the session authz,
@@ -160,14 +160,14 @@ pub fn scan_account_id() -> Result<String> {
 mod tests {
     use super::*;
 
-    // Uses a per-process-id marker filename (mirrors `wf-cache`'s own tests)
+    // Uses a per-process-id marker filename (mirrors `wf_data::cache`'s own tests)
     // so this never touches a real user's `mem-scan-last.json`.
     fn test_marker_file() -> String {
         format!("wf-mem-test-cooldown-{}.json", std::process::id())
     }
 
     fn cleanup(marker_file: &str) {
-        if let Ok(dir) = wf_cache::cache_dir() {
+        if let Ok(dir) = wf_data::cache::cache_dir() {
             let _ = std::fs::remove_file(dir.join(marker_file));
         }
     }

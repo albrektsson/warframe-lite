@@ -3825,23 +3825,20 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "image",
+ "ksni",
+ "libc",
  "reqwest",
  "time",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "wf-browse",
- "wf-cache",
- "wf-capture",
- "wf-config",
  "wf-data",
- "wf-gridscan",
- "wf-log",
  "wf-mem",
  "wf-ocr",
  "wf-overlay",
  "wf-relic",
- "wf-tray",
+ "x11rb 0.14.0",
 ]
 
 [[package]]
@@ -4084,44 +4081,9 @@ dependencies = [
  "reqwest",
  "tokio",
  "tracing",
- "wf-cache",
- "wf-config",
  "wf-data",
  "wf-mem",
  "wf-relic",
-]
-
-[[package]]
-name = "wf-cache"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "directories",
- "serde",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "wf-capture"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "image",
- "tracing",
- "x11rb 0.14.0",
-]
-
-[[package]]
-name = "wf-config"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "directories",
- "serde",
- "toml",
- "tracing",
- "wf-data",
 ]
 
 [[package]]
@@ -4129,6 +4091,7 @@ name = "wf-data"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "directories",
  "fastrand",
  "lzma-rs",
  "reqwest",
@@ -4136,23 +4099,7 @@ dependencies = [
  "serde_json",
  "time",
  "tokio",
- "tracing",
- "wf-cache",
-]
-
-[[package]]
-name = "wf-gridscan"
-version = "0.0.1"
-dependencies = [
- "image",
- "tokio",
- "wf-ocr",
-]
-
-[[package]]
-name = "wf-log"
-version = "0.0.1"
-dependencies = [
+ "toml",
  "tracing",
 ]
 
@@ -4168,7 +4115,6 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "wf-cache",
  "wf-data",
  "wf-relic",
 ]
@@ -4180,6 +4126,7 @@ dependencies = [
  "anyhow",
  "image",
  "leptess",
+ "tokio",
  "tracing",
 ]
 
@@ -4207,23 +4154,8 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "wf-cache",
  "wf-data",
- "wf-gridscan",
-]
-
-[[package]]
-name = "wf-tray"
-version = "0.0.1"
-dependencies = [
- "anyhow",
- "image",
- "ksni",
- "libc",
- "tokio",
- "tracing",
- "wf-capture",
- "wf-config",
+ "wf-ocr",
 ]
 
 [[package]]

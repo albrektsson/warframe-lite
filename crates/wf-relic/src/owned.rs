@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use wf_cache::Stamped;
+use wf_data::cache::Stamped;
 
 use crate::index::{levenshtein, normalize};
 
@@ -273,7 +273,7 @@ pub fn apply_confirmed_count(
     }
     let entry = owned.entry(code.to_string()).or_default().entry(refinement).or_default();
     entry.seen = true;
-    entry.count = Some(Stamped { value, fetched_at: wf_cache::now_unix() });
+    entry.count = Some(Stamped { value, fetched_at: wf_data::cache::now_unix() });
     entry.source = source;
 }
 
@@ -319,7 +319,7 @@ pub(crate) fn apply_exact_snapshot(
         });
         !by_ref.is_empty()
     });
-    let fetched_at = wf_cache::now_unix();
+    let fetched_at = wf_data::cache::now_unix();
     for (code, refinement, value) in snapshot {
         let entry = owned.entry(code.clone()).or_default().entry(*refinement).or_default();
         entry.seen = true;

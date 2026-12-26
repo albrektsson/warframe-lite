@@ -178,6 +178,6 @@ pub fn capture_warframe(region: Option<Region>) -> Result<Capture> {
     let root = conn.setup().roots[screen].root;
     let win = find_window(&conn, root, "Warframe")?
         .context("Warframe window not found (is the game running under Xwayland?)")?;
-    tracing::info!("found Warframe window {win:#x}");
+    tracing::debug!("found Warframe window {win:#x}");
     capture(&conn, win, region)
 }

@@ -10,7 +10,7 @@
 
 
 use anyhow::{Context, Result};
-use wf_cache::Origin;
+use wf_data::cache::Origin;
 use wf_relic::{OwnedInventory, PartQuantities, RelicNameIndex, RivenCatalogue};
 
 use crate::owned_parts::OwnedPartsState;
@@ -260,7 +260,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wf-mem-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        (dir.clone(), OwnedInventory::at(wf_cache::Store::at(dir)))
+        (dir.clone(), OwnedInventory::at(wf_data::cache::Store::at(dir)))
     }
 
     fn axi_names() -> RelicNameIndex {

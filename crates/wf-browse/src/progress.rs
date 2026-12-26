@@ -162,13 +162,13 @@ impl Progress {
     /// End step `i` according to where a cached catalogue came from: a stale
     /// fallback is a warning, anything else done. `extra` (e.g. an item
     /// count) is appended to the origin's description.
-    pub fn origin(&self, i: usize, origin: &wf_cache::Origin, extra: &str) {
+    pub fn origin(&self, i: usize, origin: &wf_data::cache::Origin, extra: &str) {
         let mut detail = origin.describe();
         if !extra.is_empty() {
             detail = format!("{detail} — {extra}");
         }
         match origin {
-            wf_cache::Origin::StaleCache { .. } => self.warn(i, detail),
+            wf_data::cache::Origin::StaleCache { .. } => self.warn(i, detail),
             _ => self.done(i, detail),
         }
     }
@@ -250,10 +250,10 @@ mod tests {
     #[test]
     fn origin_maps_a_stale_fallback_to_a_warning() {
         let p = two_steps();
-        p.origin(0, &wf_cache::Origin::Cache { age: Duration::from_secs(120) }, "5 items");
+        p.origin(0, &wf_data::cache::Origin::Cache { age: Duration::from_secs(120) }, "5 items");
         p.origin(
             1,
-            &wf_cache::Origin::StaleCache { age: Duration::from_secs(120), error: "HTTP 503".into() },
+            &wf_data::cache::Origin::StaleCache { age: Duration::from_secs(120), error: "HTTP 503".into() },
             "",
         );
         let s = p.snapshot();

@@ -1,11 +1,14 @@
-//! External data sources for warframe-lite.
+//! What the rest of warframe-lite shares: its external data sources, the disk
+//! [`cache`], and the [`config`] file.
 //!
 //! * [`worldstate`] — live Void Fissures from DE's own world state.
 //! * [`market`] — trade prices from [warframe.market](https://warframe.market).
 //!
-//! Both are read-only public HTTP APIs, so nothing here requires an account or
-//! touches the game process.
+//! Both sources are read-only public HTTP APIs, so nothing here requires an
+//! account or touches the game process.
 
+pub mod cache;
+pub mod config;
 pub mod items;
 pub mod market;
 mod nodes;

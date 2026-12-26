@@ -10,7 +10,7 @@
 //! GUID (`mm=...`) is a different id space and is excluded here by only accepting
 //! lowercase hex runs of exactly 24 characters.
 
-use crate::{event_from_line, Event};
+use super::{event_from_line, Event};
 
 /// Result of scanning an `EE.log` for the local account id.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

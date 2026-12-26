@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use wf_gridscan::ObsKind;
+use wf_ocr::gridscan::ObsKind;
 use wf_relic::{owned_parts, OwnedPrimeParts, OwnedRelics, PrimePart, Refinement, Source};
 
 /// How many frames must agree on a count before it is believed. Two is enough

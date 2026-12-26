@@ -2,7 +2,7 @@
 
 use image::RgbaImage;
 
-use crate::{crop_rect, Rect};
+use super::{crop_rect, Rect};
 
 /// How much of a name's ink may differ between two frames of the same card.
 /// Next to nothing does, but what moves behind a see-through card can add some;
@@ -64,8 +64,8 @@ impl<T: PartialEq> CardsInView<T> {
 }
 
 fn ink(image: &RgbaImage, rect: &Rect) -> Vec<bool> {
-    let pre = wf_ocr::Preprocess { scale: 1, threshold: 140, light_text: true };
-    wf_ocr::preprocess(&crop_rect(image, rect), pre).pixels().map(|p| p.0[0] == 0).collect()
+    let pre = crate::Preprocess { scale: 1, threshold: 140, light_text: true };
+    crate::preprocess(&crop_rect(image, rect), pre).pixels().map(|p| p.0[0] == 0).collect()
 }
 
 fn is_same(before: &[bool], now: &[bool]) -> bool {

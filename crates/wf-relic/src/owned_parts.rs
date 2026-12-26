@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::owned::{OwnedCount, Source};
 use crate::prime_part::{current_part_name, PrimePart};
 
-/// One owned-Prime-Part-component reading: a [`Stamped`](wf_cache::Stamped)
+/// One owned-Prime-Part-component reading: a [`Stamped`](wf_data::cache::Stamped)
 /// count plus which scanner last wrote it (see module doc and
 /// [`crate::owned::Source`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,7 +112,7 @@ pub fn source(owned: &OwnedPrimeParts, part: &PrimePart) -> Option<Source> {
 pub fn apply_count(owned: &mut OwnedPrimeParts, part: &PrimePart, value: u32, source: Source) {
     owned.entry(part.prime.clone()).or_default().insert(
         part.part.clone(),
-        PartCount { count: OwnedCount { value, fetched_at: wf_cache::now_unix() }, source },
+        PartCount { count: OwnedCount { value, fetched_at: wf_data::cache::now_unix() }, source },
     );
 }
 
@@ -146,7 +146,7 @@ pub(crate) fn apply_exact_snapshot(
         by_part.retain(|part, _| keys.contains(&(prime.as_str(), part.as_str())));
         !by_part.is_empty()
     });
-    let fetched_at = wf_cache::now_unix();
+    let fetched_at = wf_data::cache::now_unix();
     for (pp, value) in snapshot {
         owned.entry(pp.prime.clone()).or_default().insert(
             pp.part.clone(),

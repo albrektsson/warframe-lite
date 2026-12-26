@@ -7,39 +7,40 @@
 //! dispatched from `main`. `status` shows live Void Fissures and a bare
 //! `<market_slug>` prices that item.
 //!
-//! `tray`/`browse` run the [`wf_tray`]/[`wf_browse`] crates in-process —
-//! they're linked into this binary as libraries, not spawned as
-//! separately-installed sibling binaries (see #69). The one place a real
-//! child process is still spawned for these subsystems is `wf_tray`'s own
+//! `tray`/`browse` run [`tray`]/[`wf_browse`] in-process (see #69). The one place a real
+//! child process is still spawned for these subsystems is `tray`'s own
 //! overlay supervision, which re-execs this same binary
 //! (`std::env::current_exe()`) with the `overlay` subcommand so the overlay
 //! can be started/stopped/crash-isolated independently of the tray. There is at
-//! most one overlay per user, whoever starts it (see [`wf_config::control`]).
+//! most one overlay per user, whoever starts it (see [`wf_data::config::control`]).
 //!
 //! `settings` is an alias for `browse` (#72): settings live on that window's
 //! Home tab.
 
 use anyhow::Result;
-use wf_config::Config;
+use wf_data::config::Config;
 use wf_data::{http_client, worldstate};
 use wf_data::market::MarketClient;
 
 mod account;
+mod capture;
 mod catalogues;
 mod demo;
+mod ee_log;
 mod game_log;
 mod mem_scan;
 mod ocr;
 mod overlay;
 mod relics;
 mod screen;
+mod tray;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "wf_lite=info,wf_data=info,wf_config=info,wf_log=info,wf_overlay=info,wf_relic=info,wf_ocr=info,wf_tray=info,wf_browse=info".into()
+                "wf_lite=info,wf_data=info,wf_overlay=info,wf_relic=info,wf_ocr=info,wf_browse=info".into()
             }),
         )
         .with_target(false)
@@ -95,7 +96,7 @@ async fn main() -> Result<()> {
         Some("settings") | Some("browse") => return run_browse(),
         // No subcommand behaves like `tray`: launch the tray, which
         // auto-starts the overlay when the game window appears (#69).
-        None | Some("tray") => return wf_tray::run().await,
+        None | Some("tray") => return tray::run().await,
         Some("relic") => return relics::relic_eval(&config).await,
         Some("relics") => return relics::relics_cmd(&config).await,
         Some("mastery-plan") => return relics::mastery_plan_cmd(&config).await,
@@ -211,7 +212,7 @@ fn fmt_plat(p: Option<u32>) -> String {
 fn capture_window(out: Option<String>) -> Result<()> {
     let out = out.unwrap_or_else(|| "warframe-capture.png".to_string());
     println!("\n== Capturing Warframe window ==");
-    let cap = wf_capture::capture_warframe(None)?;
+    let cap = crate::capture::capture_warframe(None)?;
     println!(
         "  captured {}x{} at root ({}, {})",
         cap.image.width(),

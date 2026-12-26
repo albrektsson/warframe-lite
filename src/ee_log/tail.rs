@@ -9,7 +9,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Follows a growing (and possibly rotating) log file.
 pub struct LogTailer {
@@ -21,8 +21,8 @@ pub struct LogTailer {
 }
 
 impl LogTailer {
-    /// Create a tailer starting from the **beginning** of the file (useful for
-    /// reprocessing history).
+    /// Create a tailer starting from the **beginning** of the file.
+    #[cfg(test)]
     pub fn from_start(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -95,11 +95,6 @@ impl LogTailer {
             lines.push(line.trim_end_matches(['\n', '\r']).to_string());
         }
         lines
-    }
-
-    /// The file being followed.
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 }
 

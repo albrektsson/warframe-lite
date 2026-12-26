@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::OverlayConfig;
+use super::OverlayConfig;
 
 /// Something to tell the running overlay.
 #[derive(Debug, Clone, PartialEq)]
@@ -177,7 +177,7 @@ pub struct LiveOverlaySettings {
     pub margin_y: f32,
     pub opacity: f32,
     pub fissures: bool,
-    pub fissure_filter: wf_data::worldstate::FissureFilter,
+    pub fissure_filter: crate::worldstate::FissureFilter,
 }
 
 impl From<&OverlayConfig> for LiveOverlaySettings {
@@ -239,7 +239,7 @@ fn parse_settings(tokens: &str) -> Option<LiveOverlaySettings> {
         margin_y: fields.get("margin_y")?.parse().ok()?,
         opacity: fields.get("opacity")?.parse().ok()?,
         fissures: fields.get("fissures")?.parse().ok()?,
-        fissure_filter: wf_data::worldstate::FissureFilter {
+        fissure_filter: crate::worldstate::FissureFilter {
             tiers: list("fissure_tiers")?,
             mission_types: list("fissure_types")?,
             kinds: list("fissure_kinds")?,
@@ -251,7 +251,7 @@ fn parse_settings(tokens: &str) -> Option<LiveOverlaySettings> {
 mod tests {
     use super::*;
 
-    fn settings(fissure_filter: wf_data::worldstate::FissureFilter) -> LiveOverlaySettings {
+    fn settings(fissure_filter: crate::worldstate::FissureFilter) -> LiveOverlaySettings {
         LiveOverlaySettings {
             anchor: "bottom-left".to_string(),
             margin_x: 0.12,
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn every_command_survives_the_wire() {
-        let filter = wf_data::worldstate::FissureFilter {
+        let filter = crate::worldstate::FissureFilter {
             tiers: ["Axi".to_string(), "Neo".to_string()].into(),
             mission_types: ["Capture".to_string(), "Mobile Defense".to_string()].into(),
             kinds: ["SteelPath".to_string()].into(),

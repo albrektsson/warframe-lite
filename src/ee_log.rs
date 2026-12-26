@@ -7,14 +7,14 @@
 //! ```
 //!
 //! i.e. `<seconds> <Subsystem> [<Level>]: <message>`, where `<seconds>` is a
-//! float count since process start. This crate turns that stream into typed
+//! float count since process start. This module turns that stream into typed
 //! [`Event`]s and provides a rotation-aware [`LogTailer`] for following the file
 //! while the game runs.
 
-pub mod account;
-pub mod tail;
+mod account;
+mod tail;
 
-pub use account::{scan_account, AccountScan};
+pub use account::scan_account;
 pub use tail::LogTailer;
 
 /// A parsed log line (borrows from the source string).

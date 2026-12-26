@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use image::{DynamicImage, GrayImage, RgbaImage};
 
 pub mod count;
+pub mod gridscan;
 mod pool;
 pub use count::{parse_badge, Tally};
 
@@ -82,10 +83,9 @@ impl Ocr {
     }
 
     /// A test double with zero engines: any `recognize()` call that doesn't
-    /// short-circuit on a blank crop panics. Lets other crates' tests build
-    /// an `Ocr` without linking libtesseract or depending on tessdata being
-    /// installed. Gated behind the `test-util` feature.
-    #[cfg(any(test, feature = "test-util"))]
+    /// short-circuit on a blank crop panics. Lets tests build an
+    /// `Ocr` without depending on tessdata being installed.
+    #[cfg(test)]
     pub fn empty_for_test() -> Self {
         Self { pool: pool::Pool::empty() }
     }

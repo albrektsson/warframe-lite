@@ -1,4 +1,4 @@
-//! `wf-tray` — the system-tray subsystem of warframe-lite.
+//! The system tray icon and its menu.
 //!
 //! Sits in the KDE tray (a DBus StatusNotifierItem via [`ksni`], pure-Rust so
 //! no libdbus dependency) and waits for Warframe to start. When the game
@@ -14,8 +14,6 @@
 //! them, so a GUI crash can't take the tray or the overlay down with it, and
 //! the overlay can be started/stopped independently as the game
 //! appears/disappears.
-//!
-//! `wf-lite` sets up `tracing`; this crate only logs to it.
 
 use std::path::PathBuf;
 use std::process::Child;
@@ -24,7 +22,7 @@ use std::time::Duration;
 
 use ksni::TrayMethods;
 use tokio::signal::unix::{signal, SignalKind};
-use wf_config::control::{self, Command};
+use wf_data::config::control::{self, Command};
 
 const POLL: Duration = Duration::from_secs(2);
 /// Consecutive failed presence polls required before treating the game as
@@ -65,7 +63,7 @@ const SCAN_STATUS_MAX_LEN: usize = 160;
 fn app_icon() -> Vec<ksni::Icon> {
     static ICON: OnceLock<Option<ksni::Icon>> = OnceLock::new();
     ICON.get_or_init(|| {
-        let bytes = include_bytes!("../assets/icon.png");
+        let bytes = include_bytes!("../assets/tray-icon.png");
         match image::load_from_memory(bytes) {
             Ok(img) => {
                 let img = img.to_rgba8();
@@ -146,7 +144,7 @@ pub async fn run() -> anyhow::Result<()> {
     // Poll for the game window and drive auto start/stop through the tray state.
     loop {
         tokio::time::sleep(POLL).await;
-        let present = tokio::task::spawn_blocking(|| wf_capture::warframe_geometry().is_ok())
+        let present = tokio::task::spawn_blocking(|| crate::capture::warframe_geometry().is_ok())
             .await
             .unwrap_or(false);
         if handle.update(move |t: &mut WfTray| t.on_game_state(present)).await.is_none() {
@@ -245,7 +243,7 @@ impl WfTray {
     /// when the game is up (and stop when it's gone).
     ///
     /// "Gone" is debounced over [`ABSENCE_DEBOUNCE`] consecutive failed polls,
-    /// not acted on from a single miss: [`wf_capture::warframe_geometry`]
+    /// not acted on from a single miss: [`crate::capture::warframe_geometry`]
     /// locates the game by matching its window title, which can transiently
     /// fail to find a window during a mission-end transition (the `EndOfMatch`
     /// results screen, the loading-screen cinematic back to the hub) without
@@ -481,10 +479,9 @@ fn run_detached(args: &[&str]) {
 ///
 /// Deliberately still a subprocess re-exec, not `wf-mem` linked in-process
 /// like `wf-browse`'s Home tab (the other half of #72): pulling
-/// memory-reading code straight into the tray would contradict this crate's
-/// whole crash-isolation design (see the module doc — a scan panic could
-/// then take the tray down with it) and would pull `wf-relic`/`wf-cache` in
-/// transitively for one menu item. `wf-lite mem-scan` already prints the
+/// memory-reading code straight into the tray would contradict its whole
+/// crash-isolation design (see the module doc — a scan panic could then take
+/// the tray down with it). `wf-lite mem-scan` already prints the
 /// exact guidance on failure (the setcap-permission hint, or the "not
 /// running"/"no session marker" bails) to its own stderr; this only relays
 /// the last line of whatever it printed, never re-derives or reformats it.

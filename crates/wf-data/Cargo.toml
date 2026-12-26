@@ -7,11 +7,12 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-wf-cache.workspace = true
 # DE compresses the index of its Public Export.
 lzma-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+directories.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
 time.workspace = true

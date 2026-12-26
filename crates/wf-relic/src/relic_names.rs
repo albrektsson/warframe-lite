@@ -127,9 +127,9 @@ impl RelicNameIndex {
     }
 
     /// [`Self::load_cached`], also reporting whether the data came from the
-    /// local cache or a download (see [`wf_cache::load_or_fetch`]).
-    pub async fn load_cached_with_origin(client: &reqwest::Client) -> anyhow::Result<(Self, wf_cache::Origin)> {
-        let (data, origin) = wf_cache::load_or_fetch::<Vec<Entry>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client)).await?;
+    /// local cache or a download (see [`wf_data::cache::load_or_fetch`]).
+    pub async fn load_cached_with_origin(client: &reqwest::Client) -> anyhow::Result<(Self, wf_data::cache::Origin)> {
+        let (data, origin) = wf_data::cache::load_or_fetch::<Vec<Entry>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client)).await?;
         tracing::info!("relic name index: {}", origin.describe());
         Ok((Self::new(data), origin))
     }

@@ -4,15 +4,15 @@
 //!
 //! A scrolling card grid has no fixed row offset that lines up with the real
 //! cards on every frame — the list scrolls continuously, so the true rows sit
-//! at an arbitrary sub-pitch offset per frame (see ADR-0006). This crate
+//! at an arbitrary sub-pitch offset per frame (see ADR-0006). This module
 //! factors out the *screen-agnostic* half of a scan cycle: find this frame's
 //! best-aligned vertical phase, OCR each visible card's name + count badge at
 //! that phase, and collapse the frame's per-slot reads to one observation per
 //! resolved identity. What differs between call sites — crop geometry, how a
 //! raw OCR'd name resolves to an identity, whether an ownership-signal icon
 //! (like the Void Relics screen's "unowned" eye) exists at all — is supplied
-//! per call through [`GridConfig`], not baked in here. `wf-ocr` stays scoped
-//! to OCR primitives; this crate is where the grid/slot/frame concepts live.
+//! per call through [`GridConfig`], not baked in here. The rest of
+//! `wf-ocr` is OCR primitives; the grid/slot/frame concepts live here.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -82,7 +82,7 @@ pub struct GridScan<T> {
 /// Per-call-site configuration: geometry and identity resolution differ by
 /// screen; the scan/dedupe/agreement mechanics below don't.
 pub struct GridConfig<'a, T> {
-    pub pre: wf_ocr::Preprocess,
+    pub pre: crate::Preprocess,
     /// Ink-coverage band for a name crop to count as real text — screens
     /// phase-align on this before paying for an OCR call.
     pub max_name_coverage: f32,
@@ -97,7 +97,7 @@ pub struct GridConfig<'a, T> {
     /// The character every badge on this screen starts with, if it is one the
     /// text reader knows. Badges are then read as that and digits only.
     pub badge_marker: Option<char>,
-    /// Plausibility cap for a parsed badge value (see [`wf_ocr::parse_badge`]).
+    /// Plausibility cap for a parsed badge value (see [`crate::parse_badge`]).
     pub badge_cap: u32,
     /// Resolve a card's raw OCR'd (block-mode, newline-joined) name text to
     /// this screen's identity type. Returns `None` for anything that doesn't
@@ -112,8 +112,8 @@ pub struct GridConfig<'a, T> {
 /// Preprocessing for a card grid: 4× upscale, light-on-dark threshold —
 /// tuned once against the Void Relics screen and reused as-is for every
 /// other grid screen calibrated against the same in-game UI text style.
-pub fn default_grid_preprocess() -> wf_ocr::Preprocess {
-    wf_ocr::Preprocess { scale: 4, threshold: 140, light_text: true }
+pub fn default_grid_preprocess() -> crate::Preprocess {
+    crate::Preprocess { scale: 4, threshold: 140, light_text: true }
 }
 
 /// Crop a slot rectangle out of a frame.
@@ -136,7 +136,7 @@ pub fn best_phase<T>(
     slots_for_phase: impl Fn(u32, u32, f32) -> Vec<Slot>,
     cfg: &GridConfig<'_, T>,
 ) -> f32 {
-    let coarse = wf_ocr::Preprocess { scale: 1, threshold: 140, light_text: true };
+    let coarse = crate::Preprocess { scale: 1, threshold: 140, light_text: true };
     if let Some(line_height) = cfg.name_line_height {
         return phase_of_lines(image, slots_for_phase, cfg, coarse, line_height);
     }
@@ -148,7 +148,7 @@ pub fn best_phase<T>(
                 .filter(|s| {
                     // A name line spreads across the crop; a badge is also
                     // text but narrow, so require horizontal spread too.
-                    wf_ocr::looks_like_name_line(
+                    crate::looks_like_name_line(
                         &crop_rect(image, &s.name),
                         coarse,
                         cfg.max_name_coverage,
@@ -172,7 +172,7 @@ fn phase_of_lines<T>(
     image: &RgbaImage,
     slots_for_phase: impl Fn(u32, u32, f32) -> Vec<Slot>,
     cfg: &GridConfig<'_, T>,
-    pre: wf_ocr::Preprocess,
+    pre: crate::Preprocess,
     line_height: f32,
 ) -> f32 {
     let slots = |phase| slots_for_phase(image.width(), image.height(), phase);
@@ -184,7 +184,7 @@ fn phase_of_lines<T>(
         let lines: Vec<Line> = slots(phase)
             .iter()
             .map(|s| crop_rect(image, &s.name))
-            .filter(|crop| wf_ocr::looks_like_name_line(crop, pre, cfg.max_name_coverage, cfg.min_name_hspan))
+            .filter(|crop| crate::looks_like_name_line(crop, pre, cfg.max_name_coverage, cfg.min_name_hspan))
             .filter_map(|crop| find_line(&crop, pre, line_height))
             .collect();
         if total(&lines) > total(&best.1) {
@@ -219,8 +219,8 @@ struct Line {
 
 /// Find the `line_height` (a fraction of the crop's height) of `crop` that
 /// holds the most ink. `None` if that's no more than half of it.
-fn find_line(crop: &RgbaImage, pre: wf_ocr::Preprocess, line_height: f32) -> Option<Line> {
-    let ink = wf_ocr::preprocess(crop, pre);
+fn find_line(crop: &RgbaImage, pre: crate::Preprocess, line_height: f32) -> Option<Line> {
+    let ink = crate::preprocess(crop, pre);
     let rows: Vec<u32> = ink.rows().map(|row| row.filter(|p| p.0[0] == 0).count() as u32).collect();
     let band = ((rows.len() as f32 * line_height).round() as usize).max(1);
     let sums: Vec<u32> = rows.windows(band).map(|w| w.iter().sum()).collect();
@@ -242,7 +242,7 @@ fn find_line(crop: &RgbaImage, pre: wf_ocr::Preprocess, line_height: f32) -> Opt
 /// instead of serially.
 pub fn scan_grid<T: Clone + Eq + Hash + Send>(
     image: &RgbaImage,
-    ocr: &wf_ocr::Ocr,
+    ocr: &crate::Ocr,
     slots_for_phase: impl Fn(u32, u32, f32) -> Vec<Slot>,
     cfg: &GridConfig<'_, T>,
 ) -> GridScan<T> {
@@ -257,7 +257,7 @@ pub fn scan_grid<T: Clone + Eq + Hash + Send>(
                     let name_crop = crop_rect(image, &slot.name);
                     // Even at the aligned phase, some columns land on artwork
                     // or empty cells; skip those before paying for OCR.
-                    if !wf_ocr::looks_like_text(&name_crop, cfg.pre, cfg.max_name_coverage) {
+                    if !crate::looks_like_text(&name_crop, cfg.pre, cfg.max_name_coverage) {
                         return None;
                     }
                     let key = read_name(&name_crop, ocr, cfg)?;
@@ -282,7 +282,7 @@ pub fn scan_grid<T: Clone + Eq + Hash + Send>(
 fn read_slot_badge<T>(
     image: &RgbaImage,
     slot: &Slot,
-    ocr: &wf_ocr::Ocr,
+    ocr: &crate::Ocr,
     cfg: &GridConfig<'_, T>,
 ) -> ObsKind {
     match (cfg.ownership_signal, slot.ownership) {
@@ -294,38 +294,38 @@ fn read_slot_badge<T>(
 /// Read one card's count badge: a blank crop means the player owns exactly
 /// one (both known screens' convention for "no badge shown"); otherwise a
 /// strict parse, abstaining on anything unreadable rather than guessing (see
-/// [`wf_ocr::parse_badge`]).
+/// [`crate::parse_badge`]).
 pub fn read_badge<T>(
     image: &RgbaImage,
     badge: &Rect,
-    ocr: &wf_ocr::Ocr,
+    ocr: &crate::Ocr,
     cfg: &GridConfig<'_, T>,
 ) -> ObsKind {
     let crop = crop_rect(image, badge);
-    if wf_ocr::is_blank(&crop, cfg.pre) {
+    if crate::is_blank(&crop, cfg.pre) {
         return ObsKind::Count(1);
     }
     let text = match cfg.badge_marker {
         Some(marker) => {
             // Not upscaled: badges are large as they are, and measurably read
             // worse enlarged (issue #124).
-            let pre = wf_ocr::Preprocess { scale: 1, ..cfg.pre };
-            ocr.recognize_only(&crop, pre, wf_ocr::PageMode::Line, &format!("{marker}0123456789"))
+            let pre = crate::Preprocess { scale: 1, ..cfg.pre };
+            ocr.recognize_only(&crop, pre, crate::PageMode::Line, &format!("{marker}0123456789"))
                 .ok()
                 .filter(|text| text.starts_with(marker))
         }
-        None => ocr.recognize(&crop, cfg.pre, wf_ocr::PageMode::Line).ok(),
+        None => ocr.recognize(&crop, cfg.pre, crate::PageMode::Line).ok(),
     };
-    match wf_ocr::parse_badge(&text.unwrap_or_default(), cfg.badge_cap) {
+    match crate::parse_badge(&text.unwrap_or_default(), cfg.badge_cap) {
         Some(n) => ObsKind::Count(n),
         None => ObsKind::Abstain,
     }
 }
 
 /// Read and resolve a card's name. `None` if it doesn't read as one.
-pub fn read_name<T>(crop: &RgbaImage, ocr: &wf_ocr::Ocr, cfg: &GridConfig<'_, T>) -> Option<T> {
+pub fn read_name<T>(crop: &RgbaImage, ocr: &crate::Ocr, cfg: &GridConfig<'_, T>) -> Option<T> {
     let resolve = |crop: &RgbaImage| {
-        let raw = ocr.recognize(crop, cfg.pre, wf_ocr::PageMode::Block).unwrap_or_default();
+        let raw = ocr.recognize(crop, cfg.pre, crate::PageMode::Block).unwrap_or_default();
         (cfg.resolve)(&raw.replace('\n', " "))
     };
     // The line alone first: scraps of the artwork above it confuse the reader.
@@ -342,7 +342,7 @@ fn single_line<T>(crop: &RgbaImage, cfg: &GridConfig<'_, T>) -> Option<RgbaImage
     let line_h = ((h as f32 * cfg.name_line_height? * 1.25).round() as u32).min(h);
     let top = (h - line_h) / 2;
     let below = image::imageops::crop_imm(crop, 0, top + line_h, w, h - top - line_h).to_image();
-    wf_ocr::is_blank(&below, cfg.pre)
+    crate::is_blank(&below, cfg.pre)
         .then(|| image::imageops::crop_imm(crop, 0, top, w, line_h).to_image())
 }
 
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn read_badge_blank_crop_means_one() {
-        let ocr = wf_ocr::Ocr::empty_for_test();
+        let ocr = crate::Ocr::empty_for_test();
         let img = solid(40, 20, [10, 10, 10]);
         let cfg: GridConfig<'_, ()> = GridConfig {
             pre: default_grid_preprocess(),
@@ -543,7 +543,7 @@ mod tests {
             badge: Some(Rect { x: 0, y: 0, w: 40, h: 20 }),
             ownership: None,
         };
-        let ocr = wf_ocr::Ocr::empty_for_test();
+        let ocr = crate::Ocr::empty_for_test();
         let cfg: GridConfig<'_, ()> = GridConfig {
             pre: default_grid_preprocess(),
             max_name_coverage: 0.30,
@@ -570,7 +570,7 @@ mod tests {
             resolve: &|_| None,
             ownership_signal: None,
         };
-        let kind = read_slot_badge(&solid(40, 20, [10, 10, 10]), &slot, &wf_ocr::Ocr::empty_for_test(), &cfg);
+        let kind = read_slot_badge(&solid(40, 20, [10, 10, 10]), &slot, &crate::Ocr::empty_for_test(), &cfg);
         assert_eq!(kind, ObsKind::Abstain);
     }
 
@@ -584,7 +584,7 @@ mod tests {
             badge: Some(Rect { x: 0, y: 0, w: 40, h: 20 }),
             ownership: Some(Rect { x: 0, y: 0, w: 10, h: 10 }),
         };
-        let ocr = wf_ocr::Ocr::empty_for_test();
+        let ocr = crate::Ocr::empty_for_test();
         let always_eye = |_: &RgbaImage, _: &Rect| true;
         let cfg: GridConfig<'_, ()> = GridConfig {
             pre: default_grid_preprocess(),
@@ -607,7 +607,7 @@ mod tests {
             badge: Some(Rect { x: 0, y: 0, w: 40, h: 20 }),
             ownership: Some(Rect { x: 0, y: 0, w: 10, h: 10 }),
         };
-        let ocr = wf_ocr::Ocr::empty_for_test();
+        let ocr = crate::Ocr::empty_for_test();
         let never_eye = |_: &RgbaImage, _: &Rect| false;
         let cfg: GridConfig<'_, ()> = GridConfig {
             pre: default_grid_preprocess(),
@@ -682,7 +682,7 @@ mod tests {
                 ownership: None,
             }]
         };
-        let ocr = wf_ocr::Ocr::empty_for_test();
+        let ocr = crate::Ocr::empty_for_test();
         let out = scan_grid(&img, &ocr, slots_for_phase, &cfg);
         assert!(out.observations.is_empty() && out.cards.is_empty());
     }

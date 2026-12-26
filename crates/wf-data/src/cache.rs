@@ -75,7 +75,7 @@ struct StampedRef<'a, V> {
 /// and renamed over `path` (atomic within one filesystem). A plain
 /// `std::fs::write` truncates in place, and a reader landing in that gap sees
 /// a corrupt file — which [`Store::update`] would then treat as a foreign
-/// format and move aside. Same approach as `wf_config::Config::save`.
+/// format and move aside. Same approach as `crate::config::Config::save`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("cache path has no parent directory")?;

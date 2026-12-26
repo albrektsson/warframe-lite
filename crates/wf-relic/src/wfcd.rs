@@ -1,7 +1,7 @@
 //! Downloads from WFCD's `warframe-items` dataset.
 //!
 //! A catalogue built from several files is only cached once every file has
-//! arrived: `wf_cache::load_or_fetch` keeps what it is given for a week, so a
+//! arrived: `wf_data::cache::load_or_fetch` keeps what it is given for a week, so a
 //! catalogue with a hole in it would pass off "this file failed to download" as
 //! "the game has no such item" all that time. When any file fails the whole
 //! fetch does, and the previous complete copy keeps being served.

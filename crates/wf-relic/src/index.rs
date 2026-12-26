@@ -44,13 +44,13 @@ impl ItemIndex {
     }
 
     /// [`Self::load_cached`], also reporting whether the catalogue came from
-    /// the local cache or a download (see [`wf_cache::load_or_fetch`]).
+    /// the local cache or a download (see [`wf_data::cache::load_or_fetch`]).
     pub async fn load_cached_with_origin(
         client: &reqwest::Client,
         platform: &str,
-    ) -> anyhow::Result<(Self, wf_cache::Origin)> {
+    ) -> anyhow::Result<(Self, wf_data::cache::Origin)> {
         let (items, origin) =
-            wf_cache::load_or_fetch::<Vec<Item>, _>("items.json", crate::CATALOGUE_TTL, || async {
+            wf_data::cache::load_or_fetch::<Vec<Item>, _>("items.json", crate::CATALOGUE_TTL, || async {
                 crate::wfcd::non_empty("item catalogue", fetch_items(client, platform).await?)
             }).await?;
         tracing::info!("item catalogue: {} ({} items)", origin.describe(), items.len());

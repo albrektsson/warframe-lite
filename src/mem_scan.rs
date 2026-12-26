@@ -1,7 +1,7 @@
 //! `wf-lite mem-scan`: fetch the inventory via the running game's session, save it, and print it.
 
 use anyhow::Result;
-use wf_config::Config;
+use wf_data::config::Config;
 
 use crate::catalogues::{load_quantities, mastery_with};
 

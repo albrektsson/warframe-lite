@@ -1,7 +1,7 @@
 //! Finding and saving the player's account id, and reporting their mastery.
 
 use anyhow::{Context, Result};
-use wf_config::Config;
+use wf_data::config::Config;
 use wf_data::http_client;
 
 use crate::catalogues::load_quantities;
@@ -21,7 +21,7 @@ pub(crate) fn set_account_cmd(config_path: &std::path::Path) -> Result<()> {
 
 /// Auto-detect the local account id from `EE.log` and save it to config.
 ///
-/// The id is scraped from the log (see `wf_log::scan_account`) and every
+/// The id is scraped from the log (see `crate::ee_log::scan_account`) and every
 /// candidate is verified against the public profile API — only an id whose
 /// `DisplayName` matches the logged-in name is accepted, so a squadmate's id can
 /// never be saved by mistake.
@@ -36,7 +36,7 @@ pub(crate) async fn detect_account_cmd(config: &Config, config_path: &std::path:
     println!("\n== Detect account id ==\n  scanning {}", log_path.display());
     let text = std::fs::read_to_string(&log_path)
         .with_context(|| format!("reading {}", log_path.display()))?;
-    let scan = wf_log::scan_account(&text);
+    let scan = crate::ee_log::scan_account(&text);
 
     let name = scan.local_name.clone().context(
         "no `Logged in <name>` line in EE.log — log in to Warframe once, then retry",

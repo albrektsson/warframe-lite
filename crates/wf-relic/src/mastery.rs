@@ -187,7 +187,7 @@ pub async fn load(
     client: &reqwest::Client,
     account_id: Option<&str>,
     catalogue: &PartQuantities,
-) -> (MasterySet, Option<wf_cache::Origin>) {
+) -> (MasterySet, Option<wf_data::cache::Origin>) {
     let Some(account_id) = account_id else {
         return (MasterySet::unknown("no account id is set"), None);
     };
@@ -214,21 +214,21 @@ async fn load_cached(
     client: &reqwest::Client,
     account_id: &str,
     catalogue: &PartQuantities,
-) -> anyhow::Result<(MasterySet, wf_cache::Origin)> {
+) -> anyhow::Result<(MasterySet, wf_data::cache::Origin)> {
     anyhow::ensure!(!catalogue.is_empty(), "the Prime catalogue is unavailable");
     // `-v6`: holds raw item paths, not name-like keys derived from them.
     let file = format!("mastery-v6-{account_id}.json");
-    let cached = wf_cache::load_blob::<Vec<String>>(&file);
+    let cached = wf_data::cache::load_blob::<Vec<String>>(&file);
     if let Some(cached) = &cached {
         if cached.age() < MASTERY_TTL {
             tracing::debug!("mastery from cache ({} items)", cached.value.len());
-            let origin = wf_cache::Origin::Cache { age: cached.age() };
+            let origin = wf_data::cache::Origin::Cache { age: cached.age() };
             return Ok((MasterySet::new(cached.value.clone(), catalogue), origin));
         }
     }
-    let stale = |cached: Option<wf_cache::Stamped<Vec<String>>>, error: String| match cached {
+    let stale = |cached: Option<wf_data::cache::Stamped<Vec<String>>>, error: String| match cached {
         Some(c) => {
-            let origin = wf_cache::Origin::StaleCache { age: c.age(), error };
+            let origin = wf_data::cache::Origin::StaleCache { age: c.age(), error };
             Ok((MasterySet::new(c.value, catalogue), origin))
         }
         None => Err(anyhow::anyhow!(error)),
@@ -242,9 +242,9 @@ async fn load_cached(
 
     match fetch_paths(client, account_id).await {
         Ok(paths) => {
-            let _ = wf_cache::save_blob(&file, &paths);
+            let _ = wf_data::cache::save_blob(&file, &paths);
             clear_retry_state(account_id);
-            Ok((MasterySet::new(paths, catalogue), wf_cache::Origin::Downloaded))
+            Ok((MasterySet::new(paths, catalogue), wf_data::cache::Origin::Downloaded))
         }
         Err(e) => {
             let failures = record_retry_failure(account_id);
@@ -256,8 +256,8 @@ async fn load_cached(
 
 /// `<cache_dir>/mastery-fail-<account_id>.json`'s name: a persisted
 /// consecutive-failure counter for `account_id`'s profile fetch, stamped
-/// with when it was last written (via [`wf_cache::save_blob`]'s
-/// [`wf_cache::Stamped`] wrapper) — that timestamp doubles as "when did the
+/// with when it was last written (via [`wf_data::cache::save_blob`]'s
+/// [`wf_data::cache::Stamped`] wrapper) — that timestamp doubles as "when did the
 /// most recent failure happen," which is all [`retry_cooldown_remaining`]
 /// needs.
 fn retry_file(account_id: &str) -> String {
@@ -269,7 +269,7 @@ fn retry_file(account_id: &str) -> String {
 /// either there's no recorded failure, or its cooldown has already passed —
 /// either way, safe to attempt a fetch now.
 fn retry_cooldown_remaining(account_id: &str) -> Option<std::time::Duration> {
-    let stamped = wf_cache::load_blob::<u32>(&retry_file(account_id))?;
+    let stamped = wf_data::cache::load_blob::<u32>(&retry_file(account_id))?;
     // `failures - 1` so the *first* failure gets `MASTERY_RETRY_BASE`
     // (not `2×`) — `backoff_interval` treats `0` as "no failures yet."
     let cooldown = wf_data::poll::backoff_interval(
@@ -285,8 +285,8 @@ fn retry_cooldown_remaining(account_id: &str) -> Option<std::time::Duration> {
 /// new count.
 fn record_retry_failure(account_id: &str) -> u32 {
     let file = retry_file(account_id);
-    let failures = wf_cache::load_blob::<u32>(&file).map(|s| s.value).unwrap_or(0) + 1;
-    let _ = wf_cache::save_blob(&file, &failures);
+    let failures = wf_data::cache::load_blob::<u32>(&file).map(|s| s.value).unwrap_or(0) + 1;
+    let _ = wf_data::cache::save_blob(&file, &failures);
     failures
 }
 
@@ -294,7 +294,7 @@ fn record_retry_failure(account_id: &str) -> u32 {
 /// next failure (whenever it happens) starts its backoff from scratch
 /// instead of picking up where a since-resolved outage left off.
 fn clear_retry_state(account_id: &str) {
-    if let Ok(dir) = wf_cache::cache_dir() {
+    if let Ok(dir) = wf_data::cache::cache_dir() {
         let _ = std::fs::remove_file(dir.join(retry_file(account_id)));
     }
 }
@@ -447,7 +447,7 @@ mod tests {
     }
 
     /// Unique per test (and cleaned up after) since these tests hit the real
-    /// on-disk cache dir, same isolation approach as `wf_cache`'s own tests.
+    /// on-disk cache dir, same isolation approach as `wf_data::cache`'s own tests.
     fn test_account_id(case: &str) -> String {
         format!("test-{}-{case}", std::process::id())
     }

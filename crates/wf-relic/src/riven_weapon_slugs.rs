@@ -35,13 +35,13 @@ pub async fn load_cached(
 }
 
 /// [`load_cached`], also reporting whether the map came from the local cache
-/// or a download (see [`wf_cache::load_or_fetch`]).
+/// or a download (see [`wf_data::cache::load_or_fetch`]).
 pub async fn load_cached_with_origin(
     client: &reqwest::Client,
     platform: &str,
-) -> anyhow::Result<(HashMap<String, String>, wf_cache::Origin)> {
+) -> anyhow::Result<(HashMap<String, String>, wf_data::cache::Origin)> {
     let (map, origin) =
-        wf_cache::load_or_fetch::<HashMap<String, String>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client, platform)).await?;
+        wf_data::cache::load_or_fetch::<HashMap<String, String>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client, platform)).await?;
     tracing::info!("riven market weapon slugs: {} ({} weapons)", origin.describe(), map.len());
     Ok((map, origin))
 }

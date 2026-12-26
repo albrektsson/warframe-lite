@@ -62,7 +62,7 @@ pub struct OverlayConfig {
     pub fissures: bool,
     /// Which fissures the panel shows when `fissures` is on — e.g. only Axi
     /// Capture. An empty/default filter shows every active fissure.
-    pub fissure_filter: wf_data::worldstate::FissureFilter,
+    pub fissure_filter: crate::worldstate::FissureFilter,
     /// Panel opacity, `0.0` (invisible) to `1.0` (as-drawn). Scales the whole
     /// panel's alpha so it obscures less of the game behind it.
     pub opacity: f32,
@@ -86,7 +86,7 @@ impl Default for OverlayConfig {
             margin_x: 0.05,
             margin_y: 0.05,
             fissures: true,
-            fissure_filter: wf_data::worldstate::FissureFilter::default(),
+            fissure_filter: crate::worldstate::FissureFilter::default(),
             opacity: 1.0,
             reward_pitch: None,
             reward_center_x: None,
@@ -149,7 +149,7 @@ impl Config {
     ///
     /// Writes to a sibling temp file and `rename`s it over `path` rather than
     /// writing `path` in place: a plain in-place write is visible to
-    /// concurrent readers mid-write (e.g. `wf-tray` spawning a fresh
+    /// concurrent readers mid-write (e.g. the tray spawning a fresh
     /// `wf-lite overlay` right as a settings UI saves a placement change) —
     /// `read_to_string` can catch it truncated or empty, and an empty file
     /// parses as valid, fully-defaulted TOML rather than erroring, silently

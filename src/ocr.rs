@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use wf_config::Config;
+use wf_data::config::Config;
 use wf_data::market::MarketClient;
 
 mod relic_grid_watch;
@@ -180,9 +180,9 @@ const MIN_NAME_HSPAN: f32 = 0.35;
 const RELIC_NAME_LINE_HEIGHT: f32 = 24.0 / 84.0;
 
 /// What a single frame concluded about one card — the relic and Inventory/
-/// Sell scanners share this exact shape, so both use [`wf_gridscan::ObsKind`]
+/// Sell scanners share this exact shape, so both use [`wf_ocr::gridscan::ObsKind`]
 /// directly rather than each keeping their own copy.
-use wf_gridscan::ObsKind;
+use wf_ocr::gridscan::ObsKind;
 
 use scan_session::{PartSession, RelicSession};
 
@@ -191,12 +191,12 @@ type RelicObservation = ((String, wf_relic::Refinement), ObsKind);
 
 /// Preprocessing for the relic grid: 4× upscale, light-on-dark threshold.
 fn grid_pre() -> wf_ocr::Preprocess {
-    wf_gridscan::default_grid_preprocess()
+    wf_ocr::gridscan::default_grid_preprocess()
 }
 
 /// A relic card that was read, and where; and all of those in view.
-type RelicCard = wf_gridscan::Card<(String, wf_relic::Refinement)>;
-type RelicView = wf_gridscan::CardsInView<(String, wf_relic::Refinement)>;
+type RelicCard = wf_ocr::gridscan::Card<(String, wf_relic::Refinement)>;
+type RelicView = wf_ocr::gridscan::CardsInView<(String, wf_relic::Refinement)>;
 
 /// How often to read the same cards before there's nothing more to learn: past
 /// the most frames that any count needs to agree on.
@@ -213,7 +213,7 @@ fn relic_grid_regions(grid: RelicGrid) -> wf_relic::RelicGridRegions {
 }
 
 /// OCR the relic grid in `image` and resolve each visible card to a
-/// `(relic, refinement)` observation, via [`wf_gridscan::scan_grid`] — the
+/// `(relic, refinement)` observation, via [`wf_ocr::gridscan::scan_grid`] — the
 /// screen-agnostic phase-anchored scan/OCR-confirm loop shared with the
 /// Inventory/Sell scanner (see ADR-0006). Reads *every* card — including ones
 /// flagged with the "unowned" eye icon, whose name we still need so a later
@@ -232,8 +232,8 @@ fn scan_relic_grid(
         let info = index.best_match(&base)?;
         Some((info.display.clone(), refinement))
     };
-    let ownership_signal = |image: &image::RgbaImage, eye: &wf_gridscan::Rect| card_has_eye(image, eye);
-    let cfg = wf_gridscan::GridConfig {
+    let ownership_signal = |image: &image::RgbaImage, eye: &wf_ocr::gridscan::Rect| card_has_eye(image, eye);
+    let cfg = wf_ocr::gridscan::GridConfig {
         pre: grid_pre(),
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
@@ -243,11 +243,11 @@ fn scan_relic_grid(
         resolve: &resolve,
         ownership_signal: Some(&ownership_signal),
     };
-    let slots_for_phase = |w: u32, h: u32, phase: f32| -> Vec<wf_gridscan::Slot> {
+    let slots_for_phase = |w: u32, h: u32, phase: f32| -> Vec<wf_ocr::gridscan::Slot> {
         regions.slots(w, h, phase).into_iter().map(Into::into).collect()
     };
 
-    let scan = wf_gridscan::scan_grid(image, ocr, slots_for_phase, &cfg);
+    let scan = wf_ocr::gridscan::scan_grid(image, ocr, slots_for_phase, &cfg);
     let observations = scan
         .observations
         .into_iter()
@@ -273,7 +273,7 @@ type InventoryObservation = (wf_relic::PrimePart, ObsKind);
 
 /// OCR the Inventory/Sell screen's Prime Parts grid in `image` and resolve
 /// each visible card to a [`wf_relic::PrimePart`] observation, via
-/// [`wf_gridscan::scan_grid`] — the same screen-agnostic phase-anchored
+/// [`wf_ocr::gridscan::scan_grid`] — the same screen-agnostic phase-anchored
 /// scan/OCR-confirm loop [`scan_relic_grid`] uses. No ownership-signal icon:
 /// this screen never lists a 0-owned card (see issue #37's
 /// region-calibration research, resolving #32), so `ObsKind::Unowned` is
@@ -285,7 +285,7 @@ fn scan_inventory_grid(
     quantities: &wf_relic::PartQuantities,
 ) -> Vec<InventoryObservation> {
     let resolve = |raw: &str| wf_relic::inventory_prime_part(raw, quantities);
-    let cfg = wf_gridscan::GridConfig {
+    let cfg = wf_ocr::gridscan::GridConfig {
         pre: grid_pre(),
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
@@ -295,11 +295,11 @@ fn scan_inventory_grid(
         resolve: &resolve,
         ownership_signal: None,
     };
-    let slots_for_phase = |w: u32, h: u32, phase: f32| -> Vec<wf_gridscan::Slot> {
+    let slots_for_phase = |w: u32, h: u32, phase: f32| -> Vec<wf_ocr::gridscan::Slot> {
         regions.slots(w, h, phase).into_iter().map(Into::into).collect()
     };
 
-    wf_gridscan::scan_grid(image, ocr, slots_for_phase, &cfg)
+    wf_ocr::gridscan::scan_grid(image, ocr, slots_for_phase, &cfg)
         .observations
         .into_iter()
         .map(|obs| (obs.key, obs.kind))
@@ -359,8 +359,8 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
         let info = index.best_match(&base)?;
         Some((info.display.clone(), refinement))
     };
-    let ownership_signal = |image: &image::RgbaImage, eye: &wf_gridscan::Rect| card_has_eye(image, eye);
-    let cfg = wf_gridscan::GridConfig {
+    let ownership_signal = |image: &image::RgbaImage, eye: &wf_ocr::gridscan::Rect| card_has_eye(image, eye);
+    let cfg = wf_ocr::gridscan::GridConfig {
         pre,
         max_name_coverage: MAX_NAME_COVERAGE,
         min_name_hspan: MIN_NAME_HSPAN,
@@ -370,21 +370,21 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
         resolve: &resolve,
         ownership_signal: Some(&ownership_signal),
     };
-    let slots_for_phase = |w: u32, h: u32, phase: f32| -> Vec<wf_gridscan::Slot> {
+    let slots_for_phase = |w: u32, h: u32, phase: f32| -> Vec<wf_ocr::gridscan::Slot> {
         regions.slots(w, h, phase).into_iter().map(Into::into).collect()
     };
-    let phase = wf_gridscan::best_phase(&image, slots_for_phase, &cfg);
+    let phase = wf_ocr::gridscan::best_phase(&image, slots_for_phase, &cfg);
     for (i, slot) in regions.slots(image.width(), image.height(), phase).iter().enumerate() {
         let ncc = eye_ncc(&image, &slot.eye);
-        let crop = wf_gridscan::crop_rect(&image, &slot.name);
+        let crop = wf_ocr::gridscan::crop_rect(&image, &slot.name);
         let raw = ocr.recognize(&crop, pre, wf_ocr::PageMode::Block).unwrap_or_default().replace('\n', " ");
-        let (matched, refinement) = match wf_gridscan::read_name(&crop, &ocr, &cfg) {
+        let (matched, refinement) = match wf_ocr::gridscan::read_name(&crop, &ocr, &cfg) {
             Some((code, refinement)) => (code, refinement),
             None => ("—".to_string(), wf_relic::Refinement::Intact),
         };
         let badge = slot
             .count
-            .map_or(ObsKind::Abstain, |badge| wf_gridscan::read_badge(&image, &badge, &ocr, &cfg));
+            .map_or(ObsKind::Abstain, |badge| wf_ocr::gridscan::read_badge(&image, &badge, &ocr, &cfg));
         println!(
             "  slot {i:2}: eye={ncc:+.2} {} ocr={raw:?} -> {} [{refinement:?}] {}",
             if ncc >= EYE_THRESHOLD { "UNOWNED" } else { "owned  " },
@@ -414,7 +414,7 @@ pub(crate) async fn relic_grid_file() -> Result<()> {
 /// rewards (handles 2–4 centred cards + wrapped names), and rank by plat/ducats.
 pub(crate) async fn relic_scan(config: &Config) -> Result<()> {
     println!("\n== Relic scan ==");
-    let cap = wf_capture::capture_warframe(None)?;
+    let cap = crate::capture::capture_warframe(None)?;
     println!("  captured {}x{}", cap.image.width(), cap.image.height());
 
     let client = wf_data::http_client();
@@ -486,7 +486,7 @@ pub(crate) fn ocr_file() -> Result<()> {
 pub(crate) fn ocr_test() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(2).collect();
     let region = if a.len() == 4 {
-        Some(wf_capture::Region {
+        Some(crate::capture::Region {
             x: a[0].parse().context("x")?,
             y: a[1].parse().context("y")?,
             width: a[2].parse().context("w")?,
@@ -497,7 +497,7 @@ pub(crate) fn ocr_test() -> Result<()> {
     };
 
     println!("\n== OCR test ==");
-    let cap = wf_capture::capture_warframe(region)?;
+    let cap = crate::capture::capture_warframe(region)?;
     println!("  captured {}x{}", cap.image.width(), cap.image.height());
 
     let ocr = wf_ocr::Ocr::new()?;
@@ -714,7 +714,7 @@ async fn relic_watch_loop(
     inventory_deadline: Option<InventoryDeadline>,
 ) {
     use std::time::{Duration, Instant};
-    use wf_log::Event;
+    use crate::ee_log::Event;
 
     // Also bounds how quickly a RelicInventoryOpen line arms relic_scan_loop's
     // deadline — kept short so opening the Relics screen registers almost
@@ -722,7 +722,7 @@ async fn relic_watch_loop(
     // a single in-process OCR pass rather than a CLI subprocess (ADR-0008).
     const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-    let mut tailer = wf_log::LogTailer::from_end(&ee_log);
+    let mut tailer = crate::ee_log::LogTailer::from_end(&ee_log);
     let mut watch = RewardWatch::default();
     let mut relic_grid = RelicGridWatch::default();
 
@@ -730,7 +730,7 @@ async fn relic_watch_loop(
         tokio::time::sleep(POLL_INTERVAL).await;
 
         for line in tailer.poll().unwrap_or_default() {
-            let Some(event) = wf_log::event_from_line(&line) else { continue };
+            let Some(event) = crate::ee_log::event_from_line(&line) else { continue };
             if let (Some(control), Some(scan)) = (&relic_scan, relic_grid.event(&event, Instant::now())) {
                 control.apply(scan);
             }
@@ -818,7 +818,7 @@ impl RewardScanner {
 /// however long a scan itself takes — is what actually catches more of the
 /// list quickly, since each additional sample is another chance to catch cards
 /// at a favorable scroll offset.
-/// [`wf_gridscan::ScanLoopBody`] for the Void Relics screen: on top of the
+/// [`wf_ocr::gridscan::ScanLoopBody`] for the Void Relics screen: on top of the
 /// shared deadline/idle/cadence skeleton, tracks per-session tally/identity
 /// bookkeeping and the overlay's scan-progress indicator (see ADR-0009's
 /// Seen tier for why relic tracking needs `identity_reads`/`session_seen_count`
@@ -839,7 +839,7 @@ struct RelicScanBody {
     session: RelicSession,
 }
 
-impl wf_gridscan::ScanLoopBody for RelicScanBody {
+impl wf_ocr::gridscan::ScanLoopBody for RelicScanBody {
     fn activate(&mut self) {
         self.session = RelicSession::new();
         self.last_news = std::time::Instant::now();
@@ -866,7 +866,7 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
         let view = self.view.take();
         let looked = tokio::task::spawn_blocking(move || {
             let t0 = std::time::Instant::now();
-            let cap = wf_capture::capture_warframe(None)?;
+            let cap = crate::capture::capture_warframe(None)?;
             let view = view.filter(|v| v.still_in(&cap.image));
             tracing::debug!("relic scan: captured and compared in {:?}", t0.elapsed());
             Ok::<_, anyhow::Error>((cap, view))
@@ -889,7 +889,7 @@ impl wf_gridscan::ScanLoopBody for RelicScanBody {
             }
             None => self.labels.hide(),
         }
-        if self.last_news.elapsed() > wf_gridscan::ScanCadence::default().idle {
+        if self.last_news.elapsed() > wf_ocr::gridscan::ScanCadence::default().idle {
             self.screen.lock().set_scan(None);
         }
         if view.as_ref().is_some_and(|v| v.reads() >= ENOUGH_READS) {
@@ -972,10 +972,10 @@ async fn relic_scan_loop(
         inventory,
         session: RelicSession::new(),
     };
-    wf_gridscan::run_scan_loop(control.deadline, wf_gridscan::ScanCadence::default(), body).await;
+    wf_ocr::gridscan::run_scan_loop(control.deadline, wf_ocr::gridscan::ScanCadence::default(), body).await;
 }
 
-/// [`wf_gridscan::ScanLoopBody`] for the Inventory/Sell screen's Prime Parts
+/// [`wf_ocr::gridscan::ScanLoopBody`] for the Inventory/Sell screen's Prime Parts
 /// grid.
 struct InventoryScanBody {
     ocr: Arc<wf_ocr::Ocr>,
@@ -985,7 +985,7 @@ struct InventoryScanBody {
     session: PartSession,
 }
 
-impl wf_gridscan::ScanLoopBody for InventoryScanBody {
+impl wf_ocr::gridscan::ScanLoopBody for InventoryScanBody {
     fn activate(&mut self) {
         self.session = PartSession::new();
         tracing::info!(
@@ -999,7 +999,7 @@ impl wf_gridscan::ScanLoopBody for InventoryScanBody {
             (self.ocr.clone(), self.inventory_regions.clone(), self.quantities.clone());
         let scanned = tokio::task::spawn_blocking(move || {
             let t0 = std::time::Instant::now();
-            let cap = wf_capture::capture_warframe(None)?;
+            let cap = crate::capture::capture_warframe(None)?;
             let captured = t0.elapsed();
             let found = scan_inventory_grid(&cap.image, &ocr2, &regions2, &quantities2);
             tracing::debug!(
@@ -1046,7 +1046,7 @@ async fn inventory_scan_loop(
 ) {
     let session = PartSession::new();
     let body = InventoryScanBody { ocr, quantities, inventory_regions, inventory, session };
-    wf_gridscan::run_scan_loop(inventory_deadline, wf_gridscan::ScanCadence::default(), body).await;
+    wf_ocr::gridscan::run_scan_loop(inventory_deadline, wf_ocr::gridscan::ScanCadence::default(), body).await;
 }
 
 /// OCR each candidate reward-name slot of an already-captured frame. Slots are
@@ -1072,6 +1072,6 @@ fn ocr_regions(
 
 /// Blocking: capture the Warframe window and OCR all candidate reward slots.
 fn capture_and_ocr(ocr: &wf_ocr::Ocr, regions: &wf_relic::RewardRegions) -> Result<Vec<String>> {
-    let cap = wf_capture::capture_warframe(None)?;
+    let cap = crate::capture::capture_warframe(None)?;
     Ok(ocr_regions(&cap.image, ocr, regions))
 }

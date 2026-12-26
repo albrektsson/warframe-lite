@@ -53,7 +53,7 @@ impl Mastery {
         client: &reqwest::Client,
         account: Option<String>,
         quantities: &PartQuantities,
-    ) -> (Self, Option<wf_cache::Origin>) {
+    ) -> (Self, Option<wf_data::cache::Origin>) {
         let (set, origin) = wf_relic::mastery::load(client, account.as_deref(), quantities).await;
         (Self { set: Arc::new(set), account }, origin)
     }
@@ -179,7 +179,7 @@ impl Live {
     /// set, mastery and the prices fetched so far, against the launch-time
     /// catalogues.
     pub(crate) fn compute(
-        owned: Option<&wf_cache::Stamped<wf_relic::OwnedRelics>>,
+        owned: Option<&wf_data::cache::Stamped<wf_relic::OwnedRelics>>,
         owned_parts: &OwnedParts,
         owned_rivens: &OwnedRivens,
         static_data: &StaticData,
@@ -470,7 +470,7 @@ pub(crate) struct LoadedData {
     pub(crate) index: RelicIndex,
     pub(crate) mastery: Mastery,
     pub(crate) quantities: PartQuantities,
-    pub(crate) owned: Option<wf_cache::Stamped<wf_relic::OwnedRelics>>,
+    pub(crate) owned: Option<wf_data::cache::Stamped<wf_relic::OwnedRelics>>,
     pub(crate) owned_parts: OwnedParts,
     /// Every decoded Unveiled riven from the last mem-scan (`rivens.json`),
     /// if any — see [`wf_relic::owned_rivens`].
@@ -590,7 +590,7 @@ pub(crate) async fn load_data(
             owned_parts.iter().count(),
             owned_rivens.len(),
             match wf_mem::last_scan_age() {
-                Some(age) => format!(" — last memory scan {}", wf_cache::format_age(age)),
+                Some(age) => format!(" — last memory scan {}", wf_data::cache::format_age(age)),
                 None => " — never memory-scanned".to_string(),
             }
         ),

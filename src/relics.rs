@@ -1,7 +1,7 @@
 //! The relic, reward and mastery-plan commands, and the reward rows the overlay shares with them.
 
 use anyhow::{Context, Result};
-use wf_config::Config;
+use wf_data::config::Config;
 use wf_data::{http_client, market::MarketClient, worldstate};
 
 use crate::catalogues::{load_mastery, load_quantities, load_vaulted, mastery_with};
@@ -214,11 +214,11 @@ pub(crate) async fn mastery_plan_cmd(config: &Config) -> Result<()> {
     // them as a range for the header (the file-level stamp is just when it was
     // last written).
     let age_note = match wf_relic::intact_age_range(&owned.value) {
-        Some((newest, oldest)) if newest == oldest => wf_cache::format_age(oldest),
+        Some((newest, oldest)) if newest == oldest => wf_data::cache::format_age(oldest),
         Some((newest, oldest)) => {
-            format!("{} – {}", wf_cache::format_age(newest), wf_cache::format_age(oldest))
+            format!("{} – {}", wf_data::cache::format_age(newest), wf_data::cache::format_age(oldest))
         }
-        None => wf_cache::format_age(owned.age()),
+        None => wf_data::cache::format_age(owned.age()),
     };
     println!("\n== Mastery plan (owned relics scanned {age_note}) ==");
     let client = http_client();

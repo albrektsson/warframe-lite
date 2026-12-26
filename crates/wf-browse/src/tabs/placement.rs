@@ -2,7 +2,7 @@
 //! a running overlay previewing it live.
 
 use crate::*;
-use wf_config::control::{self, Command};
+use wf_data::config::control::{self, Command};
 
 /// Below this distance from an axis's center, the drag-to-place box is
 /// locked exactly centered on that axis — see [`BrowseApp::drag_to_place`].
@@ -121,7 +121,7 @@ pub(crate) fn anchor_for(x_pin: AxisPin, y_pin: AxisPin) -> &'static str {
 /// Half the room left over once the mock box is subtracted from the mock
 /// screen on each axis — the mock-space distance at which a pinned edge's
 /// position coincides with being centered. Stored margins are *fractions* of
-/// this (see [`wf_config::OverlayConfig::margin_x`]), not raw pixels: a drag
+/// this (see [`wf_data::config::OverlayConfig::margin_x`]), not raw pixels: a drag
 /// that's N% of the way from flush-against-an-edge to centered in the mock
 /// stores exactly N%, and `wf_overlay::layer::edge_margins` re-derives the
 /// same N% against whatever real screen the overlay actually lands on — no
@@ -312,7 +312,7 @@ impl BrowseApp {
     /// still starting, control socket not bound yet".
     ///
     /// The overlay holds demo mode only as a lease (#125): while it's wanted,
-    /// `demo-on` is re-sent every [`wf_config::control::DEMO_RENEW`] and a
+    /// `demo-on` is re-sent every [`wf_data::config::control::DEMO_RENEW`] and a
     /// repaint is scheduled so this keeps running. If this app stops
     /// rendering (hidden window, crash, kill), the renewals stop and the
     /// overlay falls back to live content by itself.
@@ -324,11 +324,11 @@ impl BrowseApp {
         let want_active =
             self.tab == Tab::Home && self.home_sub_tab == HomeSubTab::Placement && focused;
         if want_active {
-            ctx.request_repaint_after(wf_config::control::DEMO_RENEW);
+            ctx.request_repaint_after(wf_data::config::control::DEMO_RENEW);
         }
         let renew_due = self
             .demo_renewed
-            .is_none_or(|t| t.elapsed() >= wf_config::control::DEMO_RENEW);
+            .is_none_or(|t| t.elapsed() >= wf_data::config::control::DEMO_RENEW);
         if want_active == self.demo_active && !(want_active && renew_due) {
             return;
         }
@@ -360,7 +360,7 @@ impl BrowseApp {
     }
 
     /// Fire-and-forget `<self> overlay`, left running after this process
-    /// exits — the same re-exec mechanism `wf-tray`'s `spawn_self`/
+    /// exits — the same re-exec mechanism the tray's `spawn_self`/
     /// `run_detached` use to auto-start the overlay, duplicated here since
     /// those are private to that crate and this is a two-line spawn.
     pub(crate) fn launch_overlay_detached(&self) {
@@ -377,7 +377,7 @@ impl BrowseApp {
 
     /// Persist `self.config` to `self.config_path`, then push its
     /// anchor/margin/opacity/fissures fields to a running `wf-lite overlay`
-    /// over the control socket (see `wf_config::control`) — live-apply and
+    /// over the control socket (see `wf_data::config::control`) — live-apply and
     /// save are the same action here (wayfinder map #82), so every commit
     /// that touches those fields does both. The push is best-effort: no
     /// overlay running just leaves a status line saying so, it doesn't fail

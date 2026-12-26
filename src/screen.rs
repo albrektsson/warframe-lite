@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use wf_config::control::{LiveOverlaySettings, DEMO_LEASE};
+use wf_data::config::control::{LiveOverlaySettings, DEMO_LEASE};
 use wf_data::worldstate::{FissureFilter, WorldState};
 use wf_overlay::{RewardRow, ScanProgress};
 
@@ -187,8 +187,8 @@ impl Screen {
     }
 
     /// An event from the game's log.
-    pub(crate) fn log_event(&mut self, event: &wf_log::Event) {
-        use wf_log::Event;
+    pub(crate) fn log_event(&mut self, event: &crate::ee_log::Event) {
+        use crate::ee_log::Event;
         let Some(session) = &mut self.session else { return };
         match event {
             Event::LoggedIn(_) => session.logged_in = true,
@@ -252,10 +252,10 @@ impl SharedScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wf_log::Event;
+    use crate::ee_log::Event;
 
     fn screen() -> Screen {
-        Screen::new(LiveOverlaySettings::from(&wf_config::OverlayConfig { fissures: true, ..Default::default() }))
+        Screen::new(LiveOverlaySettings::from(&wf_data::config::OverlayConfig { fissures: true, ..Default::default() }))
     }
 
     fn row(name: &str) -> RewardRow {

@@ -15,7 +15,7 @@ const WISHLIST_FILE: &str = "wishlist.json";
 
 /// The saved wishlist, empty if there is none yet.
 pub fn load() -> Wishlist {
-    let saved: Wishlist = wf_cache::load_blob(WISHLIST_FILE).map(|s| s.value).unwrap_or_default();
+    let saved: Wishlist = wf_data::cache::load_blob(WISHLIST_FILE).map(|s| s.value).unwrap_or_default();
     saved.iter().map(|k| current_key(k)).collect()
 }
 
@@ -29,7 +29,7 @@ fn current_key(saved: &str) -> String {
 /// `wf-browse` may write this directly (ADR-0004): a hand-curated list has no
 /// scanned ground truth to diverge from.
 pub fn save(wishlist: &Wishlist) -> anyhow::Result<()> {
-    wf_cache::save_blob(WISHLIST_FILE, wishlist)
+    wf_data::cache::save_blob(WISHLIST_FILE, wishlist)
 }
 
 /// A Prime Part's wishlist key, e.g. `PrimePart { prime: "Ember Prime",

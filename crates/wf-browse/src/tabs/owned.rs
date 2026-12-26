@@ -97,7 +97,7 @@ impl BrowseApp {
                     let age = entry
                         .count
                         .as_ref()
-                        .map(|c| wf_cache::format_age(c.age()))
+                        .map(|c| wf_data::cache::format_age(c.age()))
                         .unwrap_or_else(|| "—".to_string());
                     ui.label(age);
                     if ui.button("Clear").clicked() {

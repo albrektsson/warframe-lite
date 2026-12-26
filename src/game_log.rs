@@ -17,17 +17,17 @@ pub(crate) fn log_stats(ee_log: Option<std::path::PathBuf>) -> Result<()> {
 
     let (mut total, mut parsed) = (0usize, 0usize);
     let mut by_subsystem: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut events: Vec<wf_log::Event> = Vec::new();
+    let mut events: Vec<crate::ee_log::Event> = Vec::new();
 
     for line in text.lines() {
         if line.is_empty() {
             continue;
         }
         total += 1;
-        if let Some(parsed_line) = wf_log::parse_line(line) {
+        if let Some(parsed_line) = crate::ee_log::parse_line(line) {
             parsed += 1;
             *by_subsystem.entry(parsed_line.subsystem.to_string()).or_default() += 1;
-            if let Some(ev) = wf_log::classify(&parsed_line) {
+            if let Some(ev) = crate::ee_log::classify(&parsed_line) {
                 events.push(ev);
             }
         }
@@ -57,11 +57,11 @@ pub(crate) fn log_watch(ee_log: Option<std::path::PathBuf>) -> Result<()> {
         anyhow::bail!("no EE.log to watch");
     };
     println!("\n== Watching EE.log (Ctrl-C to stop) ==");
-    let mut tailer = wf_log::LogTailer::from_end(&path);
+    let mut tailer = crate::ee_log::LogTailer::from_end(&path);
     loop {
         let mut saw_event = false;
         for line in tailer.poll()? {
-            if let Some(ev) = wf_log::event_from_line(&line) {
+            if let Some(ev) = crate::ee_log::event_from_line(&line) {
                 saw_event = true;
                 println!("  event: {ev:?}   ⟵  {line}");
             }
@@ -87,7 +87,7 @@ pub(crate) async fn follow_game_log(ee_log: std::path::PathBuf, screen: SharedSc
 
     // Created before the read below, so a line written in between is replayed
     // rather than lost — replaying a transition lands on the same state.
-    let mut tailer = wf_log::LogTailer::from_end(&ee_log);
+    let mut tailer = crate::ee_log::LogTailer::from_end(&ee_log);
     let fresh = std::fs::metadata(&ee_log)
         .and_then(|m| m.modified())
         .ok()
@@ -108,7 +108,7 @@ pub(crate) async fn follow_game_log(ee_log: std::path::PathBuf, screen: SharedSc
 }
 
 fn replay_log(text: &str, screen: &SharedScreen) {
-    let events: Vec<_> = text.lines().filter_map(wf_log::event_from_line).collect();
+    let events: Vec<_> = text.lines().filter_map(crate::ee_log::event_from_line).collect();
     let mut screen = screen.lock();
     events.iter().for_each(|event| screen.log_event(event));
 }
@@ -126,7 +126,7 @@ mod replay_log_tests {
 4700.0 Sys [Info]: ===[ Game successfully connected to: /Lotus/Levels/Proc/TheNewWar/PartTwo/TNWDrifterCampMain/BoC8ACA.lp ]===";
 
     fn fissures_shown_after(lines: &[&str]) -> bool {
-        let overlay = wf_config::OverlayConfig { fissures: true, ..Default::default() };
+        let overlay = wf_data::config::OverlayConfig { fissures: true, ..Default::default() };
         let screen = SharedScreen::new(Screen::new((&overlay).into()));
         screen.lock().follow_log();
         replay_log(&lines.join("\n"), &screen);

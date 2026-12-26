@@ -7,7 +7,7 @@
 //! `replace_*` methods, an exact snapshot), and the player clearing entries in
 //! `wf-browse` ([`OwnedInventory::clear_relic`]/[`OwnedInventory::reset_relics`],
 //! delete-only per ADR-0010). Every write is atomic and serialized across
-//! processes by [`wf_cache::Store`].
+//! processes by [`wf_data::cache::Store`].
 //!
 //! **Absence only proves zero for what the catalogue can name.** A mem-scan
 //! lists everything the player owns, so an entry missing from it is a
@@ -18,7 +18,7 @@
 //! changes nothing instead of erasing everything.
 
 use anyhow::Result;
-use wf_cache::{Stamped, Store};
+use wf_data::cache::{Stamped, Store};
 
 use crate::prime_part::PrimePart;
 use crate::owned::{self, OwnedRelics, Refinement};

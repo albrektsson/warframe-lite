@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wf_data::market::MarketClient;
-use wf_gridscan::Card;
+use wf_ocr::gridscan::Card;
 use wf_overlay::layer::{Cover, CoverSurface};
 use wf_overlay::render::Font;
 use wf_overlay::RelicLabel;
@@ -163,7 +163,7 @@ fn cover(labels: &[RelicLabel], window: (i32, i32), scale: f32, font: &Font) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wf_gridscan::Rect;
+    use wf_ocr::gridscan::Rect;
 
     fn card(refinement: Refinement, name: Rect) -> RelicCard {
         Card { key: ("Neo N11".into(), refinement), name }

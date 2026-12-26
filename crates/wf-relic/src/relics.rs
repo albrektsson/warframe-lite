@@ -106,9 +106,9 @@ impl RelicIndex {
     }
 
     /// [`Self::load_cached`], also reporting whether the data came from the
-    /// local cache or a download (see [`wf_cache::load_or_fetch`]).
-    pub async fn load_cached_with_origin(client: &reqwest::Client) -> anyhow::Result<(Self, wf_cache::Origin)> {
-        let (data, origin) = wf_cache::load_or_fetch::<Vec<RelicInfo>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client)).await?;
+    /// local cache or a download (see [`wf_data::cache::load_or_fetch`]).
+    pub async fn load_cached_with_origin(client: &reqwest::Client) -> anyhow::Result<(Self, wf_data::cache::Origin)> {
+        let (data, origin) = wf_data::cache::load_or_fetch::<Vec<RelicInfo>, _>(CACHE_FILE, crate::CATALOGUE_TTL, || fetch(client)).await?;
         tracing::info!("relic tables: {}", origin.describe());
         Ok((Self::new(data), origin))
     }
@@ -1625,7 +1625,7 @@ mod tests {
                 crate::owned::Refinement::Radiant,
                 crate::owned::OwnedEntry {
                     seen: true,
-                    count: Some(wf_cache::Stamped { value: 1, fetched_at: 0 }),
+                    count: Some(wf_data::cache::Stamped { value: 1, fetched_at: 0 }),
                     source: crate::owned::Source::Ocr,
                 },
             )]),

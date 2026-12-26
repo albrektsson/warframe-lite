@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use wf_config::{Config, control};
-use wf_config::control::{ClaimError, Command};
+use wf_data::config::{Config, control};
+use wf_data::config::control::{ClaimError, Command};
 use wf_data::{http_client, worldstate};
 use wf_data::poll::backoff_interval;
 
@@ -229,7 +229,7 @@ fn spawn_window_tracker(
         let mut last = initial;
         loop {
             tokio::time::sleep(WINDOW_TRACK_INTERVAL).await;
-            let current = tokio::task::spawn_blocking(|| wf_capture::warframe_geometry().ok())
+            let current = tokio::task::spawn_blocking(|| crate::capture::warframe_geometry().ok())
                 .await
                 .ok()
                 .flatten();
@@ -246,7 +246,7 @@ fn spawn_window_tracker(
     });
 }
 
-fn placement_of(s: &wf_config::control::LiveOverlaySettings) -> wf_overlay::layer::Placement {
+fn placement_of(s: &wf_data::config::control::LiveOverlaySettings) -> wf_overlay::layer::Placement {
     wf_overlay::layer::Placement::parse(&s.anchor, s.margin_x, s.margin_y)
 }
 
@@ -325,7 +325,7 @@ fn spawn_control_listener(
                     // recomputed against it then land far from where
                     // the same anchor/margin values would land against
                     // the game's actual current window.
-                    let window = wf_capture::warframe_geometry().ok();
+                    let window = crate::capture::warframe_geometry().ok();
                     let _ = placement_tx.send((placement, window));
                     tracing::info!("applied live overlay settings: {p:?}");
                     screen.lock().apply_settings(p);
@@ -410,7 +410,7 @@ pub(crate) fn overlay_control(cmd: &str) -> Result<()> {
 async fn wait_for_window(timeout: Duration) -> Option<(i32, i32, u32, u32)> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Ok(rect) = wf_capture::warframe_geometry() {
+        if let Ok(rect) = crate::capture::warframe_geometry() {
             return Some(rect);
         }
         if tokio::time::Instant::now() >= deadline {

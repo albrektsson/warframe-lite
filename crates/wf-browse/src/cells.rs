@@ -49,12 +49,12 @@ pub(crate) fn rarity_pip(ui: &mut egui::Ui, rarity: &str) {
 pub(crate) fn owned_age_label(ui: &mut egui::Ui, range: Option<(Duration, Duration)>) {
     if let Some((newest, oldest)) = range {
         let text = if newest == oldest {
-            format!("owned relics scanned {}", wf_cache::format_age(oldest))
+            format!("owned relics scanned {}", wf_data::cache::format_age(oldest))
         } else {
             format!(
                 "owned relics scanned {} – {}",
-                wf_cache::format_age(newest),
-                wf_cache::format_age(oldest)
+                wf_data::cache::format_age(newest),
+                wf_data::cache::format_age(oldest)
             )
         };
         ui.label(text);
@@ -67,7 +67,7 @@ pub(crate) fn owned_age_label(ui: &mut egui::Ui, range: Option<(Duration, Durati
 pub(crate) fn age_cell(ages: &HashMap<String, Duration>, display: &str) -> egui::RichText {
     match ages.get(display) {
         Some(age) => {
-            let text = egui::RichText::new(wf_cache::format_age(*age)).small();
+            let text = egui::RichText::new(wf_data::cache::format_age(*age)).small();
             if *age >= wf_relic::STALE_AFTER {
                 text.color(STALE_COLOR)
             } else {
@@ -82,7 +82,7 @@ pub(crate) fn age_cell(ages: &HashMap<String, Duration>, display: &str) -> egui:
 /// breakdown; empty when the relic is fresh or unscanned.
 pub(crate) fn stale_marker(ages: &HashMap<String, Duration>, display: &str) -> String {
     match ages.get(display) {
-        Some(age) if *age >= wf_relic::STALE_AFTER => format!(" ⚠{}", wf_cache::format_age(*age)),
+        Some(age) if *age >= wf_relic::STALE_AFTER => format!(" ⚠{}", wf_data::cache::format_age(*age)),
         _ => String::new(),
     }
 }

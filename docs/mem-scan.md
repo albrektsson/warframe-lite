@@ -31,10 +31,10 @@ click or invocation, no separate confirmation prompt):
 - `wf-lite mem-scan` on the command line.
 - `wf-lite browse`'s **Home** tab has a **Scan Memory** button that runs the
   scan in-process and shows the same permission guidance on failure.
-- `wf-tray`'s right-click menu has a matching **Scan Memory** item, which
+- The tray icon's right-click menu has a matching **Scan Memory** item, which
   instead re-execs `wf-lite mem-scan` as a child process (the tray
   supervises every GUI/scan action as a separate process for crash
-  isolation — see `wf-tray`'s own module docs) and folds the outcome into
+  isolation — see `src/tray.rs`) and folds the outcome into
   its tooltip and status line.
 
 ## Consent

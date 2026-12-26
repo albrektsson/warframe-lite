@@ -214,7 +214,7 @@ pub(crate) fn end_section_step(progress: &Progress, report: &wf_mem::SectionRepo
     }
     match &report.outcome {
         Err(_) => progress.fail(step, detail),
-        Ok(saved) if saved.kept > 0 || matches!(origin, Some(wf_cache::Origin::StaleCache { .. })) => {
+        Ok(saved) if saved.kept > 0 || matches!(origin, Some(wf_data::cache::Origin::StaleCache { .. })) => {
             progress.warn(step, detail)
         }
         Ok(_) => progress.done(step, detail),
@@ -227,7 +227,7 @@ pub(crate) fn log_heading(log: &StepLog) -> String {
         (Some(took), Some(ago)) => format!(
             "{} — finished {}, took {}",
             log.title,
-            wf_cache::format_age(ago),
+            wf_data::cache::format_age(ago),
             progress::format_took(took)
         ),
         _ => format!("{} — running", log.title),
@@ -384,7 +384,7 @@ impl BrowseApp {
                     .weak(),
                 );
                 if let Some(age) = wf_mem::last_scan_age() {
-                    ui.label(format!("Last scan: {}", wf_cache::format_age(age)));
+                    ui.label(format!("Last scan: {}", wf_data::cache::format_age(age)));
                 }
             }
         }

@@ -47,7 +47,7 @@ use tabs::{
     ducats::*, farm::*, home::*, mastery::*, owned::*, relic_plan::*, relic_value::*, rivens::*, sell::*,
 };
 use theme::*;
-use wf_config::Config;
+use wf_data::config::Config;
 use wf_relic::{
     DecodedRiven, DucatPick, EquipmentCategory, EvRefinement, FarmPick, ItemIndex, MasteryEntry,
     MasterySet, OwnedInventory, OwnedParts, OwnedRivens, PartMarketInfo, PartQuantities, PrimePart, PrimePlan, RelicIndex,
@@ -59,7 +59,7 @@ use wf_relic::{
 /// [`POLL_INTERVAL`] for the next scheduled repaint.
 const LOADING_REPAINT: Duration = Duration::from_millis(200);
 
-/// The warframe-lite mark, same bundled PNG as `wf-tray`'s tray icon, decoded
+/// The warframe-lite mark, same bundled PNG as the tray icon, decoded
 /// into egui's plain-RGBA `IconData` (unlike ksni's tray pixmap, no ARGB
 /// byte-order swap needed).
 fn app_icon() -> egui::IconData {
@@ -406,9 +406,9 @@ struct BrowseApp {
     /// preview into showing curated content on a running overlay.
     demo_active: bool,
     /// When the last `demo-on` landed — demo mode is a lease the overlay drops
-    /// after [`wf_config::control::DEMO_LEASE`] without a refresh (#125), so
+    /// after [`wf_data::config::control::DEMO_LEASE`] without a refresh (#125), so
     /// [`Self::sync_demo_mode`] re-sends it every
-    /// [`wf_config::control::DEMO_RENEW`] while the preview is wanted.
+    /// [`wf_data::config::control::DEMO_RENEW`] while the preview is wanted.
     demo_renewed: Option<std::time::Instant>,
     /// Set once we've fired an auto-launch attempt for the current "trying
     /// to reach demo mode" stretch, so a still-starting overlay's control
@@ -669,7 +669,7 @@ impl eframe::App for BrowseApp {
     /// forever, with nothing left running that could ever send `demo-off`.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.demo_active {
-            let _ = wf_config::control::send(&wf_config::control::Command::DemoOff);
+            let _ = wf_data::config::control::send(&wf_data::config::control::Command::DemoOff);
         }
     }
 }
@@ -714,7 +714,7 @@ mod tests {
         };
         let item_index = ItemIndex::new(Vec::new());
         let live = Live::compute(
-            Some(&wf_cache::Stamped { fetched_at: wf_cache::now_unix(), value: owned }),
+            Some(&wf_data::cache::Stamped { fetched_at: wf_data::cache::now_unix(), value: owned }),
             &OwnedParts::new(parts, true),
             &vec![riven],
             &StaticData { index: &index, mastery: &mastery.set, quantities: &quantities, item_index: &item_index },

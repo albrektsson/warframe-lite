@@ -15,10 +15,10 @@
 //! centred on the capture's actual screen centre rather than a width-scaled
 //! position.
 
-/// A rectangle in screen/window pixels. Re-exported from `wf-gridscan`, which
+/// A rectangle in screen/window pixels. Re-exported from `wf_ocr::gridscan`, which
 /// now owns the grid/slot/frame concepts shared with the Inventory/Sell
-/// screen scanner (see `wf-gridscan`'s crate docs).
-pub use wf_gridscan::Rect;
+/// screen scanner (see [`wf_ocr::gridscan`]'s docs).
+pub use wf_ocr::gridscan::Rect;
 
 /// Centred-layout parameters at a reference resolution.
 #[derive(Debug, Clone)]
@@ -94,9 +94,9 @@ pub struct RelicSlot {
     pub eye: Rect,
 }
 
-impl From<RelicSlot> for wf_gridscan::Slot {
+impl From<RelicSlot> for wf_ocr::gridscan::Slot {
     fn from(s: RelicSlot) -> Self {
-        wf_gridscan::Slot { name: s.name, badge: s.count, ownership: Some(s.eye) }
+        wf_ocr::gridscan::Slot { name: s.name, badge: s.count, ownership: Some(s.eye) }
     }
 }
 
@@ -240,9 +240,9 @@ pub struct InventorySlot {
     pub count: Rect,
 }
 
-impl From<InventorySlot> for wf_gridscan::Slot {
+impl From<InventorySlot> for wf_ocr::gridscan::Slot {
     fn from(s: InventorySlot) -> Self {
-        wf_gridscan::Slot { name: s.name, badge: Some(s.count), ownership: None }
+        wf_ocr::gridscan::Slot { name: s.name, badge: Some(s.count), ownership: None }
     }
 }
 

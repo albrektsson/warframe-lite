@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn set_wishlisted_round_trips_through_wf_cache_disk() {
         // Point XDG_CACHE_HOME at a throwaway temp dir for this test only, so
-        // `wf_cache::cache_dir()` never touches the real
+        // `wf_data::cache::cache_dir()` never touches the real
         // `~/.cache/warframe-lite/wishlist.json` a running `wf-browse` (or
         // this very test suite, run again later) might depend on.
         let dir = std::env::temp_dir().join(format!("wf-browse-wishlist-test-{}", std::process::id()));

@@ -12,17 +12,11 @@ repository = "https://github.com/spirotris/warframe-lite"
 
 [workspace.dependencies]
 # Internal crates
-wf-config = { path = "crates/wf-config" }
 wf-data = { path = "crates/wf-data" }
-wf-log = { path = "crates/wf-log" }
-wf-capture = { path = "crates/wf-capture" }
 wf-overlay = { path = "crates/wf-overlay" }
 wf-ocr = { path = "crates/wf-ocr" }
-wf-gridscan = { path = "crates/wf-gridscan" }
 wf-relic = { path = "crates/wf-relic" }
-wf-cache = { path = "crates/wf-cache" }
 wf-mem = { path = "crates/wf-mem" }
-wf-tray = { path = "crates/wf-tray" }
 wf-browse = { path = "crates/wf-browse" }
 
 # Shared third-party
@@ -54,24 +48,26 @@ name = "wf-lite"
 path = "src/main.rs"
 
 [dependencies]
-wf-config.workspace = true
 wf-data.workspace = true
-wf-log.workspace = true
-wf-capture.workspace = true
 wf-overlay.workspace = true
 wf-ocr.workspace = true
-wf-gridscan.workspace = true
 wf-relic.workspace = true
-wf-cache.workspace = true
 wf-mem.workspace = true
-wf-tray.workspace = true
 wf-browse.workspace = true
 reqwest.workspace = true
 anyhow.workspace = true
-tokio.workspace = true
+# "signal": the tray stops its overlay when it is terminated.
+tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 image.workspace = true
+# X11 window capture.
+x11rb = "0.14"
+# The tray's StatusNotifierItem, over DBus in pure Rust, so without a system
+# libdbus.
+ksni = "0.4"
+# PR_SET_PDEATHSIG, so that the overlay dies with the tray.
+libc.workspace = true
 time.workspace = true
 
 [dev-dependencies]

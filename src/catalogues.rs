@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use wf_config::Config;
+use wf_data::config::Config;
 
 /// Load the Prime Part catalogue (cached), empty if unavailable.
 pub(crate) async fn load_quantities(client: &reqwest::Client) -> wf_relic::PartQuantities {

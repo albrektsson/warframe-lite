@@ -31,7 +31,7 @@ Neo B7 10, Neo C6 10, Neo N15 10, Neo S17 10, Neo A11 9, Neo A16 9, Neo B6 9";
 /// The scanner reads the relic catalogue from the disk cache; without it the
 /// command would need the network, which a CI box doesn't have.
 fn catalogue_cached() -> bool {
-    wf_cache::cache_dir().map(|d| d.join(wf_relic::relics::CACHE_FILE).exists()).unwrap_or(false)
+    wf_data::cache::cache_dir().map(|d| d.join(wf_relic::relics::CACHE_FILE).exists()).unwrap_or(false)
 }
 
 fn fixture(name: &str) -> PathBuf {

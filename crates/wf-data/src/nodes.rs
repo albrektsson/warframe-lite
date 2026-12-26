@@ -22,7 +22,7 @@ pub(crate) struct NodeNames(HashMap<String, String>);
 
 impl NodeNames {
     pub(crate) async fn load(client: &reqwest::Client) -> anyhow::Result<Self> {
-        let (names, _) = wf_cache::load_or_fetch(CACHE_FILE, CACHE_TTL, || download(client)).await?;
+        let (names, _) = crate::cache::load_or_fetch(CACHE_FILE, CACHE_TTL, || download(client)).await?;
         Ok(Self(names))
     }
 

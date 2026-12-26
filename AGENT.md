@@ -8,28 +8,28 @@ refused, not implemented.
 
 ## Architecture (crate breadth)
 
-A single Cargo workspace of focused crates:
+One program, `wf-lite`, built from a few crates (see ADR-0021 and ADR-0022):
 
-- **wf-config** — TOML config + Steam-Proton `EE.log` auto-detection.
-- **wf-data** — external read-only APIs: live Void Fissures (`warframestat.us`;
-  general world state is out of scope, see ADR-0007), market prices + item
-  catalogue (`warframe.market` v2).
-- **wf-log** — `EE.log` line parser, rotation-aware tailer, and event classifier
-  (relic crack / reward-screen markers).
-- **wf-capture** — pure-Rust X11 capture (`x11rb`) of the Warframe Xwayland
-  window, plus its geometry (for monitor placement).
+- **warframe-lite** (`src/`) — subcommands and everything that ties the rest
+  together: the overlay's event loop, the relic scans, the tray icon (`tray`),
+  X11 capture of the game window (`capture`), and the `EE.log` parser and
+  tailer (`ee_log`).
+- **wf-data** — read-only external APIs (live Void Fissures from DE's world
+  state, warframe.market prices and item catalogue), the disk `cache`, and the
+  TOML `config` with `EE.log` auto-detection.
 - **wf-ocr** — in-process `libtesseract`/`leptonica` OCR (via `leptess`, behind a
-  small engine pool — see ADR-0008) with Warframe-tuned preprocessing.
-- **wf-relic** — fuzzy matching of OCR'd reward names to the catalogue, plat
-  ranking, the centred variable-count slot layout, and mastery via DE's public
-  profile API.
-- **wf-cache** — disk-backed caches (item catalogue + stale-serving prices).
+  small engine pool — see ADR-0008) with Warframe-tuned preprocessing, and the
+  card-grid scanner built on it (`gridscan`).
+- **wf-relic** — the relic logic: matching OCR'd names to the catalogue, prices,
+  mastery via DE's public profile API, what the player owns, and which relics to
+  run or sell.
+- **wf-mem** — Scan Memory: the only code that reads the game's memory.
+- **wf-browse** — the main window (`eframe`/`egui`).
 - **wf-overlay** — a dependency-light canvas/renderer and the `wlr-layer-shell`
   display.
-- **wf-tray** — an optional system-tray companion (`ksni`, pure-Rust DBus
-  StatusNotifierItem) that waits for the game and supervises the
-  overlay, with a menu for the app's modes.
-- **warframe-lite** (root bin `wf-lite`) — orchestration + subcommands.
+
+A new crate needs a reason a module doesn't cover, like a heavy dependency to
+isolate or logic to test without the rest.
 
 ## Implementation mechanics
 
