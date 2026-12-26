@@ -59,8 +59,9 @@ struct MissingPart {
     short: u32,
     /// Lowest price for one, by the last one known if there's no fresh one.
     price: Lazy<u32>,
-    /// Owned relics that drop it, with their copies (0 if only Seen).
-    owned_relics: Vec<(String, u32)>,
+    /// Owned relics that drop it, with their copies (0 if only Seen) and
+    /// whether it is their rare drop.
+    owned_relics: Vec<(String, u32, bool)>,
     /// Relics that drop it but aren't owned.
     other_relics: Vec<String>,
 }
@@ -197,11 +198,15 @@ fn missing_part(l: &Loaded, gap: &wf_relic::BomGap, prices: &LazyPrices) -> Miss
     let mut other_relics = Vec::new();
     for relic in gap.relics.iter().map(|r| &r.relic_display) {
         match l.live.owned_copies(relic) {
-            Some(copies) => owned_relics.push((relic.clone(), copies)),
+            Some(copies) => {
+                let info = l.index.all().iter().find(|r| r.display == *relic);
+                let rare = info.is_some_and(|info| wf_relic::is_rare_drop(info, &gap.part));
+                owned_relics.push((relic.clone(), copies, rare));
+            }
             None => other_relics.push(relic.clone()),
         }
     }
-    owned_relics.sort_by_key(|(_, copies)| Reverse(*copies));
+    owned_relics.sort_by_key(|(_, copies, rare)| (*rare, Reverse(*copies)));
     let short = gap.build_quantity.unwrap_or(1).saturating_sub(gap.owned.unwrap_or(0)).max(1);
     MissingPart { part: gap.part.clone(), short, price, owned_relics, other_relics }
 }
@@ -214,9 +219,9 @@ fn source(missing: &MissingPart) -> String {
         if more > 0 { format!("{shown} and {more} more") } else { shown }
     };
     if !missing.owned_relics.is_empty() {
-        let relics = missing.owned_relics.iter().map(|(relic, copies)| match copies {
-            0 => relic.clone(),
-            n => format!("{relic} ×{n}"),
+        let relics = missing.owned_relics.iter().map(|(relic, copies, rare)| {
+            let copies = if *copies > 0 { format!(" ×{copies}") } else { String::new() };
+            format!("{relic}{copies}{}", if *rare { " (rare drop)" } else { "" })
         });
         format!("Run {}", listed(relics.collect()))
     } else if !missing.other_relics.is_empty() {

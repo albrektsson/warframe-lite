@@ -734,7 +734,7 @@ mod tests {
             ("Volt Prime".to_string(), "Systems".to_string(), 1),
         ]);
         let mut owned = wf_relic::OwnedRelics::new();
-        wf_relic::apply_confirmed_count(&mut owned, "Axi A1", wf_relic::Refinement::Intact, 3, wf_relic::Source::MemScan);
+        wf_relic::apply_confirmed_count(&mut owned, "Axi A1", wf_relic::Refinement::Intact, 5, wf_relic::Source::MemScan);
         let mut parts = wf_relic::OwnedPrimeParts::new();
         let ash = PrimePart { prime: "Ash Prime".to_string(), part: "Systems".to_string() };
         wf_relic::owned_parts::apply_count(&mut parts, &ash, 2, wf_relic::Source::MemScan);

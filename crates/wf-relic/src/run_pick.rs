@@ -15,6 +15,10 @@ pub const SAVE_FOR_SQUAD_PLAT: u32 = 40;
 /// dropping a part for one; below it, any needed part counts.
 pub const MIN_PINNED_CHANCE: f32 = 0.10;
 
+/// Copies to keep of a relic whose rare drop is needed: a Radiant share drops it
+/// 34% of the time, so about three runs' worth.
+pub const COPIES_FOR_SQUAD: u32 = 3;
+
 /// Players, and so reward rolls to choose from, in a Radiant share.
 const SQUAD_SIZE: i32 = 4;
 
@@ -102,8 +106,11 @@ fn ranked(
             continue;
         }
         let Some(entries) = owned.get(&relic.display) else { continue };
-        let needed: Vec<&RelicReward> = needed_rewards(relic, ctx)
-            .into_iter()
+        let copies: u32 = entries.values().filter_map(|e| e.count.as_ref().map(|c| c.value)).sum();
+        let all_needed = needed_rewards(relic, ctx);
+        let needed: Vec<&RelicReward> = all_needed
+            .iter()
+            .copied()
             .filter(|r| !for_pinned || wish.pinned.contains(&prime_part(&r.item_name).prime))
             .collect();
         for (refinement, count, refine_first) in ways_to_run(entries, wish.squad) {
@@ -121,24 +128,33 @@ fn ranked(
                 needed_chance: chance_of_any(relic, &needed, refinement, rolls),
                 plat: best_of(relic, prices, refinement, rolls),
                 save_for_squad: wish.squad == Squad::Random
-                    && (is_worth_saving(relic, prices, &needed, refinement)
-                        || (count == Some(1) && has_pinned_rare(relic, ctx, wish.pinned))),
+                    && is_worth_saving(relic, prices, &all_needed, refinement, copies),
             });
         }
     }
     picks.sort_by(|a, b| {
         let by_chance = b.needed_chance.total_cmp(&a.needed_chance);
+        // Among strangers a run costs a copy, so of similar chances the relic
+        // there are more of comes first.
+        let by_copies = match wish.squad {
+            Squad::Random => tenths(b.needed_chance).cmp(&tenths(a.needed_chance)).then(b.count.cmp(&a.count)),
+            Squad::RadiantShare => Ordering::Equal,
+        };
         let by_plat = cmp_plat(b.plat, a.plat);
         a.save_for_squad
             .cmp(&b.save_for_squad)
             .then(match wish.goal {
-                Goal::Mastery => by_chance.then(by_plat),
+                Goal::Mastery => by_copies.then(by_chance).then(by_plat),
                 Goal::Platinum => by_plat.then(by_chance),
             })
             .then_with(|| a.display.cmp(&b.display))
             .then_with(|| (a.refinement as u8).cmp(&(b.refinement as u8)))
     });
     picks
+}
+
+fn tenths(chance: f32) -> i32 {
+    (chance * 10.0).round() as i32
 }
 
 /// Unknown sorts below every known value.
@@ -174,6 +190,11 @@ fn ways_to_run(entries: &HashMap<Refinement, OwnedEntry>, squad: Squad) -> Vec<(
 /// is unknown.
 pub fn needed_parts(relic: &RelicInfo, ctx: &RelicContext) -> Vec<PrimePart> {
     needed_rewards(relic, ctx).into_iter().map(|r| prime_part(&r.item_name)).collect()
+}
+
+/// Whether `part` is `relic`'s rare drop.
+pub fn is_rare_drop(relic: &RelicInfo, part: &PrimePart) -> bool {
+    relic.rewards.iter().any(|r| is_rare(r) && prime_part(&r.item_name) == *part)
 }
 
 /// Whether `relic`'s rare drop is known to be worth waiting for a squad.
@@ -260,24 +281,19 @@ fn best_of(
     Some(value)
 }
 
-/// Whether `relic`'s rare drop is still needed for a pinned Prime, which makes
-/// the last copy too good to run among strangers.
-fn has_pinned_rare(relic: &RelicInfo, ctx: &RelicContext, pinned: &HashSet<String>) -> bool {
-    needed_rewards(relic, ctx)
-        .into_iter()
-        .any(|r| is_rare(r) && pinned.contains(&prime_part(&r.item_name).prime))
-}
-
 /// Whether running this copy among strangers wastes it: its rare drop is
-/// valuable, or it is already Radiant and its rare drop is needed.
+/// valuable, or it is needed and this copy is Radiant already or one of the last
+/// `copies`.
 fn is_worth_saving(
     relic: &RelicInfo,
     prices: &HashMap<String, Option<u32>>,
     needed: &[&RelicReward],
     refinement: Refinement,
+    copies: u32,
 ) -> bool {
+    let scarce = (1..=COPIES_FOR_SQUAD).contains(&copies);
     has_valuable_rare(relic, prices)
-        || (refinement == Refinement::Radiant && needed.iter().any(|r| is_rare(r)))
+        || ((refinement == Refinement::Radiant || scarce) && needed.iter().any(|r| is_rare(r)))
 }
 
 #[cfg(test)]
@@ -424,8 +440,7 @@ mod tests {
     #[test]
     fn a_relic_with_a_valuable_rare_is_saved_for_a_squad() {
         let picks = World::new().neo(Goal::Platinum, Squad::Random);
-        let last = picks.last().unwrap();
-        assert_eq!((last.display.as_str(), last.save_for_squad), ("Neo V8", true));
+        assert!(picks.iter().find(|p| p.display == "Neo V8").unwrap().save_for_squad);
         assert!(!picks[0].save_for_squad);
         assert!(World::new().neo(Goal::Platinum, Squad::RadiantShare).iter().all(|p| !p.save_for_squad));
     }
@@ -465,17 +480,30 @@ mod tests {
     }
 
     #[test]
-    fn a_last_copy_with_a_pinned_rare_is_saved_for_a_squad() {
-        for (copies, pin, saved) in [(1, true, true), (2, true, false), (1, false, false)] {
+    fn the_last_copies_of_a_relic_with_a_needed_rare_are_saved_for_a_squad() {
+        for (copies, saved) in [(1, true), (COPIES_FOR_SQUAD, true), (COPIES_FOR_SQUAD + 1, false)] {
             let mut world = World::new();
             world.owned = OwnedRelics::default();
             world.own("Neo R1", Refinement::Intact, copies);
-            if pin {
-                world.pinned.insert("Nova Prime".into());
-            }
-            let picks = world.neo(Goal::Mastery, Squad::Random);
-            assert_eq!(picks[0].save_for_squad, saved, "{copies} copies, pinned: {pin}");
+            assert_eq!(world.neo(Goal::Mastery, Squad::Random)[0].save_for_squad, saved, "{copies} copies");
         }
+    }
+
+    #[test]
+    fn of_similar_chances_the_relic_with_more_copies_comes_first() {
+        let mut world = World::new();
+        world.index = RelicIndex::new(vec![
+            relic("Neo A1", [FILLER, FILLER, FILLER, "Rhino Prime Neuroptics Blueprint", FILLER, "Nova Prime Systems Blueprint"]),
+            relic("Neo B2", [FILLER, FILLER, FILLER, "Rhino Prime Neuroptics Blueprint", FILLER, FILLER]),
+            relic("Neo C3", ["Rhino Prime Neuroptics Blueprint", FILLER, FILLER, FILLER, FILLER, FILLER]),
+        ]);
+        world.owned = OwnedRelics::default();
+        for (code, copies) in [("Neo A1", 4), ("Neo B2", 9), ("Neo C3", 1)] {
+            world.own(code, Refinement::Intact, copies);
+        }
+        let picks = world.neo(Goal::Mastery, Squad::Random);
+        let order: Vec<&str> = picks.iter().map(|p| p.display.as_str()).collect();
+        assert_eq!(order, ["Neo C3", "Neo B2", "Neo A1"], "25%, then 11% with nine copies, then 13% with four");
     }
 
     #[test]

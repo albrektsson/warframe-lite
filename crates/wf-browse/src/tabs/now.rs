@@ -83,8 +83,10 @@ struct FinishRow {
 #[derive(Debug, PartialEq)]
 struct Missing {
     part: PrimePart,
-    /// An owned relic that drops it.
+    /// The owned relic most likely to drop it.
     relic: Option<String>,
+    /// It is that relic's rare drop, so a job for a squad.
+    rare: bool,
 }
 
 /// Something to sell: a relic with nothing the player needs, or a mastered
@@ -189,6 +191,24 @@ impl<'a> Now<'a> {
         wf_relic::run_picks(self.owned(), &self.reward_prices, &self.ctx(), wish)
     }
 
+    /// `part`, with the owned relic to get it from: one where it isn't the rare
+    /// drop if possible, and then the one with the most copies.
+    fn missing(&self, part: &PrimePart) -> Missing {
+        let best = self
+            .l
+            .index
+            .all()
+            .iter()
+            .filter(|r| r.rewards.iter().any(|reward| wf_relic::prime_part(&reward.item_name) == *part))
+            .filter_map(|r| Some((!wf_relic::is_rare_drop(r, part), self.l.live.owned_copies(&r.display)?, r)))
+            .max_by_key(|(common, copies, _)| (*common, *copies));
+        Missing {
+            part: part.clone(),
+            relic: best.map(|(.., relic)| relic.display.clone()),
+            rare: best.is_some_and(|(common, ..)| !common),
+        }
+    }
+
     fn finish(&self, wanted: &mut Wanted) -> Vec<FinishRow> {
         if !self.l.mastery.set.is_known() {
             return Vec::new();
@@ -204,15 +224,7 @@ impl<'a> Now<'a> {
                 missing: plan
                     .gaps
                     .iter()
-                    .map(|gap| Missing {
-                        part: gap.part.clone(),
-                        relic: gap
-                            .relics
-                            .iter()
-                            .map(|r| &r.relic_display)
-                            .find(|relic| self.l.live.owned_copies(relic).is_some())
-                            .cloned(),
-                    })
+                    .map(|gap| self.missing(&gap.part))
                     .collect(),
             })
             .collect();
@@ -440,12 +452,13 @@ pub(crate) fn names_it(words: &[String], name: &str) -> bool {
     words.iter().all(|word| name.split_whitespace().any(|part| part.starts_with(word.as_str())))
 }
 
-/// "A" or "A or B", or how many when naming them all says less.
+/// "Rhino Chassis, Nova Systems or Ash Blueprint": which parts, leaving out the
+/// "Prime" they all share.
 fn any_of(parts: &[PrimePart]) -> String {
-    match parts {
-        [one] => one.to_string(),
-        [one, other] => format!("{one} or {other}"),
-        many => format!("{} parts", many.len()),
+    let names: Vec<String> = parts.iter().map(|part| part.to_string().replace(" Prime ", " ")).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
     }
 }
 
@@ -464,17 +477,18 @@ fn run_name(pick: &RunPick) -> String {
 /// Why `pick` is the one to run.
 fn reason(pick: &RunPick, goal: Goal) -> String {
     let why = if goal == Goal::Mastery && pick.needed_chance > 0.0 {
-        let chance = percent(pick.needed_chance);
-        match (pick.needed.len(), pick.for_pinned) {
-            (3.., false) => format!("{chance} chance of a part you still need: it drops {}.", pick.needed.len()),
-            (_, false) => format!("{chance} chance of {}, which you still need.", any_of(&pick.needed)),
-            (_, true) => format!("{chance} chance of {}, for a Prime you pinned.", any_of(&pick.needed)),
+        let (chance, parts) = (percent(pick.needed_chance), any_of(&pick.needed));
+        if pick.for_pinned {
+            format!("{chance} chance of {parts}, for a Prime you pinned.")
+        } else {
+            format!("{chance} chance of a part you need: {parts}.")
         }
     } else {
         format!("Worth {} per run on average.", average(pick.plat))
     };
     let have = match pick.count {
-        Some(n) => format!(" You have {n}."),
+        Some(1) => " You own 1 copy of this relic.".to_string(),
+        Some(n) => format!(" You own {n} copies of this relic."),
         None => String::new(),
     };
     let refine = if pick.refine_first { " None are Radiant yet: refine one first (100 traces)." } else { "" };
@@ -577,8 +591,7 @@ impl NowView {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     let worth = if self.goal == Goal::Mastery && pick.needed_chance > 0.0 {
-                        let what = if pick.needed.len() > 2 { "a part you need".to_string() } else { any_of(&pick.needed) };
-                        format!("{} for {what}", percent(pick.needed_chance))
+                        format!("{} for {}", percent(pick.needed_chance), any_of(&pick.needed))
                     } else {
                         format!("{} per run", average(pick.plat))
                     };
@@ -697,8 +710,9 @@ impl BrowseApp {
                     if row.missing.is_empty() {
                         ui.label("You have every part. Build it.");
                     }
-                    for Missing { part, relic } in &row.missing {
+                    for Missing { part, relic, rare } in &row.missing {
                         match relic {
+                            Some(relic) if *rare => ui.label(format!("{}: {relic} in a Radiant squad", part.part)),
                             Some(relic) => ui.label(format!("{}: run {relic}", part.part)),
                             None => {
                                 let price = self.part_prices.get(&wf_relic::reward_label(part));
@@ -866,7 +880,7 @@ pub(crate) mod tests {
         assert_eq!(run_name(&best), "Neo R1 Intact");
         assert_eq!(
             reason(&best, Goal::Mastery),
-            "11% chance of Rhino Prime Neuroptics, which you still need. You have 5."
+            "11% chance of a part you need: Rhino Neuroptics. You own 5 copies of this relic."
         );
         let fissure = rows.fissure.unwrap();
         assert!(fissure.starts_with("Neo fissure: Capture, Somewhere, "), "{fissure}");
@@ -895,7 +909,7 @@ pub(crate) mod tests {
     fn finish_lists_the_closest_prime_first_and_how_to_get_what_is_missing() {
         let (rows, _) = rows_of(&NowView::default(), &known());
         assert_eq!(rows.finish.iter().map(|r| r.prime.as_str()).collect::<Vec<_>>(), ["Rhino Prime", "Nova Prime"]);
-        let missing = Missing { part: part("Rhino Prime Neuroptics"), relic: Some("Neo R1".to_string()) };
+        let missing = Missing { part: part("Rhino Prime Neuroptics"), relic: Some("Neo R1".to_string()), rare: false };
         assert_eq!(rows.finish[0].missing, [missing]);
         assert!(rows.finish[1].missing.iter().all(|m| m.relic.is_none()));
     }
@@ -960,18 +974,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_reason_counts_parts_rather_than_listing_many() {
+    fn a_reason_names_every_needed_part() {
         let mut pick = rows_of(&NowView::default(), &known()).0.best.unwrap();
         pick.needed = ["Rhino", "Nova", "Loki"].map(|prime| part(&format!("{prime} Prime Systems"))).into();
         assert_eq!(
             reason(&pick, Goal::Mastery),
-            "11% chance of a part you still need: it drops 3. You have 5."
+            "11% chance of a part you need: Rhino Systems, Nova Systems or Loki Systems. You own 5 copies of this relic."
         );
         pick.needed.truncate(1);
         pick.for_pinned = true;
         assert_eq!(
             reason(&pick, Goal::Mastery),
-            "11% chance of Rhino Prime Systems, for a Prime you pinned. You have 5."
+            "11% chance of Rhino Systems, for a Prime you pinned. You own 5 copies of this relic."
         );
     }
 
