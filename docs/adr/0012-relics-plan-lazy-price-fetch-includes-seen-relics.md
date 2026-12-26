@@ -86,3 +86,10 @@ change `sell_picks`/`farm_picks` semantics.
 The Farm and Ducats tabs' prices are now lazy too. They were still resolved
 once at launch, so anything scanned while the window was open stayed unpriced
 until the next launch. Both tabs rank by those prices as they arrive.
+
+## Revision (2026-12-26)
+
+The Relics & Plan, Sell, Farm, Relics EV and Ducats tabs are now the Relics and
+Parts tabs. Fetching stays lazy and retried, but goes by row: a list asks for
+the prices of what is on screen, and for all of them only where the chosen order
+depends on every price.

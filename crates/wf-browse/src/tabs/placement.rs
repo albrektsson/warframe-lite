@@ -1,5 +1,5 @@
-//! The Home tab's Placement page: drag a mock panel to place the overlay, with
-//! a running overlay previewing it live.
+//! Placing the overlay, in the Settings tab: drag a mock panel, with a running
+//! overlay previewing it live.
 
 use crate::*;
 use wf_data::config::control::{self, Command};
@@ -155,46 +155,19 @@ pub(crate) fn place_box(screen: egui::Rect, size: egui::Vec2, anchor: &str, marg
 }
 
 impl BrowseApp {
-    /// The Home tab's Placement page (see [`HomeSubTab`]): the drag-to-place
-    /// overlay mock, Opacity, and the Fissure panel toggle — every field here
-    /// already live-applies to a running `wf-lite overlay` and saves itself on
-    /// commit (drag-release/slider-release/checkbox toggle), so unlike
-    /// [`Self::home_overview_tab`] there's no Save button on this page; the
-    /// status line below shows the same feedback a button would.
-    pub(crate) fn home_placement_tab(&mut self, ui: &mut egui::Ui) {
-        let mut commit = false;
-
-        ui.label("Overlay placement — drag the panel; it tracks the cursor except near the \
-                   middle of each axis, where it eases into being centered.");
-        ui.add_space(4.0);
-        commit |= self.drag_to_place(ui);
-        ui.add_space(10.0);
-
-        egui::Grid::new("browse_settings_placement")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Opacity");
-                let r = ui.add(egui::Slider::new(&mut self.config.overlay.opacity, 0.1..=1.0));
-                commit |= r.drag_stopped() || r.lost_focus();
-                ui.end_row();
-
-                ui.label("Fissure panel");
-                if ui
-                    .checkbox(&mut self.config.overlay.fissures, "show (off = reward picker only)")
-                    .changed()
-                {
-                    commit = true;
-                }
-                ui.end_row();
-            });
-
+    /// Where the overlay goes and how solid it is. Everything here is saved, and
+    /// applied to a running overlay, as soon as it's changed.
+    pub(crate) fn placement_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Drag the panel to where you want the overlay. A running overlay moves along.");
+        let mut commit = self.drag_to_place(ui);
+        ui.horizontal(|ui| {
+            ui.label("Opacity");
+            let r = ui.add(egui::Slider::new(&mut self.config.overlay.opacity, 0.1..=1.0));
+            commit |= r.drag_stopped() || r.lost_focus();
+        });
         if commit {
             self.commit_overlay_settings();
         }
-
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(&self.settings_status).weak());
     }
 
     /// Draw the mock screen + draggable overlay-panel box, updating
@@ -271,45 +244,18 @@ impl BrowseApp {
             self.dragging_placement = false;
         }
 
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(format!(
-                "anchor = {}   margin_x = {:.0}%   margin_y = {:.0}%",
-                self.config.overlay.anchor,
-                self.config.overlay.margin_x.clamp(0.0, 1.0) * 100.0,
-                self.config.overlay.margin_y.clamp(0.0, 1.0) * 100.0
-            ))
-            .weak()
-            .monospace(),
-        );
-
         if self.dragging_placement {
             ui.ctx().request_repaint();
         }
         stopped
     }
 
-    /// Keep the running overlay's demo mode in sync with whether the
-    /// Home / Placement sub-tab (where the drag-to-place preview lives —
-    /// this app folded its old standalone Settings destination into Home,
-    /// #77) is *actually* focused: that sub-tab being selected *and* the
-    /// `wf-browse` window having real OS-level input focus, not just being
-    /// the last-selected tab. Tab selection alone isn't enough — leaving
-    /// `wf-browse` sitting in the background on Placement while playing
-    /// (the common case: adjust placement, then alt-tab into the game)
-    /// would otherwise never register as "left", leaving demo mode stuck
-    /// on and burying the real fissure/reward panels under curated content
-    /// indefinitely. Gated on Placement specifically (not all of Home) so
-    /// Overview and Fissures — which don't preview the overlay — don't
-    /// needlessly swap live gameplay content out for demo content. Entering
-    /// shows real curated content for a true WYSIWYG preview, leaving
-    /// resumes live data. Best-effort and idempotent: called every frame,
-    /// it only actually sends a command when the desired state changes
-    /// from what we've last confirmed. If a `demo-on` fails because no
-    /// overlay is running yet, auto-launches one detached instance (once
-    /// per "trying to reach demo mode" stretch, not once per failed frame)
-    /// and keeps retrying — covers both "no overlay at all" and "overlay
-    /// still starting, control socket not bound yet".
+    /// Keep a running overlay previewing curated content while the placement
+    /// section is open in Settings and this window has the focus, so that
+    /// playing with the window left open there never hides the real panels.
+    /// Called every frame, it only sends a command when the wanted state
+    /// changes. If there is no overlay to preview on, it starts one, once per
+    /// attempt, and keeps retrying while that comes up.
     ///
     /// The overlay holds demo mode only as a lease (#125): while it's wanted,
     /// `demo-on` is re-sent every [`wf_data::config::control::DEMO_RENEW`] and a
@@ -321,8 +267,7 @@ impl BrowseApp {
         // rather than "focused" — if we can't tell, err toward not
         // clobbering live gameplay with demo content over a false positive.
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
-        let want_active =
-            self.tab == Tab::Home && self.home_sub_tab == HomeSubTab::Placement && focused;
+        let want_active = self.tab == Tab::Settings && self.placement_open && focused;
         if want_active {
             ctx.request_repaint_after(wf_data::config::control::DEMO_RENEW);
         }

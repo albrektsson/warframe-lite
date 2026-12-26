@@ -11,7 +11,7 @@ wf-lite mastery-plan       # unmastered primes + which owned relics drop them
 wf-lite tray               # tray companion: waits for the game, runs the overlay
 wf-lite overlay            # show the live overlay (live fissures + relic picker)
 wf-lite browse             # open the window: what to run, finish and sell now, and tabs for everything else
-wf-lite settings           # alias for `browse` — Settings is a tab there, not its own window
+wf-lite settings           # the same window, opened on its Settings tab
 wf-lite toggle             # show/hide a running overlay (also: show / hide)
 wf-lite copy               # copy the current best-pick reward (name + plat) to the clipboard
 wf-lite capture [out.png]  # capture the Warframe window to a PNG

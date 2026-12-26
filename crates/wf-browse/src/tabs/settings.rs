@@ -1,4 +1,5 @@
-//! The Home tab: settings, Scan Memory, and what was loaded from where.
+//! The Settings tab: the account, scanning the inventory, the overlay, and what
+//! was loaded from where.
 
 use crate::*;
 
@@ -23,60 +24,21 @@ pub(crate) const MISSION_TYPES: [&str; 13] = [
     "Survival",
 ];
 
-/// Mission-type checkboxes for the fissure filter, wrapped across lines since
-/// [`MISSION_TYPES`] is too long for one row at this panel's width.
-pub(crate) fn mission_type_filter_ui(ui: &mut egui::Ui, selected: &mut HashSet<String>) {
+/// One checkbox per `(value, label)`; none ticked means no filter.
+fn checkboxes_ui(ui: &mut egui::Ui, title: &str, selected: &mut HashSet<String>, choices: &[(&str, &str)]) {
     ui.horizontal_wrapped(|ui| {
-        ui.label("Mission:");
-        for mission_type in MISSION_TYPES {
-            let mut checked = selected.contains(mission_type);
-            if ui.checkbox(&mut checked, mission_type).changed() {
+        ui.label(title);
+        for (value, label) in choices {
+            let mut checked = selected.contains(*value);
+            if ui.checkbox(&mut checked, *label).changed() {
                 if checked {
-                    selected.insert(mission_type.to_string());
+                    selected.insert(value.to_string());
                 } else {
-                    selected.remove(mission_type);
+                    selected.remove(*value);
                 }
             }
         }
     });
-}
-
-/// Kind checkboxes (Normal / Steel Path / Void Storm) for the fissure
-/// filter. Stored as the no-space tokens `FissureFilter::kinds` expects
-/// ("Normal"/"SteelPath"/"VoidStorm"), labeled with their display names.
-pub(crate) fn fissure_kind_filter_ui(ui: &mut egui::Ui, selected: &mut HashSet<String>) {
-    const KINDS: [(&str, &str); 3] =
-        [("Normal", "Normal"), ("SteelPath", "Steel Path"), ("VoidStorm", "Void Storm")];
-    ui.horizontal(|ui| {
-        ui.label("Kind:");
-        for (token, label) in KINDS {
-            let mut checked = selected.contains(token);
-            if ui.checkbox(&mut checked, label).changed() {
-                if checked {
-                    selected.insert(token.to_string());
-                } else {
-                    selected.remove(token);
-                }
-            }
-        }
-    });
-}
-
-/// The Home tab's own sub-nav: general app settings/actions, the
-/// drag-to-place overlay mock, and the fissure filter. Split out so
-/// Placement's mock screen (260px tall on its own) doesn't force Overview's
-/// shorter content to scroll past it too, and so Placement's fields (which
-/// already live-apply and save themselves on release) don't need to share a
-/// page with the one field that still needs an explicit Save (the account id
-/// text box). Fissures gets its own page rather than sharing Placement's
-/// since the filter's three checkbox rows are a distinct, growing concern
-/// (mission types alone are 13 checkboxes) with nothing placement-related
-/// about it beyond both living under [`OverlayConfig`].
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum HomeSubTab {
-    Overview,
-    Placement,
-    Fissures,
 }
 
 /// The latest Scan Memory run's step list, shared between the UI (which
@@ -221,16 +183,16 @@ pub(crate) fn end_section_step(progress: &Progress, report: &wf_mem::SectionRepo
     }
 }
 
-/// "Startup data load — finished 3m ago, took 8.2s" / "… — running".
+/// "Startup data load, finished 3m ago, took 8.2s" or "…, running".
 pub(crate) fn log_heading(log: &StepLog) -> String {
     match (log.total(), log.finished_ago()) {
         (Some(took), Some(ago)) => format!(
-            "{} — finished {}, took {}",
+            "{}, finished {}, took {}",
             log.title,
             wf_data::cache::format_age(ago),
             progress::format_took(took)
         ),
-        _ => format!("{} — running", log.title),
+        _ => format!("{}, running", log.title),
     }
 }
 
@@ -293,131 +255,113 @@ pub(crate) fn progress_grid(ui: &mut egui::Ui, log: &StepLog) {
     );
 }
 
-impl BrowseApp {
-    /// The Home tab (#72): the default tab on open, replacing the old
-    /// Mastery default. Its own sub-nav (see [`HomeSubTab`]) — Overview (Scan
-    /// Memory, account id, hotkey help, Save), Placement (the drag-to-place
-    /// overlay mock), and Fissures (the fissure-panel filter) — replaces the
-    /// single scroll-everything page the Settings section folded into at
-    /// #77: that page's drag-to-place mock alone is 260px tall, easily
-    /// pushing Overview's shorter content past the window's min height
-    /// (760x560) even though the sections have nothing to do with each
-    /// other.
-    pub(crate) fn home_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Home");
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.home_sub_tab, HomeSubTab::Overview, "Overview");
-            ui.selectable_value(&mut self.home_sub_tab, HomeSubTab::Placement, "Placement");
-            ui.selectable_value(&mut self.home_sub_tab, HomeSubTab::Fissures, "Fissures");
-        });
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
+fn has_problem(log: &StepLog) -> bool {
+    log.steps.iter().any(|step| matches!(step.state, StepState::Failed { .. }))
+}
 
-        egui::ScrollArea::vertical().id_salt("home_scroll").show(ui, |ui| match self.home_sub_tab {
-            HomeSubTab::Overview => self.home_overview_tab(ui),
-            HomeSubTab::Placement => self.home_placement_tab(ui),
-            HomeSubTab::Fissures => self.home_fissures_tab(ui),
+impl BrowseApp {
+    /// Everything here saves itself when changed; the line under the title says
+    /// how that went.
+    pub(crate) fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new(&self.settings_status).weak());
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            section_title(ui, "Your account and inventory");
+            self.account_ui(ui);
+            self.scan_ui(ui);
+            ui.separator();
+
+            section_title(ui, "Overlay");
+            self.overlay_ui(ui);
+            ui.separator();
+
+            section_title(ui, "Text size of this window");
+            let r = ui.add(egui::Slider::new(&mut self.config.ui.font_scale, 0.8..=1.6).text("×"));
+            if r.changed() {
+                apply_font_scale(ui.ctx(), self.config.ui.font_scale);
+            }
+            if r.drag_stopped() || r.lost_focus() {
+                self.save_config_only();
+            }
+            ui.separator();
+
+            self.data_sources_ui(ui);
+            self.reset_ui(ui);
         });
     }
 
-    /// The Home tab's Overview page (see [`HomeSubTab`]): account-id status,
-    /// the Scan Memory action, Mastery account id (with "Detect"),
-    /// hotkey-bind help, UI text size, and Save.
-    ///
-    /// A deliberate Scan Memory click is the map's required consent (see this
-    /// module's docs and CONTEXT.md's Notes) — no confirmation dialog, and
-    /// deliberately no preflight "is the game running" / "do we have the
-    /// capability" check before it: the real scan's own error already
-    /// surfaces the right guidance reactively once it lands, exactly like the
-    /// CLI (`wf-lite mem-scan`).
-    ///
-    /// Save here only ever needed to persist the account id text field — every
-    /// other field this app can save (placement/opacity/fissures on
-    /// [`Self::home_placement_tab`], UI text size below) already commits
-    /// itself on change, so a bare click with nothing else pending just
-    /// re-saves the same account id and re-pushes the unchanged overlay
-    /// settings (harmless, see [`Self::commit_overlay_settings`]).
-    pub(crate) fn home_overview_tab(&mut self, ui: &mut egui::Ui) {
-        if self.account_id.trim().is_empty() {
-            ui.label("Mastery account id: not set — set it below");
-        } else {
-            ui.label(format!("Mastery account id: {}", self.account_id.trim()));
-        }
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(10.0);
-
-        // A landed result clears the in-flight flag the first frame it's
-        // observed; `spawn_scan` clears `scan_status` back to `None` the
-        // moment it fires a new scan, so this never flashes a stale result
-        // while a fresh scan is running.
-        let current = self.scan_status.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if self.scanning && current.is_some() {
-            self.scanning = false;
-        }
-
-        if ui.add_enabled(!self.scanning, egui::Button::new("Scan Memory")).clicked() {
-            self.spawn_scan();
-        }
-        ui.add_space(6.0);
-
-        let scan_log = self.scan_progress.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(Progress::snapshot);
-        match &scan_log {
-            Some(log) => {
-                if let Some(Ok(summary)) = &current {
-                    ui.label(format!("done: {summary}"));
-                }
-                progress_grid(ui, log);
-            }
-            None => {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Reads your inventory from the running game: finds the game process and reads \
-                         its session token from memory (local, read-only), then sends one request to \
-                         DE's inventory API (api.warframe.com) and saves your owned relics, Prime Parts \
-                         and rivens locally. Item names are looked up from WFCD on GitHub if not \
-                         already cached. {}-minute cooldown between scans.",
-                        wf_mem::SCAN_COOLDOWN.as_secs() / 60
-                    ))
-                    .weak(),
-                );
-                if let Some(age) = wf_mem::last_scan_age() {
-                    ui.label(format!("Last scan: {}", wf_data::cache::format_age(age)));
-                }
-            }
-        }
-
-        ui.add_space(14.0);
-        ui.separator();
-        ui.label("Mastery account id");
+    fn account_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.add(
+            ui.label("Account id");
+            let field = ui.add(
                 egui::TextEdit::singleline(&mut self.account_id)
-                    .hint_text("24-hex account id")
+                    .hint_text("24 letters and digits")
                     .desired_width(240.0),
             );
-            if ui
-                .button("Detect")
-                .on_hover_text("From EE.log, falling back to the running game's memory")
-                .clicked()
-            {
+            let saved = self.config.account_id.as_deref().unwrap_or_default();
+            if field.lost_focus() && self.account_id.trim() != saved {
+                self.save_settings();
+            }
+            let hint = "Finds it in the game's log, or else in the running game's memory";
+            if ui.button("Detect").on_hover_text(hint).clicked() {
                 self.detect_account();
             }
         });
+        if self.account_id.trim().is_empty() {
+            ui.colored_label(STALE_COLOR, "Without it, what you have mastered is unknown.");
+        }
+    }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.label("Show/hide hotkey");
-        ui.label(
-            egui::RichText::new(
-                "Wayland can't let the overlay grab a global key. Bind this command \
-                 as a KDE custom shortcut:",
-            )
-            .weak(),
-        );
+    /// A click on Scan Memory is the consent it needs, so there is no further
+    /// confirmation; a missing permission or game shows up as the scan's error.
+    fn scan_ui(&mut self, ui: &mut egui::Ui) {
+        // `spawn_scan` clears the last result when it starts a new scan, so a
+        // result means that one is done.
+        if self.scan_status.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            self.scanning = false;
+        }
         ui.horizontal(|ui| {
+            if ui.add_enabled(!self.scanning, egui::Button::new("Scan Memory")).clicked() {
+                self.spawn_scan();
+            }
+            if let Some(age) = wf_mem::last_scan_age() {
+                ui.label(format!("Last scan {}", wf_data::cache::format_age(age)));
+            }
+        });
+        let log = self.scan_progress.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(Progress::snapshot);
+        match log {
+            Some(log) => progress_grid(ui, &log),
+            None => {
+                ui.weak(format!(
+                    "Reads the session token from the running game's memory, never writing to it, and downloads your \
+                     relics, parts and rivens from DE with it. At most once every {} minutes.",
+                    wf_mem::SCAN_COOLDOWN.as_secs() / 60
+                ));
+            }
+        }
+    }
+
+    fn overlay_ui(&mut self, ui: &mut egui::Ui) {
+        let placement = egui::CollapsingHeader::new("Position and opacity").show(ui, |ui| self.placement_ui(ui));
+        self.placement_open = placement.body_returned.is_some();
+
+        let overlay = &mut self.config.overlay;
+        let before = (overlay.fissures, overlay.fissure_filter.clone());
+        ui.checkbox(&mut overlay.fissures, "Show open Fissures between missions");
+        if overlay.fissures {
+            ui.weak("Only these Fissures, or all if nothing is ticked:");
+            let same = |names: &[&'static str]| -> Vec<(&str, &str)> { names.iter().map(|n| (*n, *n)).collect() };
+            let filter = &mut overlay.fissure_filter;
+            checkboxes_ui(ui, "Era:", &mut filter.tiers, &same(&TIERS));
+            checkboxes_ui(ui, "Mission:", &mut filter.mission_types, &same(&MISSION_TYPES));
+            let kinds = [("Normal", "Normal"), ("SteelPath", "Steel Path"), ("VoidStorm", "Void Storm")];
+            checkboxes_ui(ui, "Kind:", &mut filter.kinds, &kinds);
+        }
+        if before != (overlay.fissures, overlay.fissure_filter.clone()) {
+            self.commit_overlay_settings();
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("To show and hide it with a key, bind this command in KDE:");
             ui.code("wf-lite toggle");
             if ui.button("Copy").clicked() {
                 ui.ctx().copy_text("wf-lite toggle".to_string());
@@ -427,65 +371,36 @@ impl BrowseApp {
                 open_kde_shortcuts(&mut self.settings_status);
             }
         });
+    }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.label("UI text size");
-        let r = ui.add(egui::Slider::new(&mut self.config.ui.font_scale, 0.8..=1.6).text("×"));
-        if r.changed() {
-            apply_font_scale(ui.ctx(), self.config.ui.font_scale);
-        }
-        if r.drag_stopped() || r.lost_focus() {
-            self.save_config_only();
-        }
-
-        ui.add_space(14.0);
-        if ui.button("Save").clicked() {
-            self.save_settings();
-        }
-        // Below the button, not beside it, so that a long error wraps.
-        ui.label(egui::RichText::new(&self.settings_status).weak());
-
-        ui.add_space(14.0);
-        ui.separator();
-        egui::CollapsingHeader::new("Data sources").default_open(false).show(ui, |ui| {
-            let load = self.load_progress.snapshot();
-            ui.label(egui::RichText::new(log_heading(&load)).strong());
+    /// Opens by itself if something failed to load.
+    fn data_sources_ui(&self, ui: &mut egui::Ui) {
+        let load = self.load_progress.snapshot();
+        let title = if has_problem(&load) { "Data sources: some failed to load" } else { "Data sources" };
+        egui::CollapsingHeader::new(title).id_salt("data_sources").default_open(has_problem(&load)).show(ui, |ui| {
+            ui.weak(log_heading(&load));
             progress_grid(ui, &load);
-            if let Some(scan) = &scan_log {
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new(log_heading(scan)).strong());
-                progress_grid(ui, scan);
+        });
+    }
+
+    /// Deleting every scanned relic (ADR-0010).
+    fn reset_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Delete scanned relics").show(ui, |ui| {
+            ui.label("Forgets every relic count, until the next scan finds them again.");
+            ui.checkbox(&mut self.reset_confirm, "Yes, delete all scanned relics");
+            if ui.add_enabled(self.reset_confirm, egui::Button::new("Delete")).clicked() {
+                self.reset_confirm = false;
+                let inventory = OwnedInventory::open();
+                self.settings_status = match inventory.reset_relics() {
+                    Ok(()) => "Deleted all scanned relics".to_string(),
+                    Err(e) => format!("Could not delete the scanned relics: {e:#}"),
+                };
+                self.reread_owned_relics(&inventory);
             }
         });
     }
 
-    /// The Home tab's Fissures page (see [`HomeSubTab`]): which active
-    /// fissures the panel shows (e.g. only Axi Capture). Same live-apply/
-    /// save-on-change behavior as [`Self::home_placement_tab`] — no Save
-    /// button, the status line gives the same feedback.
-    pub(crate) fn home_fissures_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Fissure filter — leave a row blank to show every fissure.").weak());
-        ui.add_space(8.0);
-
-        let filter = &mut self.config.overlay.fissure_filter;
-        let before = filter.clone();
-        tier_filter_ui(ui, &mut filter.tiers);
-        mission_type_filter_ui(ui, &mut filter.mission_types);
-        fissure_kind_filter_ui(ui, &mut filter.kinds);
-
-        if *filter != before {
-            self.commit_overlay_settings();
-        }
-
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(&self.settings_status).weak());
-    }
-
-    /// Fire the Home tab's Scan Memory action (#72) on `rt_handle` — never on
-    /// the UI thread. Marks `scanning` immediately and resets `scan_status`
-    /// to `None` so `home_tab` shows "scanning…" instead of a stale result
-    /// from a previous run while this one is in flight.
+    /// Start a memory scan in the background.
     pub(crate) fn spawn_scan(&mut self) {
         self.scanning = true;
         *self.scan_status.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -499,20 +414,13 @@ impl BrowseApp {
         self.rt_handle.spawn(async move {
             let result = run_memory_scan(&client, saved_account.as_deref(), &progress).await;
             *scan_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
-            // Wake the background poll loop now rather than leaving the
-            // Rivens/Relics & Plan/Sell/Farm/Mastery tabs showing whatever
-            // was on disk before this scan for up to `POLL_INTERVAL` — see
-            // `PollArgs::scan_notify`'s docs. Fired even on a partial/failed
-            // scan since a relics-only or parts-only write still landed
-            // fresher data worth picking up.
+            // Even after a failed scan, which may still have saved a part.
             scan_notify.notify_one();
         });
     }
 
     /// Persist the account id text buffer into `self.config`, then delegate
-    /// to [`Self::commit_overlay_settings`] for the save + live-apply push —
-    /// so a bare "Save" click and a placement/opacity/fissures commit both
-    /// go through the same path.
+    /// to [`Self::commit_overlay_settings`].
     pub(crate) fn save_settings(&mut self) {
         self.config.account_id = if self.account_id.trim().is_empty() {
             None
@@ -534,8 +442,8 @@ impl BrowseApp {
     }
 
     /// Pick up an account id written to the config file by something other
-    /// than this window, so Home's readout and the Settings field don't keep
-    /// showing an outdated value. Only the account id is
+    /// than this window, so the Settings field doesn't keep showing an outdated
+    /// value. Only the account id is
     /// synced — every other field here is this window's own to edit — and
     /// only when the file's mtime moved, so an id still being typed isn't
     /// clobbered. This window's own saves change the mtime too, but leave the

@@ -353,14 +353,7 @@ impl ksni::Tray for WfTray {
             StandardItem {
                 label: "Settings…".into(),
                 icon_name: "configure".into(),
-                // Settings lives inside the browse window rather than its
-                // own (#72) — first as its own tab, now (#77) folded into
-                // the bottom of Home, so `browse` already lands here
-                // directly. `browse` and `settings` are the same subcommand
-                // as of #72, but only one code path should exist here, so
-                // this goes straight to `browse` rather than through the
-                // `settings` alias.
-                activate: Box::new(|_, _| run_detached(&["browse"])),
+                activate: Box::new(|_, _| run_detached(&["settings"])),
                 ..Default::default()
             }
             .into(),
@@ -478,7 +471,7 @@ fn run_detached(args: &[&str]) {
 /// child, and the tray's DBus event loop must never stall on that.
 ///
 /// Deliberately still a subprocess re-exec, not `wf-mem` linked in-process
-/// like `wf-browse`'s Home tab (the other half of #72): pulling
+/// like `wf-browse`'s Settings tab (the other half of #72): pulling
 /// memory-reading code straight into the tray would contradict its whole
 /// crash-isolation design (see the module doc — a scan panic could then take
 /// the tray down with it). `wf-lite mem-scan` already prints the

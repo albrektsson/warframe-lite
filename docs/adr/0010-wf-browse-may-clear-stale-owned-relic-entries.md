@@ -48,3 +48,8 @@ clear it on its own.
   read/write ownership of a browser-owned file with no scan-derived truth to
   diverge from. This one grants a narrower capability (delete-only) on a file
   `wf-browse` still does not otherwise own.
+
+## Revision (2026-12-26)
+
+The Owned tab is gone. Clearing one entry is "I have none left" in an opened
+relic on the Relics tab, and the full reset is in Settings.

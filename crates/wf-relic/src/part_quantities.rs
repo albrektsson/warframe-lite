@@ -72,7 +72,7 @@ impl EquipmentCategory {
 }
 
 /// Fixed display order for the Equipment tree's category level — WFinfo's own
-/// order, unaffected by the Mastery tab's Alphabetical/Unmastered-first sort
+/// order, whatever the list itself is sorted by
 /// (which applies *within* a category instead, per the design ticket).
 /// `Other` trails every WFinfo category since it's a fallback bucket WFinfo
 /// itself has no equivalent for.

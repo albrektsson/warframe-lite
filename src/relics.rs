@@ -90,7 +90,6 @@ pub(crate) async fn relics_cmd(config: &Config) -> Result<()> {
             count: 1,
             unmastered,
             plat,
-            parts_owned: None,
         });
     }
     cache.save();
@@ -154,7 +153,6 @@ pub(crate) async fn relic_guide_png(config: &Config) -> Result<()> {
                 count: 1,
                 unmastered,
                 plat,
-                parts_owned: None,
             });
         }
     }
@@ -299,7 +297,7 @@ pub(crate) async fn mastery_plan_cmd(config: &Config) -> Result<()> {
 /// downstream-wiring decision). A mastered row never carries a count: the
 /// player already has the item, so "how many parts" stops being interesting.
 /// `wishlist` supplies `wishlisted` via the same matched-name → `PrimePart`
-/// key `wf-browse`'s Mastery tab marks/unmarks (see ADR-0004).
+/// key `wf-browse`'s Primes tab pins (see ADR-0004).
 pub(crate) fn reward_rows(
     evals: &[wf_relic::RewardEval],
     mastery: &wf_relic::MasterySet,

@@ -1,117 +1,67 @@
-//! Full per-Prime parts list (bill of materials), independent of relic
-//! ownership — the "Buy or Farm" tab's data source. Unlike [`crate::mastery_plan`]
-//! (a fissure-farming planner scoped to parts you already have relic evidence
-//! for), this enumerates every part of every unmastered Prime via
-//! [`PartQuantities`] and flags which ones still need buying or farming.
-
-use std::collections::HashMap;
+//! What every unmastered Prime still needs, whatever relics the player owns.
+//! Unlike [`crate::mastery_plan`] (a fissure-farming planner for the relics
+//! already in hand), this goes through every part [`PartQuantities`] knows.
 
 use crate::mastery::MasterySet;
-use crate::prime_part::PrimePart;
 use crate::part_quantities::PartQuantities;
-use crate::relics::{all_relic_sources, RelicIndex, RelicOption};
+use crate::prime_part::PrimePart;
+use crate::relics::{all_relic_sources, RelicIndex};
 
-/// One still-missing Prime Part: the player doesn't yet own enough of it (or
-/// any, if never scanned).
+/// A Prime Part the player doesn't have enough of for a build, or that was
+/// never scanned.
 #[derive(Debug, Clone)]
 pub struct BomGap {
     pub part: PrimePart,
-    /// How many a full build needs — always known here, since the part came
-    /// from [`PartQuantities`] in the first place (see ADR-0011).
-    pub build_quantity: Option<u32>,
-    /// How many the player already owns, per the Inventory/Sell screen scan —
-    /// `None` when never scanned (unknown, not zero); confirmed-zero once a
-    /// mem-scan has run (see [`crate::OwnedParts::count`]).
+    /// How many a full build needs.
+    pub build_quantity: u32,
+    /// How many the player already owns; `None` when never scanned (unknown,
+    /// not zero; see [`crate::OwnedParts::count`]).
     pub owned: Option<u32>,
-    /// Relics that can drop this part — cheapest first, regardless of
-    /// ownership (a gap has no owned evidence by construction, so these are
-    /// candidates to go buy or farm, not relics already in hand; contrast
-    /// [`crate::PrimeRelicSource`]). Empty when no relic source is known at
-    /// all.
-    pub relics: Vec<RelicOption>,
+    /// Every relic that can drop it, owned or not.
+    pub relics: Vec<String>,
 }
 
-/// One unmastered Prime's full parts list, split into what's still missing
-/// and what's already owned in sufficient quantity.
+/// One unmastered Prime's parts, split into those still missing and the rest.
 #[derive(Debug, Clone)]
 pub struct BomPlan {
     /// Built prime name, e.g. "Ember Prime".
     pub prime: String,
-    /// Parts that still need buying or farming, cheapest-relic-first, part
-    /// name-sorted.
+    /// The missing parts, by name.
     pub gaps: Vec<BomGap>,
-    /// Count of this prime's parts NOT in `gaps`.
+    /// How many of its parts aren't in `gaps`.
     pub covered: usize,
-    /// Lowest market sell price in platinum for the whole built-prime Set, if
-    /// resolved.
-    pub set_plat: Option<u32>,
-    /// Sum of each gap's cheapest relic price — `None` only when no gap has
-    /// any resolved price at all (as opposed to some gaps simply having no
-    /// price yet, which are skipped in the sum).
-    pub cost_to_fill: Option<u32>,
 }
 
-/// Every unmastered Prime known to `quantities`, sorted alphabetically — the
-/// scope of the Buy-or-Farm tab (a mastered Prime has nothing left to buy or
-/// farm).
-pub fn unmastered_primes(quantities: &PartQuantities, mastery: &MasterySet) -> Vec<String> {
-    quantities.primes().into_iter().filter(|p| !mastery.is_mastered(p)).map(str::to_string).collect()
-}
-
-/// Build the full-BOM "Buy or Farm" view: for every unmastered Prime, every
-/// known component, split into gaps (need buying/farming) and covered parts.
+/// The plan of every unmastered Prime, by name.
 ///
-/// A part is covered only when the player already owns at least as many as a
-/// build needs, per the Inventory/Sell screen scan — an unscanned owned count
-/// doesn't clear a part, since nothing proves ownership yet. Relic evidence
-/// (owned or merely seen) is *not* enough on its own to call a part covered:
-/// having seen a relic that can drop a part just means a farming path is
-/// known, not that the part is in hand yet, so it still needs buying or
-/// farming until the owned count actually meets the build quantity.
-///
-/// `prices`/`set_prices`/`quantities`/`owned_parts` are caller-supplied,
-/// already-resolved lookups (see [`crate::mastery_plan`]'s docs for the same
-/// pattern) — a missing key is treated the same as an explicit `None`.
-pub fn buy_or_farm_plan(
-    prices: &HashMap<String, Option<u32>>,
-    set_prices: &HashMap<String, Option<u32>>,
+/// A part is covered only when the player is known to own as many as a build
+/// needs. Having a relic that can drop it isn't enough.
+pub fn bom_plans(
     index: &RelicIndex,
     mastery: &MasterySet,
     quantities: &PartQuantities,
     owned_parts: &crate::OwnedParts,
 ) -> Vec<BomPlan> {
-    // Every relic in the catalogue, regardless of ownership — what to go
-    // buy/farm for an actual gap.
-    let all_sources_by_part = all_relic_sources(prices, index, mastery);
-
-    unmastered_primes(quantities, mastery)
+    let sources = all_relic_sources(index, mastery);
+    quantities
+        .primes()
         .into_iter()
+        .filter(|prime| !mastery.is_mastered(prime))
         .map(|prime| {
-            let mut gaps: Vec<BomGap> = Vec::new();
-            let mut covered = 0usize;
-
-            for (part_label, quantity) in quantities.parts_for(&prime) {
-                let pp = PrimePart { prime: prime.clone(), part: part_label };
-                let build_quantity = Some(quantity);
-                let owned_count = owned_parts.count(&pp);
-
-                let owned_meets_need =
-                    matches!((owned_count, build_quantity), (Some(o), Some(n)) if o >= n);
-                if owned_meets_need {
+            let mut gaps = Vec::new();
+            let mut covered = 0;
+            for (part, build_quantity) in quantities.parts_for(prime) {
+                let part = PrimePart { prime: prime.to_string(), part };
+                let owned = owned_parts.count(&part);
+                if owned.is_some_and(|owned| owned >= build_quantity) {
                     covered += 1;
                 } else {
-                    let relics = all_sources_by_part.get(&pp).cloned().unwrap_or_default();
-                    gaps.push(BomGap { part: pp, build_quantity, owned: owned_count, relics });
+                    let relics = sources.get(&part).cloned().unwrap_or_default();
+                    gaps.push(BomGap { part, build_quantity, owned, relics });
                 }
             }
             gaps.sort_by(|a, b| a.part.part.cmp(&b.part.part));
-
-            let set_plat = set_prices.get(&prime).copied().flatten();
-            let priced: Vec<u32> =
-                gaps.iter().filter_map(|g| g.relics.first().and_then(|r| r.plat)).collect();
-            let cost_to_fill = (!priced.is_empty()).then(|| priced.iter().sum());
-
-            BomPlan { prime, gaps, covered, set_plat, cost_to_fill }
+            BomPlan { prime: prime.to_string(), gaps, covered }
         })
         .collect()
 }
@@ -147,11 +97,12 @@ mod tests {
         ]);
         let mastery =
             MasterySet::of_primes_for_test(&["Ember Prime"]);
-        assert_eq!(unmastered_primes(&quantities, &mastery), vec!["Volt Prime".to_string()]);
+        let plans = bom_plans(&RelicIndex::new(Vec::new()), &mastery, &quantities, &crate::OwnedParts::default());
+        assert_eq!(plans.iter().map(|p| p.prime.as_str()).collect::<Vec<_>>(), ["Volt Prime"]);
     }
 
     #[test]
-    fn buy_or_farm_plan_treats_a_seen_only_relic_as_still_a_gap() {
+    fn a_seen_relic_that_drops_a_part_doesnt_cover_it() {
         // Seeing a relic that can drop this part (never owning or building
         // it) is a known farming path, not possession — it must still show
         // up as a gap rather than being marked covered (this was the Afuris
@@ -164,9 +115,7 @@ mod tests {
         )]);
         let idx = RelicIndex::new(vec![relic("Axi A22", &["Afentis Prime Blueprint"])]);
 
-        let plans = buy_or_farm_plan(
-            &HashMap::new(),
-            &HashMap::new(),
+        let plans = bom_plans(
             &idx,
             &MasterySet::of_primes_for_test(&[]),
             &quantities,
@@ -179,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn buy_or_farm_plan_treats_unscanned_owned_as_a_gap() {
+    fn bom_plans_treats_unscanned_owned_as_a_gap() {
         let quantities = PartQuantities::from_entries_for_test(vec![(
             "Kompressa Prime".to_string(),
             "Barrel".to_string(),
@@ -187,9 +136,7 @@ mod tests {
         )]);
         let idx = RelicIndex::new(Vec::new()); // no relic evidence at all
 
-        let plans = buy_or_farm_plan(
-            &HashMap::new(),
-            &HashMap::new(),
+        let plans = bom_plans(
             &idx,
             &MasterySet::of_primes_for_test(&[]),
             &quantities,
@@ -202,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn buy_or_farm_plan_shows_confirmed_zero_for_an_unscanned_gap_once_mem_scanned() {
+    fn bom_plans_shows_confirmed_zero_for_an_unscanned_gap_once_mem_scanned() {
         // Same fixture as the test above, but a mem-scanned `OwnedParts` — the
         // gap is still a gap (0 never meets a build quantity), but its
         // `owned` field should read `Some(0)`, not `None`.
@@ -213,9 +160,7 @@ mod tests {
         )]);
         let idx = RelicIndex::new(Vec::new());
 
-        let plans = buy_or_farm_plan(
-            &HashMap::new(),
-            &HashMap::new(),
+        let plans = bom_plans(
             &idx,
             &MasterySet::of_primes_for_test(&[]),
             &quantities,
@@ -228,13 +173,8 @@ mod tests {
     }
 
     #[test]
-    fn buy_or_farm_plan_marks_a_part_covered_when_owned_meets_build_quantity() {
+    fn bom_plans_marks_a_part_covered_when_owned_meets_build_quantity() {
         // The Inventory/Sell scan shows enough already built — not a gap.
-        // (build_quantity is always known here, since every part in this
-        // enumeration comes from PartQuantities itself — the "unknown
-        // quantity" fallback described in the plan is exercised instead by
-        // mastery_plan's own quantities.get() lookup, see
-        // mastery_plan_carries_build_quantity_when_known_and_none_when_unknown.)
         let quantities = PartQuantities::from_entries_for_test(vec![(
             "Afuris Prime".to_string(),
             "Barrel".to_string(),
@@ -249,9 +189,7 @@ mod tests {
             crate::owned::Source::Ocr,
         );
 
-        let plans = buy_or_farm_plan(
-            &HashMap::new(),
-            &HashMap::new(),
+        let plans = bom_plans(
             &idx,
             &MasterySet::of_primes_for_test(&[]),
             &quantities,
@@ -264,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn buy_or_farm_plan_marks_a_part_a_gap_when_owned_is_below_build_quantity() {
+    fn bom_plans_marks_a_part_a_gap_when_owned_is_below_build_quantity() {
         // Afuris Prime needs 2 Barrel; owning only 1 must still be a gap —
         // this is the reported bug: partial ownership was wrongly counted as
         // covered.
@@ -282,9 +220,7 @@ mod tests {
             crate::owned::Source::Ocr,
         );
 
-        let plans = buy_or_farm_plan(
-            &HashMap::new(),
-            &HashMap::new(),
+        let plans = bom_plans(
             &idx,
             &MasterySet::of_primes_for_test(&[]),
             &quantities,
@@ -298,34 +234,16 @@ mod tests {
     }
 
     #[test]
-    fn buy_or_farm_plan_sums_cost_to_fill_from_cheapest_relic_per_gap_and_ignores_unpriced_gaps() {
-        let quantities = PartQuantities::from_entries_for_test(vec![
-            ("Rubico Prime".to_string(), "Barrel".to_string(), 1),
-            ("Rubico Prime".to_string(), "Stock".to_string(), 1),
-        ]);
+    fn a_gap_names_every_relic_that_drops_it() {
+        let quantities =
+            PartQuantities::from_entries_for_test(vec![("Rubico Prime".to_string(), "Barrel".to_string(), 1)]);
         let idx = RelicIndex::new(vec![
+            relic("Lith V1", &["Rubico Prime Barrel", "Rubico Prime Barrel"]),
             relic("Axi H3", &["Rubico Prime Barrel"]),
-            relic("Lith V1", &["Rubico Prime Stock"]),
+            relic("Neo N1", &["Rubico Prime Stock"]),
         ]);
-        // No owned evidence for either relic — both parts are real gaps,
-        // sourced from the full catalogue (not what's owned).
-        let prices = HashMap::from([("axi_h3_relic".to_string(), Some(50))]);
-        // Lith V1 (Stock's relic) deliberately unpriced.
-
-        let plans = buy_or_farm_plan(
-            &prices,
-            &HashMap::new(),
-            &idx,
-            &MasterySet::of_primes_for_test(&[]),
-            &quantities,
-            &crate::OwnedParts::default(),
-        );
-
-        let rubico = plans.iter().find(|p| p.prime == "Rubico Prime").unwrap();
-        assert_eq!(rubico.gaps.len(), 2);
-        assert_eq!(rubico.cost_to_fill, Some(50));
-        let barrel = rubico.gaps.iter().find(|g| g.part.part == "Barrel").unwrap();
-        assert_eq!(barrel.relics[0].relic_display, "Axi H3");
-        assert_eq!(barrel.relics[0].plat, Some(50));
+        let plans =
+            bom_plans(&idx, &MasterySet::of_primes_for_test(&[]), &quantities, &crate::OwnedParts::default());
+        assert_eq!(plans[0].gaps[0].relics, ["Axi H3", "Lith V1"]);
     }
 }

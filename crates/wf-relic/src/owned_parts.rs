@@ -1,6 +1,6 @@
 //! The owned-Prime-Part set: what the Inventory/Sell screen OCR scanner and
-//! `wf-mem`'s mem-scan both persist, and the reward panel / Relics & Plan /
-//! Sell tabs consume.
+//! `wf-mem`'s mem-scan both persist, and the reward panel / the browse
+//! window's tabs consume.
 //!
 //! Unlike [`crate::OwnedRelics`] (which tracks two independent trust tiers
 //! per ADR-0009 — Seen and a separately-confirmed count), this screen's badge

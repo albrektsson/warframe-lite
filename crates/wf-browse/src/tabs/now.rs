@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use wf_relic::{Goal, OwnedRelics, RelicContext, RunPick, RunWish, Squad};
+use wf_relic::{Goal, OwnedRelics, RunPick, RunWish, Squad};
 
 use crate::*;
 
@@ -22,6 +22,9 @@ const MAX_ANSWERS: usize = 5;
 const TIME_TO_JOIN_MINUTES: i64 = 5;
 
 const QUICK_MISSIONS: [&str; 4] = ["Capture", "Extermination", "Rescue", "Sabotage"];
+
+const RELICS_TO_SELL: &str = "All relics to sell";
+const PARTS_TO_SELL: &str = "All parts to sell";
 
 /// The tab's controls.
 pub(crate) struct NowView {
@@ -94,6 +97,7 @@ struct Missing {
 #[derive(Debug, PartialEq)]
 struct SellRow {
     name: String,
+    is_relic: bool,
     count: u32,
     price: SellPrice,
 }
@@ -124,22 +128,13 @@ impl<'a> Now<'a> {
             .iter()
             .filter(|relic| now.owned().contains_key(&relic.display))
             .flat_map(|relic| &relic.rewards)
-            .filter_map(|r| Some((r.item_name.clone(), now.reward_price(&r.item_name)?)))
+            .filter_map(|r| Some((r.item_name.clone(), l.reward_price(prices.rewards, &r.item_name)?)))
             .collect();
         now
     }
 
     fn owned(&self) -> &OwnedRelics {
         &self.l.live.owned_relics
-    }
-
-    fn ctx(&self) -> RelicContext<'_> {
-        RelicContext {
-            index: &self.l.index,
-            mastery: &self.l.mastery.set,
-            quantities: &self.l.quantities,
-            owned_parts: &self.l.live.owned_parts,
-        }
     }
 
     fn slug(&self, part: &PrimePart) -> Option<&'a String> {
@@ -149,33 +144,13 @@ impl<'a> Now<'a> {
     /// The best known price to sell at, to rank by. `None` if nobody is known
     /// to buy or sell it.
     fn sell_rank(&self, price: SellPrice, slug: &str) -> Option<SellRank> {
-        let last = self.l.last_prices.get(slug);
-        let offer = match price.offer {
-            Lazy::Ready(offer) => offer,
-            Lazy::Loading => last.and_then(|last| last.highest_buy),
-        };
-        let ask = self.l.known_ask(price.ask, slug).flatten();
-        (offer.is_some() || ask.is_some()).then_some((offer, ask))
+        let rank = self.l.or_last_known(price, slug).rank();
+        (rank != (None, None)).then_some(rank)
     }
 
     /// Whether there isn't even an old price to rank by.
     fn never_priced(&self, price: SellPrice, slug: &str) -> bool {
         price.offer == Lazy::Loading && !self.l.last_prices.contains_key(slug)
-    }
-
-    fn reward_price(&self, name: &str) -> Option<Option<u32>> {
-        match self.slug(&wf_relic::prime_part(name)) {
-            Some(slug) => self.l.known_ask(self.prices.rewards.get(name), slug),
-            // Nobody can sell what the market doesn't list, but without the
-            // item catalogue that isn't known.
-            None => (!self.l.item_slugs.is_empty()).then_some(None),
-        }
-    }
-
-    /// What to fetch so that every reward of `relic` has a fresh price.
-    fn reward_targets(&self, relic: &RelicInfo) -> PriceTargets {
-        let target = |name: &String| Some((name.clone(), self.slug(&wf_relic::prime_part(name))?.clone()));
-        relic.rewards.iter().filter_map(|r| target(&r.item_name)).collect()
     }
 
     fn part_target(&self, part: &PrimePart) -> Option<(String, String)> {
@@ -188,19 +163,21 @@ impl<'a> Now<'a> {
 
     fn picks(&self, tier: Option<&str>, goal: Goal, squad: Squad) -> Vec<RunPick> {
         let wish = RunWish { tier, goal, squad, pinned: &self.pinned };
-        wf_relic::run_picks(self.owned(), &self.reward_prices, &self.ctx(), wish)
+        wf_relic::run_picks(self.owned(), &self.reward_prices, &self.l.relic_ctx(), wish)
     }
 
-    /// `part`, with the owned relic to get it from: one where it isn't the rare
-    /// drop if possible, and then the one with the most copies.
-    fn missing(&self, part: &PrimePart) -> Missing {
-        let best = self
-            .l
-            .index
-            .all()
+    /// What `gap` lacks, with the owned relic to get it from: one where it isn't
+    /// the rare drop if possible, and then the one with the most copies.
+    fn missing(&self, gap: &wf_relic::BomGap) -> Missing {
+        let part = &gap.part;
+        let best = gap
+            .relics
             .iter()
-            .filter(|r| r.rewards.iter().any(|reward| wf_relic::prime_part(&reward.item_name) == *part))
-            .filter_map(|r| Some((!wf_relic::is_rare_drop(r, part), self.l.live.owned_copies(&r.display)?, r)))
+            .filter_map(|relic| {
+                let copies = self.l.live.owned_copies(relic)?;
+                let relic = self.relic(relic)?;
+                Some((!wf_relic::is_rare_drop(relic, part), copies, relic))
+            })
             .max_by_key(|(common, copies, _)| (*common, *copies));
         Missing {
             part: part.clone(),
@@ -224,7 +201,7 @@ impl<'a> Now<'a> {
                 missing: plan
                     .gaps
                     .iter()
-                    .map(|gap| self.missing(&gap.part))
+                    .map(|gap| self.missing(gap))
                     .collect(),
             })
             .collect();
@@ -242,7 +219,7 @@ impl<'a> Now<'a> {
         if !self.l.mastery.set.is_known() {
             return Vec::new();
         }
-        let ctx = self.ctx();
+        let ctx = self.l.relic_ctx();
         let mut candidates: Vec<(SellRank, SellRow, Option<&RelicInfo>)> = Vec::new();
         for relic in self.l.index.all() {
             let Some(count) = self.l.live.owned_copies(&relic.display).filter(|count| *count > 0) else { continue };
@@ -257,7 +234,7 @@ impl<'a> Now<'a> {
                 wanted.relics.push((slug.clone(), slug.clone()));
             }
             if let Some(rank) = self.sell_rank(price, &slug) {
-                candidates.push((rank, SellRow { name: relic.display.clone(), count, price }, Some(relic)));
+                candidates.push((rank, SellRow { name: relic.display.clone(), is_relic: true, count, price }, Some(relic)));
             }
         }
         for (part, count) in self.l.live.owned_parts.iter().filter(|(_, count)| *count > 0) {
@@ -268,7 +245,7 @@ impl<'a> Now<'a> {
                 wanted.parts.push((label, slug.clone()));
             }
             if let Some(rank) = self.sell_rank(price, slug) {
-                candidates.push((rank, SellRow { name: part.to_string(), count, price }, None));
+                candidates.push((rank, SellRow { name: part.to_string(), is_relic: false, count, price }, None));
             }
         }
         candidates.sort_by(|(a, x, _), (b, y, _)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
@@ -276,7 +253,7 @@ impl<'a> Now<'a> {
             match relic {
                 Some(relic) => {
                     wanted.relics.push((relic.slug(), relic.slug()));
-                    wanted.rewards.extend(self.reward_targets(relic));
+                    wanted.rewards.extend(self.l.reward_targets(relic));
                 }
                 None => wanted.parts.extend(self.part_target(&wf_relic::prime_part(&row.name))),
             }
@@ -286,7 +263,7 @@ impl<'a> Now<'a> {
 
     /// What to do with whatever `search` names.
     fn answers(&self, search: &str, wanted: &mut Wanted) -> Vec<Answer> {
-        let words: Vec<String> = search.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let words = words_of(search);
         if search.trim().len() < 2 {
             return Vec::new();
         }
@@ -323,7 +300,7 @@ impl<'a> Now<'a> {
     fn about_relic(&self, relic: &RelicInfo, wanted: &mut Wanted) -> (&'static str, String) {
         let slug = relic.slug();
         wanted.relics.push((slug.clone(), slug.clone()));
-        wanted.rewards.extend(self.reward_targets(relic));
+        wanted.rewards.extend(self.l.reward_targets(relic));
         let price = lazy_price_str(self.prices.relics.get(&slug));
         let copies = self.l.live.owned_copies(&relic.display);
         let have = match copies {
@@ -334,7 +311,7 @@ impl<'a> Now<'a> {
         if !self.l.mastery.set.is_known() {
             return ("Mastery unknown", format!("{have} Relic price: {price}."));
         }
-        let needed = wf_relic::needed_parts(relic, &self.ctx());
+        let needed = wf_relic::needed_parts(relic, &self.l.relic_ctx());
         if !needed.is_empty() {
             let verdict = if copies.is_some() { "Keep" } else { "Get" };
             return (verdict, format!("Drops {}, which you still need. {have}", any_of(&needed)));
@@ -342,7 +319,7 @@ impl<'a> Now<'a> {
         let prices: HashMap<String, Option<u32>> = relic
             .rewards
             .iter()
-            .filter_map(|r| Some((r.item_name.clone(), self.reward_price(&r.item_name)?)))
+            .filter_map(|r| Some((r.item_name.clone(), self.l.reward_price(self.prices.rewards, &r.item_name)?)))
             .collect();
         if copies.is_none() {
             ("Skip", format!("Nothing you need. {have}"))
@@ -446,15 +423,9 @@ fn sell_str(price: SellPrice) -> String {
     }
 }
 
-/// Whether every one of `words` starts a word of `name`.
-pub(crate) fn names_it(words: &[String], name: &str) -> bool {
-    let name = name.to_lowercase();
-    words.iter().all(|word| name.split_whitespace().any(|part| part.starts_with(word.as_str())))
-}
-
 /// "Rhino Chassis, Nova Systems or Ash Blueprint": which parts, leaving out the
 /// "Prime" they all share.
-fn any_of(parts: &[PrimePart]) -> String {
+pub(crate) fn any_of(parts: &[PrimePart]) -> String {
     let names: Vec<String> = parts.iter().map(|part| part.to_string().replace(" Prime ", " ")).collect();
     match names.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
@@ -462,11 +433,11 @@ fn any_of(parts: &[PrimePart]) -> String {
     }
 }
 
-fn percent(chance: f32) -> String {
+pub(crate) fn percent(chance: f32) -> String {
     format!("{:.0}%", chance * 100.0)
 }
 
-fn average(plat: Option<f32>) -> String {
+pub(crate) fn average(plat: Option<f32>) -> String {
     plat.map_or("…".to_string(), |plat| format!("{plat:.0}p"))
 }
 
@@ -526,7 +497,7 @@ impl NowView {
             FRESH_PRICES
         };
         for pick in picks.iter().take(fresh).chain(&squad_pick) {
-            wanted.rewards.extend(now.relic(&pick.display).map(|r| now.reward_targets(r)).unwrap_or_default());
+            wanted.rewards.extend(now.relic(&pick.display).map(|r| now.l.reward_targets(r)).unwrap_or_default());
         }
 
         let best = picks.first().filter(|p| !p.save_for_squad).cloned();
@@ -633,15 +604,15 @@ fn compare_ui(ui: &mut egui::Ui, picks: &[RunPick]) {
     });
 }
 
-/// A section's heading with a link to the tab that has the whole list.
-fn section(ui: &mut egui::Ui, title: &str, all: &str, to: Tab, tab: &mut Tab) {
+/// A section's heading, with links to the tabs that have the whole list.
+/// Returns the link clicked.
+fn section(ui: &mut egui::Ui, title: &str, links: &[&'static str]) -> Option<&'static str> {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title).size(16.0).strong());
-        if ui.link(all).clicked() {
-            *tab = to;
-        }
-    });
+        section_title(ui, title);
+        links.iter().copied().filter(|link| ui.link(*link).clicked()).last()
+    })
+    .inner
 }
 
 impl BrowseApp {
@@ -650,8 +621,8 @@ impl BrowseApp {
         let prices = NowPrices {
             rewards: &self.reward_prices,
             parts: &self.part_prices,
-            relics: &self.relics_plan_relic_prices,
-            sets: &self.relics_plan_set_prices,
+            relics: &self.relic_prices,
+            sets: &self.set_prices,
             offers: &self.offers,
         };
         let Some((rows, unknown, scanned)) = self.loaded_or_placeholder(ui, |l| {
@@ -662,14 +633,10 @@ impl BrowseApp {
         };
         self.ensure_lazy_prices(wanted.rewards, &self.reward_prices);
         self.ensure_lazy_prices(wanted.parts, &self.part_prices);
-        self.ensure_lazy_prices(wanted.relics, &self.relics_plan_relic_prices);
-        self.ensure_lazy_prices(wanted.sets, &self.relics_plan_set_prices);
+        self.ensure_lazy_prices(wanted.relics, &self.relic_prices);
+        self.ensure_lazy_prices(wanted.sets, &self.set_prices);
 
-        ui.add(
-            egui::TextEdit::singleline(&mut self.now.search)
-                .hint_text("Keep, sell or buy? Type a relic, part or Prime")
-                .desired_width(f32::INFINITY),
-        );
+        search_ui(ui, &mut self.now.search, "Keep, sell or buy? Type a relic, part or Prime");
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.now.search.trim().len() >= 2 {
                 if rows.answers.is_empty() {
@@ -689,8 +656,8 @@ impl BrowseApp {
             }
             if !scanned {
                 ui.label("No relics scanned yet.");
-                if ui.button("Scan them on the Home tab").clicked() {
-                    self.tab = Tab::Home;
+                if ui.button("Scan them in Settings").clicked() {
+                    self.tab = Tab::Settings;
                 }
                 return;
             }
@@ -698,8 +665,8 @@ impl BrowseApp {
             self.now.run_card(ui, &rows);
             compare_ui(ui, &rows.picks);
 
-            if !rows.finish.is_empty() {
-                section(ui, "Finish", "All Primes", Tab::Primes, &mut self.tab);
+            if !rows.finish.is_empty() && section(ui, "Finish", &["All Primes"]).is_some() {
+                self.tab = Tab::Primes;
             }
             for row in &rows.finish {
                 ui.horizontal_wrapped(|ui| {
@@ -724,11 +691,29 @@ impl BrowseApp {
             }
 
             if !rows.sell.is_empty() {
-                section(ui, "Sell", "All relics", Tab::Sell, &mut self.tab);
+                match section(ui, "Sell", &[RELICS_TO_SELL, PARTS_TO_SELL]) {
+                    Some(RELICS_TO_SELL) => {
+                        self.relics = RelicsView::to_sell();
+                        self.tab = Tab::Relics;
+                    }
+                    Some(_) => {
+                        self.parts = PartsView::to_sell();
+                        self.tab = Tab::Parts;
+                    }
+                    None => {}
+                }
             }
             for row in &rows.sell {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ACCENT, &row.name);
+                    if ui.link(&row.name).clicked() {
+                        if row.is_relic {
+                            self.relics.look_up(&row.name);
+                            self.tab = Tab::Relics;
+                        } else {
+                            self.parts.look_up(&row.name);
+                            self.tab = Tab::Parts;
+                        }
+                    }
                     ui.label(format!("{}. You have {}.", sell_str(row.price), row.count));
                 });
             }
@@ -838,8 +823,7 @@ pub(crate) mod tests {
             Some(&wf_data::cache::Stamped { fetched_at: wf_data::cache::now_unix(), value: owned }),
             &OwnedParts::new(parts, true),
             &Vec::new(),
-            &StaticData { index: &index, mastery: &mastery.set, quantities: &quantities, item_index: &item_index },
-            &Prices::default(),
+            &StaticData { index: &index, mastery: &mastery.set, quantities: &quantities },
             vec![fissure("Defense", 2990, false), fissure("Capture", 2980, false), fissure("Capture", 2990, true)],
         );
         Loaded {
@@ -851,7 +835,7 @@ pub(crate) mod tests {
             index: Arc::new(index),
             item_slugs: Arc::new(item_slugs(&item_index)),
             last_prices: Arc::new(prices.iter().map(|(name, plat)| (slug(name), listed_at(*plat))).collect()),
-            item_index: Arc::new(item_index),
+            vaulted_slugs: Arc::default(),
             riven_slug_by_weapon: Arc::new(HashMap::new()),
         }
     }

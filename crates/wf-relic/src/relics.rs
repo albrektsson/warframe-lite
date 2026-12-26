@@ -26,7 +26,7 @@ pub const CACHE_FILE: &str = "relics-v2.json";
 /// One reward inside a relic. `intact_chance`/`radiant_chance` are drop-chance
 /// percentages (e.g. `20.0` for 20%) at those two refinement states — fixed
 /// game-wide constants per (rarity tier, refinement state), not per relic
-/// (see issue #19's research), used to compute [`expected_value`].
+/// (see issue #19's research), used to compute what a run is worth.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelicReward {
     #[serde(rename = "itemName")]
@@ -171,67 +171,6 @@ pub struct RelicPick {
     pub unmastered: Vec<String>,
     /// Lowest market sell price in platinum, if resolved.
     pub plat: Option<u32>,
-    /// This relic's worst-off distinct unmastered Prime Part, per the
-    /// Inventory/Sell screen scan — `None` when the relic has no unmastered
-    /// rewards at all (see [`PartsOwnedSummary`]). Display-only: never
-    /// changes `unmastered`/`plat`-driven ranking or classification.
-    pub parts_owned: Option<PartsOwnedSummary>,
-}
-
-/// One relic's Sell tab owned-Prime-Part summary: the worst-off distinct
-/// unmastered Prime Part it can still drop (smallest owned/need ratio — an
-/// unscanned part, `owned: None`, always sorts worst of all — see issue #37's
-/// downstream-wiring decision), plus how many other distinct unmastered parts
-/// it can also drop, mirroring the overlay's existing "top reward, +N"
-/// truncation pattern.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PartsOwnedSummary {
-    pub part: PrimePart,
-    /// How many the player already owns — `None` means never scanned, never
-    /// `0` (see ADR-0011's "never guess an unknown quantity" precedent).
-    pub owned: Option<u32>,
-    /// How many a full build needs, if known (see ADR-0011).
-    pub need: Option<u32>,
-    /// How many *other* distinct unmastered Prime Parts this relic can also
-    /// still drop.
-    pub more: usize,
-}
-
-/// The worst-off distinct unmastered Prime Part `relic` can still drop (see
-/// [`PartsOwnedSummary`]), or `None` if it has no unmastered rewards.
-fn worst_off_part(
-    relic: &RelicInfo,
-    mastery: &MasterySet,
-    quantities: &PartQuantities,
-    owned_parts: &crate::OwnedParts,
-) -> Option<PartsOwnedSummary> {
-    let mut parts: Vec<PrimePart> = Vec::new();
-    for r in unmastered_rewards(relic, mastery) {
-        let pp = prime_part(&r.item_name);
-        if !parts.contains(&pp) {
-            parts.push(pp);
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    // Sort key: an unscanned part (owned: None) sorts first (worst of all);
-    // among scanned parts, ascending owned/need ratio (need defaults to 1
-    // when unknown) puts the least-progressed part first.
-    let key = |p: &PrimePart| -> (bool, f32) {
-        match owned_parts.count(p) {
-            None => (false, 0.0),
-            Some(o) => {
-                let need = quantities.get(p).unwrap_or(1).max(1);
-                (true, o as f32 / need as f32)
-            }
-        }
-    };
-    parts.sort_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
-    let worst = parts.remove(0);
-    let owned = owned_parts.count(&worst);
-    let need = quantities.get(&worst);
-    Some(PartsOwnedSummary { part: worst, owned, need, more: parts.len() })
 }
 
 /// The order picks rank in by value: highest plat first, then most unmastered
@@ -288,54 +227,12 @@ pub fn vaulted_rewards(relics: &RelicIndex, items: &ItemIndex) -> HashMap<String
 
 /// The relic/mastery/part catalogue and owned-parts scan, bundled by
 /// reference: these four always travel together, unchanged, through every
-/// planning call in a request (see [`sell_picks`], [`mastery_plan`]).
+/// planning call in a request (see [`mastery_plan`], [`crate::run_picks`]).
 pub struct RelicContext<'a> {
     pub index: &'a RelicIndex,
     pub mastery: &'a MasterySet,
     pub quantities: &'a PartQuantities,
     pub owned_parts: &'a crate::OwnedParts,
-}
-
-/// Every owned relic — mastered or not — as a priced, ranked [`RelicPick`],
-/// for the Sell tab: deciding which relics are worth selling rather than
-/// cracking. Unlike [`mastery_plan`] (and the full-catalogue guide behind
-/// `relics_cmd`), relics with zero Unmastered rewards are kept here — a
-/// fully-mastered relic is the clearest "sell, don't crack" case.
-///
-/// Prices come from a caller-supplied map (relic market slug →
-/// already-resolved plat, `None` where unresolved) rather than being fetched
-/// inline, keeping this pure; a slug missing from the map is treated the same
-/// as an explicit `None` — the relic still appears, unpriced.
-///
-/// `ctx.quantities` and `ctx.owned_parts` populate each pick's
-/// [`RelicPick::parts_owned`] display-only summary — they play no role in
-/// `rank`'s plat/unmastered-driven ordering.
-pub fn sell_picks(
-    owned: &HashMap<String, u32>,
-    prices: &HashMap<String, Option<u32>>,
-    ctx: &RelicContext,
-) -> Vec<RelicPick> {
-    let mut picks: Vec<RelicPick> = ctx
-        .index
-        .all()
-        .iter()
-        .filter_map(|relic| {
-            let count = *owned.get(&relic.display)?;
-            if count == 0 {
-                return None;
-            }
-            let plat = prices.get(&relic.slug()).copied().flatten();
-            Some(RelicPick {
-                display: relic.display.clone(),
-                count,
-                unmastered: relic.unmastered(ctx.mastery),
-                plat,
-                parts_owned: worst_off_part(relic, ctx.mastery, ctx.quantities, ctx.owned_parts),
-            })
-        })
-        .collect();
-    rank(&mut picks);
-    picks
 }
 
 /// Whether a relic reward name is an actual prime part — as opposed to a
@@ -358,63 +255,6 @@ pub(crate) fn unmastered_rewards<'a>(
             && is_prime_reward(&r.item_name)
             && !mastery.is_mastered(&r.item_name)
     })
-}
-
-/// A relic's rewards that are real prime parts the player has already
-/// mastered — the Farm tab's candidate pool, the mirror image of
-/// [`unmastered_rewards`].
-fn mastered_rewards<'a>(
-    relic: &'a RelicInfo,
-    mastery: &'a MasterySet,
-) -> impl Iterator<Item = &'a RelicReward> {
-    relic.rewards.iter().filter(move |r| {
-        crate::untradable_label(&r.item_name).is_none()
-            && is_prime_reward(&r.item_name)
-            && mastery.is_mastered(&r.item_name)
-    })
-}
-
-/// One owned relic's most profitable already-mastered drop: crack the relic
-/// and sell this specific part instead of selling the relic itself — and,
-/// since it names the *one* best reward, a natural relic to organize a
-/// 4-player "radiant share" around to maximize the odds of rolling it.
-#[derive(Debug, Clone)]
-pub struct FarmPick {
-    /// Relic label, e.g. "Axi H3".
-    pub display: String,
-    /// How many the player owns.
-    pub count: u32,
-    /// The already-mastered reward name this relic can drop with the highest
-    /// resolved market price, e.g. "Atlas Prime Neuroptics Blueprint".
-    pub best_reward: String,
-    /// Market sell price in platinum of `best_reward`, if resolved.
-    pub plat: Option<u32>,
-    /// Drop rarity of `best_reward` within this relic (Common/Uncommon/Rare).
-    pub rarity: String,
-}
-
-/// The distinct already-mastered prime reward names among the player's owned
-/// relics — the set of item names the Farm tab needs a market price for.
-/// Kept separate from [`farm_picks`] so pricing (a network concern) happens
-/// once at the caller before ranking, mirroring [`sell_picks`]'s split from
-/// its caller's price-fetch loop.
-pub fn farm_reward_names(
-    owned: &HashMap<String, u32>,
-    index: &RelicIndex,
-    mastery: &MasterySet,
-) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for relic in index.all() {
-        if owned.get(&relic.display).copied().unwrap_or(0) == 0 {
-            continue;
-        }
-        for r in mastered_rewards(relic, mastery) {
-            if !names.contains(&r.item_name) {
-                names.push(r.item_name.clone());
-            }
-        }
-    }
-    names
 }
 
 /// Reward item names — every tradable prime part, mastered or not — from
@@ -443,43 +283,6 @@ pub fn active_tier_reward_names(
         }
     }
     names
-}
-
-/// For every owned relic with at least one already-mastered prime reward, the
-/// single highest-value pick — the basis of the Farm tab. Ranked by that
-/// reward's price, highest first.
-///
-/// Prices come from a caller-supplied map (reward item name →
-/// already-resolved plat, `None` where unresolved) rather than being fetched
-/// inline, keeping this pure; a name missing from the map is treated the same
-/// as an explicit `None`.
-pub fn farm_picks(
-    owned: &HashMap<String, u32>,
-    prices: &HashMap<String, Option<u32>>,
-    index: &RelicIndex,
-    mastery: &MasterySet,
-) -> Vec<FarmPick> {
-    let mut picks: Vec<FarmPick> = index
-        .all()
-        .iter()
-        .filter_map(|relic| {
-            let count = *owned.get(&relic.display)?;
-            if count == 0 {
-                return None;
-            }
-            let best = mastered_rewards(relic, mastery)
-                .max_by_key(|r| prices.get(&r.item_name).copied().flatten().unwrap_or(0))?;
-            Some(FarmPick {
-                display: relic.display.clone(),
-                count,
-                best_reward: best.item_name.clone(),
-                plat: prices.get(&best.item_name).copied().flatten(),
-                rarity: best.rarity.clone(),
-            })
-        })
-        .collect();
-    picks.sort_by_key(|p| std::cmp::Reverse(p.plat.unwrap_or(0)));
-    picks
 }
 
 /// One entry in the full Mastery browser: a built prime and whether it's been
@@ -593,7 +396,7 @@ pub(crate) type PrimeRelicEvidence =
 
 /// Walk every relic the player has any evidence for (confirmed or seen-only),
 /// grouping its still-unmastered rewards by [`PrimePart`] — the shared core of
-/// [`mastery_plan`] and [`crate::bom::buy_or_farm_plan`], which both need "which
+/// [`mastery_plan`] and [`crate::bom_plans`], which both need "which
 /// relics can still drop this prime's parts" but differ in which primes/parts
 /// they surface. Also returns, per prime, each contributing relic's evidence
 /// (deduped per relic even when it drops more than one of that prime's parts)
@@ -628,43 +431,19 @@ pub(crate) fn relic_sourced_parts(
     (by_prime, prime_relic_evidence)
 }
 
-/// One relic that can drop a given [`PrimePart`], regardless of whether the
-/// player owns it — a candidate to buy or farm, not a report of what's
-/// already held (contrast [`PrimeRelicSource`]).
-#[derive(Debug, Clone)]
-pub struct RelicOption {
-    pub relic_display: String,
-    /// Lowest market sell price in platinum, if resolved.
-    pub plat: Option<u32>,
-}
-
-/// Every relic in the catalogue that can still drop each still-unmastered
-/// [`PrimePart`] — ownership-independent, so it can name a relic to go buy or
-/// farm even when the player owns none of it yet (unlike
-/// [`relic_sourced_parts`], which only walks relics the player has evidence
-/// for). Cheapest first within each part.
-pub(crate) fn all_relic_sources(
-    prices: &HashMap<String, Option<u32>>,
-    index: &RelicIndex,
-    mastery: &MasterySet,
-) -> HashMap<PrimePart, Vec<RelicOption>> {
-    let mut by_part: HashMap<PrimePart, Vec<RelicOption>> = HashMap::new();
+/// Every relic in the catalogue that can drop each still-unmastered
+/// [`PrimePart`], owned or not (unlike [`relic_sourced_parts`]), by name.
+pub(crate) fn all_relic_sources(index: &RelicIndex, mastery: &MasterySet) -> HashMap<PrimePart, Vec<String>> {
+    let mut by_part: HashMap<PrimePart, Vec<String>> = HashMap::new();
     for relic in index.all() {
-        let plat = prices.get(&relic.slug()).copied().flatten();
-        let mut seen: Vec<PrimePart> = Vec::new();
-        for r in unmastered_rewards(relic, mastery) {
-            let pp = prime_part(&r.item_name);
-            if seen.contains(&pp) {
-                continue;
-            }
-            seen.push(pp.clone());
-            by_part.entry(pp).or_default().push(RelicOption { relic_display: relic.display.clone(), plat });
+        let parts: HashSet<PrimePart> =
+            unmastered_rewards(relic, mastery).map(|r| prime_part(&r.item_name)).collect();
+        for part in parts {
+            by_part.entry(part).or_default().push(relic.display.clone());
         }
     }
-    for options in by_part.values_mut() {
-        options.sort_by(|a, b| {
-            a.plat.unwrap_or(u32::MAX).cmp(&b.plat.unwrap_or(u32::MAX)).then_with(|| a.relic_display.cmp(&b.relic_display))
-        });
+    for relics in by_part.values_mut() {
+        relics.sort();
     }
     by_part
 }
@@ -677,8 +456,7 @@ pub(crate) fn all_relic_sources(
 ///
 /// Prices come from caller-supplied maps (relic market slug → already-resolved
 /// plat, built-prime name → already-resolved Set plat; `None` where
-/// unresolved) rather than being fetched inline, keeping this pure and
-/// mirroring [`sell_picks`]; a key missing from either map is treated the same
+/// unresolved) rather than being fetched inline, keeping this pure; a key missing from either map is treated the same
 /// as an explicit `None`.
 ///
 /// `ctx.owned_parts` is the Inventory/Sell screen's scanned owned-Prime-Part
@@ -844,36 +622,6 @@ async fn fetch(client: &reqwest::Client) -> anyhow::Result<Vec<RelicInfo>> {
     crate::wfcd::non_empty("relic tables", merge_intact_radiant(file.relics))
 }
 
-/// Which refinement state's drop chance [`expected_value`] weights by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvRefinement {
-    Intact,
-    Radiant,
-}
-
-/// Drop-chance-weighted expected plat value of `rewards` at `refinement`:
-/// `Σ price_i × chance_i / 100`. `prices` maps reward item name to its
-/// resolved market price (`None` = checked, no listing — contributes `0`, a
-/// real outcome, not "unknown"). Returns `None` if any reward in `rewards`
-/// has no entry in `prices` at all (still loading), so the caller can show a
-/// loading state instead of an EV computed from partial data.
-pub fn expected_value(
-    rewards: &[RelicReward],
-    prices: &HashMap<String, Option<u32>>,
-    refinement: EvRefinement,
-) -> Option<f32> {
-    let mut total = 0.0;
-    for r in rewards {
-        let price = (*prices.get(&r.item_name)?).unwrap_or(0);
-        let chance = match refinement {
-            EvRefinement::Intact => r.intact_chance,
-            EvRefinement::Radiant => r.radiant_chance,
-        };
-        total += chance / 100.0 * price as f32;
-    }
-    Some(total)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,24 +638,6 @@ mod tests {
                 .map(|n| RelicReward {
                     item_name: n.to_string(),
                     rarity: String::new(),
-                    intact_chance: 0.0,
-                    radiant_chance: 0.0,
-                })
-                .collect(),
-        }
-    }
-
-    fn relic_with_rarity(display: &str, rewards: &[(&str, &str)]) -> RelicInfo {
-        let (tier, code) = display.split_once(' ').unwrap();
-        RelicInfo {
-            tier: tier.to_string(),
-            code: code.to_string(),
-            display: display.to_string(),
-            rewards: rewards
-                .iter()
-                .map(|(n, r)| RelicReward {
-                    item_name: n.to_string(),
-                    rarity: r.to_string(),
                     intact_chance: 0.0,
                     radiant_chance: 0.0,
                 })
@@ -983,55 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn expected_value_weights_prices_by_drop_chance() {
-        let rewards = vec![
-            RelicReward {
-                item_name: "A".to_string(),
-                rarity: "Uncommon".to_string(),
-                intact_chance: 25.33,
-                radiant_chance: 16.67,
-            },
-            RelicReward {
-                item_name: "B".to_string(),
-                rarity: "Rare".to_string(),
-                intact_chance: 2.0,
-                radiant_chance: 10.0,
-            },
-        ];
-        let prices = HashMap::from([("A".to_string(), Some(10)), ("B".to_string(), Some(100))]);
-        let intact = expected_value(&rewards, &prices, EvRefinement::Intact).unwrap();
-        // 0.2533*10 + 0.02*100 = 2.533 + 2.0
-        assert!((intact - 4.533).abs() < 0.001);
-        let radiant = expected_value(&rewards, &prices, EvRefinement::Radiant).unwrap();
-        // 0.1667*10 + 0.10*100 = 1.667 + 10.0
-        assert!((radiant - 11.667).abs() < 0.001);
-    }
-
-    #[test]
-    fn expected_value_treats_an_unlisted_reward_as_zero_not_unknown() {
-        let rewards = vec![RelicReward {
-            item_name: "A".to_string(),
-            rarity: "Uncommon".to_string(),
-            intact_chance: 25.33,
-            radiant_chance: 16.67,
-        }];
-        let prices = HashMap::from([("A".to_string(), None)]);
-        assert_eq!(expected_value(&rewards, &prices, EvRefinement::Intact), Some(0.0));
-    }
-
-    #[test]
-    fn expected_value_is_none_when_a_reward_has_no_price_entry_at_all() {
-        let rewards = vec![RelicReward {
-            item_name: "A".to_string(),
-            rarity: "Uncommon".to_string(),
-            intact_chance: 25.33,
-            radiant_chance: 16.67,
-        }];
-        let prices = HashMap::new();
-        assert_eq!(expected_value(&rewards, &prices, EvRefinement::Intact), None);
-    }
-
-    #[test]
     fn slug_is_market_form() {
         assert_eq!(relic("Axi H3", &[]).slug(), "axi_h3_relic");
         assert_eq!(relic("Requiem I", &[]).slug(), "requiem_i_relic");
@@ -1084,197 +765,13 @@ mod tests {
     #[test]
     fn rank_orders_by_plat_then_unmastered() {
         let mut picks = vec![
-            RelicPick { display: "A".into(), count: 1, unmastered: vec!["x".into()], plat: Some(10), parts_owned: None },
-            RelicPick { display: "B".into(), count: 1, unmastered: vec!["x".into(), "y".into()], plat: Some(25), parts_owned: None },
-            RelicPick { display: "C".into(), count: 1, unmastered: vec!["x".into(), "y".into()], plat: Some(25), parts_owned: None },
+            RelicPick { display: "A".into(), count: 1, unmastered: vec!["x".into()], plat: Some(10) },
+            RelicPick { display: "B".into(), count: 1, unmastered: vec!["x".into(), "y".into()], plat: Some(25) },
+            RelicPick { display: "C".into(), count: 1, unmastered: vec!["x".into(), "y".into()], plat: Some(25) },
         ];
         rank(&mut picks);
         assert_eq!(picks[0].display, "B"); // 25p, 2 unmastered (stable vs C)
         assert_eq!(picks[2].display, "A"); // lowest plat last
-    }
-
-    #[test]
-    fn sell_picks_includes_fully_mastered_relics() {
-        // Meso E1's only reward is mastered, so it has zero unmastered rewards
-        // — mastery_plan/relics_cmd would hide it, but the Sell tab must show
-        // it: a fully-mastered relic is the clearest "sell, don't crack" case.
-        let idx = RelicIndex::new(vec![relic("Meso E1", &["Ember Prime Blueprint"])]);
-        let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
-        let owned = HashMap::from([("Meso E1".to_string(), 3)]);
-        let prices = HashMap::from([("meso_e1_relic".to_string(), Some(12))]);
-
-        let picks = sell_picks(
-            &owned,
-            &prices,
-            &RelicContext {
-                index: &idx,
-                mastery: &mastery,
-                quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedParts::default(),
-            },
-        );
-
-        assert_eq!(picks.len(), 1);
-        assert_eq!(picks[0].display, "Meso E1");
-        assert_eq!(picks[0].count, 3);
-        assert!(picks[0].unmastered.is_empty());
-        assert_eq!(picks[0].plat, Some(12));
-    }
-
-    #[test]
-    fn sell_picks_unresolved_price_is_none_not_dropped() {
-        let idx = RelicIndex::new(vec![relic("Axi H3", &["Volt Prime Blueprint"])]);
-        let owned = HashMap::from([("Axi H3".to_string(), 1)]);
-        let prices = HashMap::new(); // never resolved (timeout/error)
-
-        let picks = sell_picks(
-            &owned,
-            &prices,
-            &RelicContext {
-                index: &idx,
-                mastery: &MasterySet::of_primes_for_test(&[]),
-                quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedParts::default(),
-            },
-        );
-
-        assert_eq!(picks.len(), 1);
-        assert_eq!(picks[0].plat, None);
-    }
-
-    #[test]
-    fn sell_picks_sorted_by_price_descending_and_excludes_unowned() {
-        let idx = RelicIndex::new(vec![
-            relic("Axi A1", &["Volt Prime Blueprint"]),
-            relic("Meso B2", &["Rhino Prime Blueprint"]),
-            relic("Lith C3", &["Loki Prime Blueprint"]), // not owned — must be excluded
-        ]);
-        let owned = HashMap::from([
-            ("Axi A1".to_string(), 2),
-            ("Meso B2".to_string(), 1),
-            ("Lith C3".to_string(), 0), // owned key present but zero count — excluded too
-        ]);
-        let prices = HashMap::from([
-            ("axi_a1_relic".to_string(), Some(15)),
-            ("meso_b2_relic".to_string(), Some(40)),
-        ]);
-
-        let picks = sell_picks(
-            &owned,
-            &prices,
-            &RelicContext {
-                index: &idx,
-                mastery: &MasterySet::of_primes_for_test(&[]),
-                quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedParts::default(),
-            },
-        );
-
-        assert_eq!(picks.iter().map(|p| p.display.as_str()).collect::<Vec<_>>(), vec!["Meso B2", "Axi A1"]);
-    }
-
-    #[test]
-    fn sell_picks_parts_owned_is_none_for_a_fully_mastered_relic() {
-        let idx = RelicIndex::new(vec![relic("Meso E1", &["Ember Prime Blueprint"])]);
-        let mastery =
-            MasterySet::of_primes_for_test(&["Ember Prime"]);
-        let owned = HashMap::from([("Meso E1".to_string(), 3)]);
-
-        let picks = sell_picks(
-            &owned,
-            &HashMap::new(),
-            &RelicContext {
-                index: &idx,
-                mastery: &mastery,
-                quantities: &PartQuantities::empty(),
-                owned_parts: &crate::OwnedParts::default(),
-            },
-        );
-
-        assert_eq!(picks[0].parts_owned, None);
-    }
-
-    #[test]
-    fn sell_picks_parts_owned_picks_the_worst_off_part_and_counts_the_rest() {
-        // Two distinct unmastered parts: Barrel is scanned (2/2 = fully
-        // covered), Link has never been scanned (unknown → always worst).
-        let idx = RelicIndex::new(vec![relic(
-            "Axi C3",
-            &["Afuris Prime Barrel", "Afuris Prime Link"],
-        )]);
-        let owned = HashMap::from([("Axi C3".to_string(), 1)]);
-        let quantities = PartQuantities::from_entries_for_test(vec![(
-            "Afuris Prime".to_string(),
-            "Barrel".to_string(),
-            2,
-        )]);
-        let mut owned_parts = crate::OwnedPrimeParts::new();
-        crate::owned_parts::apply_count(
-            &mut owned_parts,
-            &PrimePart { prime: "Afuris Prime".to_string(), part: "Barrel".to_string() },
-            2,
-            crate::owned::Source::Ocr,
-        );
-
-        let picks = sell_picks(
-            &owned,
-            &HashMap::new(),
-            &RelicContext {
-                index: &idx,
-                mastery: &MasterySet::of_primes_for_test(&[]),
-                quantities: &quantities,
-                owned_parts: &crate::OwnedParts::new(owned_parts, false),
-            },
-        );
-
-        let summary = picks[0].parts_owned.as_ref().unwrap();
-        assert_eq!(summary.part.part, "Link"); // unscanned always sorts worst
-        assert_eq!(summary.owned, None);
-        assert_eq!(summary.more, 1); // Barrel is the one other unmastered part
-    }
-
-    #[test]
-    fn sell_picks_parts_owned_ranks_by_owned_need_ratio_when_both_are_scanned() {
-        let idx = RelicIndex::new(vec![relic(
-            "Axi C3",
-            &["Afuris Prime Barrel", "Afuris Prime Link"],
-        )]);
-        let owned = HashMap::from([("Axi C3".to_string(), 1)]);
-        let quantities = PartQuantities::from_entries_for_test(vec![
-            ("Afuris Prime".to_string(), "Barrel".to_string(), 2),
-            ("Afuris Prime".to_string(), "Link".to_string(), 2),
-        ]);
-        let mut owned_parts = crate::OwnedPrimeParts::new();
-        // Barrel: 1/2 = 0.5 ratio. Link: 2/2 = 1.0 ratio — Barrel is worse off.
-        crate::owned_parts::apply_count(
-            &mut owned_parts,
-            &PrimePart { prime: "Afuris Prime".to_string(), part: "Barrel".to_string() },
-            1,
-            crate::owned::Source::Ocr,
-        );
-        crate::owned_parts::apply_count(
-            &mut owned_parts,
-            &PrimePart { prime: "Afuris Prime".to_string(), part: "Link".to_string() },
-            2,
-            crate::owned::Source::Ocr,
-        );
-
-        let picks = sell_picks(
-            &owned,
-            &HashMap::new(),
-            &RelicContext {
-                index: &idx,
-                mastery: &MasterySet::of_primes_for_test(&[]),
-                quantities: &quantities,
-                owned_parts: &crate::OwnedParts::new(owned_parts, false),
-            },
-        );
-
-        let summary = picks[0].parts_owned.as_ref().unwrap();
-        assert_eq!(summary.part.part, "Barrel");
-        assert_eq!(summary.owned, Some(1));
-        assert_eq!(summary.need, Some(2));
-        assert_eq!(summary.more, 1);
     }
 
     #[test]
@@ -1651,27 +1148,6 @@ mod tests {
     }
 
     #[test]
-    fn farm_reward_names_lists_distinct_mastered_prime_rewards_of_owned_relics() {
-        let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
-        let idx = RelicIndex::new(vec![
-            relic(
-                "Meso E1",
-                &["Ember Prime Blueprint", "Ember Prime Systems Blueprint", "Trinity Prime Blueprint"],
-            ),
-            relic("Axi A1", &["Volt Prime Blueprint"]), // not owned
-        ]);
-        let owned = HashMap::from([("Meso E1".to_string(), 2)]);
-
-        let names = farm_reward_names(&owned, &idx, &mastery);
-
-        assert_eq!(names.len(), 2);
-        assert!(names.contains(&"Ember Prime Blueprint".to_string()));
-        assert!(names.contains(&"Ember Prime Systems Blueprint".to_string()));
-        assert!(!names.iter().any(|n| n.contains("Trinity"))); // not mastered
-        assert!(!names.iter().any(|n| n.contains("Volt"))); // not owned
-    }
-
-    #[test]
     fn active_tier_reward_names_requires_both_owned_and_an_active_tier() {
         let idx = RelicIndex::new(vec![
             relic("Axi A1", &["Volt Prime Blueprint", "Volt Prime Systems Blueprint", "Forma Blueprint"]),
@@ -1692,81 +1168,6 @@ mod tests {
         assert!(names.contains(&"Volt Prime Systems Blueprint".to_string()));
         assert!(!names.iter().any(|n| n.contains("Ember"))); // active tier, not owned
         assert!(!names.iter().any(|n| n.contains("Trinity"))); // owned, tier not active
-    }
-
-    #[test]
-    fn farm_picks_selects_the_highest_priced_mastered_reward_per_relic() {
-        let mastery = MasterySet::of_primes_for_test(&["Ember Prime", "Trinity Prime"]);
-        let idx = RelicIndex::new(vec![relic_with_rarity(
-            "Meso E1",
-            &[
-                ("Ember Prime Blueprint", "Common"),
-                ("Ember Prime Systems Blueprint", "Uncommon"),
-                ("Trinity Prime Blueprint", "Rare"),
-            ],
-        )]);
-        let owned = HashMap::from([("Meso E1".to_string(), 3)]);
-        let prices = HashMap::from([
-            ("Ember Prime Blueprint".to_string(), Some(5)),
-            ("Ember Prime Systems Blueprint".to_string(), Some(40)),
-            ("Trinity Prime Blueprint".to_string(), Some(20)),
-        ]);
-
-        let picks = farm_picks(&owned, &prices, &idx, &mastery);
-
-        assert_eq!(picks.len(), 1);
-        assert_eq!(picks[0].display, "Meso E1");
-        assert_eq!(picks[0].count, 3);
-        assert_eq!(picks[0].best_reward, "Ember Prime Systems Blueprint");
-        assert_eq!(picks[0].plat, Some(40));
-        assert_eq!(picks[0].rarity, "Uncommon");
-    }
-
-    #[test]
-    fn farm_picks_excludes_relics_with_no_mastered_reward_and_unowned_relics() {
-        let idx = RelicIndex::new(vec![
-            relic("Axi A1", &["Volt Prime Blueprint"]), // owned, nothing mastered
-            relic("Lith C3", &["Loki Prime Blueprint"]), // not owned
-        ]);
-        let owned = HashMap::from([("Axi A1".to_string(), 1), ("Lith C3".to_string(), 0)]);
-
-        let picks = farm_picks(&owned, &HashMap::new(), &idx, &MasterySet::of_primes_for_test(&[]));
-
-        assert!(picks.is_empty());
-    }
-
-    #[test]
-    fn farm_picks_ranked_by_price_descending() {
-        let mastery = MasterySet::of_primes_for_test(&["Ember Prime", "Volt Prime"]);
-        let idx = RelicIndex::new(vec![
-            relic("Meso E1", &["Ember Prime Blueprint"]),
-            relic("Axi A1", &["Volt Prime Blueprint"]),
-        ]);
-        let owned = HashMap::from([("Meso E1".to_string(), 1), ("Axi A1".to_string(), 1)]);
-        let prices = HashMap::from([
-            ("Ember Prime Blueprint".to_string(), Some(10)),
-            ("Volt Prime Blueprint".to_string(), Some(50)),
-        ]);
-
-        let picks = farm_picks(&owned, &prices, &idx, &mastery);
-
-        assert_eq!(
-            picks.iter().map(|p| p.display.as_str()).collect::<Vec<_>>(),
-            vec!["Axi A1", "Meso E1"]
-        );
-    }
-
-    #[test]
-    fn farm_picks_unresolved_price_is_none_not_dropped() {
-        let mastery =
-            MasterySet::of_primes_for_test(&["Ember Prime"]);
-        let idx = RelicIndex::new(vec![relic("Meso E1", &["Ember Prime Blueprint"])]);
-        let owned = HashMap::from([("Meso E1".to_string(), 1)]);
-
-        let picks = farm_picks(&owned, &HashMap::new(), &idx, &mastery);
-
-        assert_eq!(picks.len(), 1);
-        assert_eq!(picks[0].plat, None);
     }
 
     fn catalogue_item(slug: &str, name: &str, vaulted: bool) -> wf_data::items::Item {

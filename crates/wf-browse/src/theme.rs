@@ -6,21 +6,13 @@ use crate::*;
 /// distinct from both egui's default blue and Warframe's own UI palette.
 pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(64, 176, 174);
 
-/// Mastered-status color.
+/// For a riven's buff, or one worth keeping.
 pub(crate) const MASTERED_COLOR: egui::Color32 = egui::Color32::from_rgb(120, 200, 140);
 
-/// Unmastered-status color: muted, not alarming — there's nothing wrong with
-/// an unmastered prime, it's just the thing being tracked.
-pub(crate) const UNMASTERED_COLOR: egui::Color32 = egui::Color32::from_gray(150);
-
-/// Negative-signal color: a Riven curse line, or (via [`verdict_color`]) a
-/// "likely dissolve" Verdict — an actionable negative, distinct from
-/// [`UNMASTERED_COLOR`]'s neutral abstain. Was previously an inline literal
-/// only `verdict_color` used; promoted to a named constant so the Rivens
-/// tab's per-stat coloring reuses the exact same red instead of drifting.
+/// For a riven's curse, or one that isn't worth keeping.
 pub(crate) const NEGATIVE_COLOR: egui::Color32 = egui::Color32::from_rgb(210, 100, 90);
 
-/// Warframe's own reward-rarity colors, reused so the Farm tab reads the same
+/// Warframe's own reward-rarity colors, reused so the Relics tab reads the same
 /// way the in-game reward screen does.
 pub(crate) const RARITY_COMMON_COLOR: egui::Color32 = egui::Color32::from_gray(210);
 
@@ -44,7 +36,7 @@ pub(crate) fn apply_theme(ctx: &egui::Context, font_scale: f32) {
 
 /// Scale every egui text style's font size by `font_scale` off of egui's own
 /// defaults (`1.0` = unscaled) — called once at launch and again live on
-/// every `Self::home_overview_tab` UI-text-size slider frame, so dragging it
+/// every frame the text size slider in Settings moves, so dragging it
 /// previews immediately instead of waiting for a restart. Only size is
 /// user-configurable, not family: egui only bundles one proportional face
 /// (Ubuntu-Light) and one monospace face (Hack) itself, and offering a real
@@ -96,15 +88,6 @@ pub(crate) fn style_theme(style: &mut egui::Style) {
     // under the bar and gets visually clipped by it. Solid reserves real
     // space for the bar instead, at the cost of a few px of content width.
     style.spacing.scroll = egui::style::ScrollStyle::solid();
-}
-
-/// Warframe's own in-game reward-rarity color for a drop-table rarity string.
-pub(crate) fn rarity_color(rarity: &str) -> egui::Color32 {
-    match rarity.to_ascii_lowercase().as_str() {
-        "rare" => RARITY_RARE_COLOR,
-        "uncommon" => RARITY_UNCOMMON_COLOR,
-        _ => RARITY_COMMON_COLOR,
-    }
 }
 
 /// Colour for stale (past [`wf_relic::STALE_AFTER`]) freshness text.

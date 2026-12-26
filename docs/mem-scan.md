@@ -29,7 +29,7 @@ Three ways to trigger the same scan, all equally consenting (a deliberate
 click or invocation, no separate confirmation prompt):
 
 - `wf-lite mem-scan` on the command line.
-- `wf-lite browse`'s **Home** tab has a **Scan Memory** button that runs the
+- `wf-lite browse`'s **Settings** tab has a **Scan Memory** button that runs the
   scan in-process and shows the same permission guidance on failure.
 - The tray icon's right-click menu has a matching **Scan Memory** item, which
   instead re-execs `wf-lite mem-scan` as a child process (the tray

@@ -34,7 +34,7 @@ pub fn save(wishlist: &Wishlist) -> anyhow::Result<()> {
 
 /// A Prime Part's wishlist key, e.g. `PrimePart { prime: "Ember Prime",
 /// part: "Systems" }` → `"Ember Prime Systems"`. The same key is used both to
-/// mark/unmark a part on `wf-browse`'s Mastery tab and to test membership
+/// pin a Prime on `wf-browse`'s Primes tab and to test membership
 /// against a reward row's matched name (via [`crate::prime_part::prime_part`]).
 pub fn key(part: &PrimePart) -> String {
     part.to_string()

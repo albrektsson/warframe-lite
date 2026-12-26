@@ -1,5 +1,4 @@
-//! Per-Prime-Part market info (vaulted status + ducat value) for the
-//! Equipment category-tree view.
+//! Per-Prime-Part market info: vaulted status and ducat value.
 //!
 //! Both facts live on the warframe.market item catalogue
 //! ([`wf_data::items::Item`]); [`resolve`] joins them to the parts
@@ -11,9 +10,7 @@ use crate::index::ItemIndex;
 use crate::prime_part::{prime_part, PrimePart};
 use crate::part_quantities::PartQuantities;
 
-/// A part's resolved market facts — both already fetched via the item
-/// catalogue but never surfaced in `wf-browse` before the Equipment
-/// category-tree view.
+/// A part's resolved market facts.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PartMarketInfo {
     pub vaulted: bool,

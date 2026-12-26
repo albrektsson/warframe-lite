@@ -14,8 +14,7 @@
 //! can be started/stopped/crash-isolated independently of the tray. There is at
 //! most one overlay per user, whoever starts it (see [`wf_data::config::control`]).
 //!
-//! `settings` is an alias for `browse` (#72): settings live on that window's
-//! Home tab.
+//! `settings` is `browse`, opened on that window's Settings tab (#72).
 
 use anyhow::Result;
 use wf_data::config::Config;
@@ -88,12 +87,8 @@ async fn main() -> Result<()> {
         Some("mastery") => return account::mastery_cmd(&config).await,
         Some("set-account") => return account::set_account_cmd(&config_path),
         Some("detect-account") => return account::detect_account_cmd(&config, &config_path).await,
-        // `settings` now opens the same browse window as `browse` (#72):
-        // Settings became a tab inside `wf-browse` rather than its own
-        // window, so this is a harmless alias for any existing muscle-memory
-        // or scripts — it doesn't auto-select the Settings tab, landing on
-        // the new default Home tab instead, same as `browse`.
-        Some("settings") | Some("browse") => return run_browse(),
+        Some("browse") => return run_browse(false),
+        Some("settings") => return run_browse(true),
         // No subcommand behaves like `tray`: launch the tray, which
         // auto-starts the overlay when the game window appears (#69).
         None | Some("tray") => return tray::run().await,
@@ -154,8 +149,9 @@ RUN IT
     tray                  Tray icon: waits for the game, auto-runs the overlay
                            (also what a bare `wf-lite`, with no command, runs)
     overlay               Show the live overlay (live fissures + relic picker)
-    browse                Open the mastery/relic browser (Home/Mastery/Relics/
-                           Sell/Settings — `settings` is an alias for this)
+    browse                Open the window: what to run, finish and sell now, and
+                           tabs for Primes, relics, parts and rivens
+    settings              The same window, opened on its Settings tab
     toggle | show | hide  Show/hide a running overlay
     copy                  Copy the current best-pick reward (name + plat) to the clipboard
 
@@ -227,9 +223,7 @@ fn capture_window(out: Option<String>) -> Result<()> {
 
 /// Run the browse window in-process (the `wf_browse` crate is linked into
 /// `wf-lite`, not shelled out to as a separate installed binary — see #69).
-/// Both `wf-lite`'s `browse` subcommand and its `settings` alias (#72: the
-/// standalone settings window was folded into `wf-browse`'s tab bar) land
-/// here.
+/// The `settings` subcommand opens it on its Settings tab.
 ///
 /// Called directly (not via `spawn_blocking`, unlike `run_overlay`'s calloop
 /// loop): `eframe`/`winit` panics if its event loop is created off the
@@ -241,6 +235,6 @@ fn capture_window(out: Option<String>) -> Result<()> {
 /// itself, so a direct, synchronous call here blocks that same thread until
 /// the window closes — fine, since this is the last thing `main` does
 /// before returning; nothing else needs that thread meanwhile.
-fn run_browse() -> Result<()> {
-    wf_browse::run().map_err(|e| anyhow::anyhow!("browse window failed: {e}"))
+fn run_browse(open_settings: bool) -> Result<()> {
+    wf_browse::run(open_settings).map_err(|e| anyhow::anyhow!("browse window failed: {e}"))
 }

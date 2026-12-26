@@ -3,8 +3,6 @@
 
 use std::cmp::Reverse;
 
-use egui::collapsing_header::{paint_default_icon, CollapsingState};
-
 use crate::*;
 
 /// Relics named per part before the rest become a count.
@@ -40,6 +38,13 @@ impl Default for PrimesView {
     }
 }
 
+/// What the tab reads its prices from.
+struct PrimePrices<'a> {
+    parts: &'a LazyPrices,
+    /// By built Prime.
+    sets: &'a LazyPrices,
+}
+
 /// One Prime in the list.
 #[derive(Debug)]
 struct PrimeRow {
@@ -50,6 +55,8 @@ struct PrimeRow {
     /// parts are no longer needed.
     progress: Option<(usize, usize)>,
     missing: Vec<MissingPart>,
+    /// Lowest price for the whole Set.
+    set: Lazy<u32>,
 }
 
 #[derive(Debug)]
@@ -79,6 +86,28 @@ impl PrimeRow {
         Lazy::Ready(Some(total))
     }
 
+    /// The cheapest way to buy what's missing. `Ready(None)` if there's none.
+    fn cheapest(&self) -> Lazy<u32> {
+        match (self.cost(), self.set) {
+            (Lazy::Ready(Some(rest)), Lazy::Ready(Some(set))) => Lazy::Ready(Some(rest.min(set))),
+            (Lazy::Ready(None), set) => set,
+            (rest, _) => rest,
+        }
+    }
+
+    /// What buying what's missing costs, with the Set's price to compare.
+    fn offer(&self) -> String {
+        match (self.cost(), self.set) {
+            (Lazy::Ready(None), Lazy::Ready(None)) => "not all for sale".to_string(),
+            (Lazy::Ready(None), set) => format!("buy the set: {}", lazy_price_str(set)),
+            (Lazy::Ready(Some(rest)), Lazy::Ready(Some(set))) if set <= rest => {
+                format!("buy the set: {set}p (missing parts {rest}p)")
+            }
+            (rest, Lazy::Ready(None)) => format!("buy the rest: {}", lazy_price_str(rest)),
+            (rest, set) => format!("buy the rest: {} (set {})", lazy_price_str(rest), lazy_price_str(set)),
+        }
+    }
+
     fn summary(&self) -> String {
         if self.mastered == Some(true) {
             return "Mastered".to_string();
@@ -101,17 +130,8 @@ impl PrimesView {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.add(
-            egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Filter by Prime or part")
-                .desired_width(f32::INFINITY),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.category, None, "All types");
-            for category in CATEGORY_ORDER.into_iter().filter(|c| *c != EquipmentCategory::Other) {
-                ui.selectable_value(&mut self.category, Some(category), category.label());
-            }
-        });
+        search_ui(ui, &mut self.search, "Filter by Prime or part");
+        category_ui(ui, &mut self.category);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.show, Show::NotMastered, "Not mastered");
             ui.selectable_value(&mut self.show, Show::Pinned, "Pinned");
@@ -138,8 +158,8 @@ impl PrimesView {
     }
 
     /// The Primes to list: pinned ones first, then those still to be mastered.
-    fn rows(&self, l: &Loaded, prices: &LazyPrices, wishlist: &wf_relic::Wishlist) -> Vec<PrimeRow> {
-        let words: Vec<String> = self.search.to_lowercase().split_whitespace().map(str::to_string).collect();
+    fn rows(&self, l: &Loaded, prices: &PrimePrices, wishlist: &wf_relic::Wishlist) -> Vec<PrimeRow> {
+        let words = words_of(&self.search);
         let pinned = wf_relic::pinned_primes(wishlist);
         let plans: HashMap<&str, &wf_relic::BomPlan> =
             l.live.bom_plans.iter().map(|plan| (plan.prime.as_str(), plan)).collect();
@@ -165,7 +185,8 @@ impl PrimesView {
                     mastered: e.mastered,
                     pinned: pinned.contains(&e.prime),
                     progress: plan.map(|plan| (plan.covered, plan.covered + plan.gaps.len())),
-                    missing: plan.iter().flat_map(|plan| &plan.gaps).map(|gap| missing_part(l, gap, prices)).collect(),
+                    missing: plan.iter().flat_map(|plan| &plan.gaps).map(|gap| missing_part(l, gap, prices.parts)).collect(),
+                    set: l.known_price(&set_of(&e.prime), prices.sets.get(&e.prime)),
                 }
             })
             .collect();
@@ -175,7 +196,7 @@ impl PrimesView {
                 let to_buy = row.missing.iter().filter(|m| m.owned_relics.is_empty()).count();
                 (row.missing.len(), to_buy)
             }),
-            PrimeSort::Cheapest => rows.sort_by_key(|row| match row.cost() {
+            PrimeSort::Cheapest => rows.sort_by_key(|row| match row.cheapest() {
                 Lazy::Ready(Some(plat)) => (0, plat),
                 _ => (1, 0),
             }),
@@ -186,17 +207,35 @@ impl PrimesView {
     }
 }
 
-fn missing_part(l: &Loaded, gap: &wf_relic::BomGap, prices: &LazyPrices) -> MissingPart {
-    let price = match l.item_slugs.get(&gap.part) {
-        Some(slug) => match l.known_ask(prices.get(&wf_relic::reward_label(&gap.part)), slug) {
-            Some(plat) => Lazy::Ready(plat),
-            None => Lazy::Loading,
-        },
-        None => Lazy::Ready(None),
+fn set_of(prime: &str) -> PrimePart {
+    PrimePart { prime: prime.to_string(), part: "Set".to_string() }
+}
+
+/// "3 / 10" of these Primes are mastered, or "? / 10" when that's unknown.
+fn mastered_of<'a>(entries: impl Iterator<Item = &'a MasteryEntry>) -> String {
+    let status: Vec<Option<bool>> = entries.map(|e| e.mastered).collect();
+    let mastered = match status.iter().copied().collect::<Option<Vec<bool>>>() {
+        Some(known) => known.into_iter().filter(|m| *m).count().to_string(),
+        None => "?".to_string(),
     };
+    format!("{mastered} / {}", status.len())
+}
+
+/// The equipment types to filter by.
+pub(crate) fn category_ui(ui: &mut egui::Ui, picked: &mut Option<EquipmentCategory>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(picked, None, "All types");
+        for category in CATEGORY_ORDER.into_iter().filter(|c| *c != EquipmentCategory::Other) {
+            ui.selectable_value(picked, Some(category), category.label());
+        }
+    });
+}
+
+fn missing_part(l: &Loaded, gap: &wf_relic::BomGap, prices: &LazyPrices) -> MissingPart {
+    let price = l.known_price(&gap.part, prices.get(&wf_relic::reward_label(&gap.part)));
     let mut owned_relics = Vec::new();
     let mut other_relics = Vec::new();
-    for relic in gap.relics.iter().map(|r| &r.relic_display) {
+    for relic in &gap.relics {
         match l.live.owned_copies(relic) {
             Some(copies) => {
                 let info = l.index.all().iter().find(|r| r.display == *relic);
@@ -207,7 +246,7 @@ fn missing_part(l: &Loaded, gap: &wf_relic::BomGap, prices: &LazyPrices) -> Miss
         }
     }
     owned_relics.sort_by_key(|(_, copies, rare)| (*rare, Reverse(*copies)));
-    let short = gap.build_quantity.unwrap_or(1).saturating_sub(gap.owned.unwrap_or(0)).max(1);
+    let short = gap.build_quantity.saturating_sub(gap.owned.unwrap_or(0)).max(1);
     MissingPart { part: gap.part.clone(), short, price, owned_relics, other_relics }
 }
 
@@ -244,10 +283,15 @@ fn set_pinned(wishlist: &mut wf_relic::Wishlist, row: &PrimeRow, pinned: bool) {
 impl BrowseApp {
     pub(crate) fn primes_tab(&mut self, ui: &mut egui::Ui) {
         let Some((rows, targets, mastered, market, owned_parts)) = self.loaded_or_placeholder(ui, |l| {
-            let rows = self.primes.rows(l, &self.part_prices, &self.wishlist);
-            let missing = rows.iter().flat_map(|row| &row.missing);
-            let targets: HashMap<PrimePart, String> = missing
-                .filter_map(|m| Some((m.part.clone(), l.item_slugs.get(&m.part)?.clone())))
+            let prices = PrimePrices { parts: &self.part_prices, sets: &self.set_prices };
+            let rows = self.primes.rows(l, &prices, &self.wishlist);
+            let slug = |part: &PrimePart| l.item_slugs.get(part).cloned();
+            let targets: Vec<(PriceTargets, Option<String>)> = rows
+                .iter()
+                .map(|row| {
+                    let part = |m: &MissingPart| Some((wf_relic::reward_label(&m.part), slug(&m.part)?));
+                    (row.missing.iter().filter_map(part).collect(), slug(&set_of(&row.prime)))
+                })
                 .collect();
             let mastered = mastered_of(self.primes.of_category(l).into_iter());
             (rows, targets, mastered, l.part_market.clone(), l.live.owned_parts.clone())
@@ -270,21 +314,15 @@ impl BrowseApp {
         // Only what's on screen gets a price, unless the order depends on all.
         let every_price = self.primes.sort == PrimeSort::Cheapest;
         let only_one = rows.len() == 1;
-        let mut wanted = PriceTargets::new();
+        let mut wanted = (PriceTargets::new(), PriceTargets::new());
         let mut toggled = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for row in &rows {
-                let id = ui.make_persistent_id(("prime", &row.prime, only_one));
-                let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, only_one);
-                let header = ui.horizontal(|ui| {
-                    state.show_toggle_button(ui, paint_default_icon);
-                    if ui.link(&row.prime).clicked() {
-                        state.toggle(ui);
-                    }
+            for (row, (parts, set)) in rows.iter().zip(targets) {
+                let head = |ui: &mut egui::Ui| {
                     if let Some((covered, total)) = row.progress {
                         ui.weak(format!("{covered} of {total}"));
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    summary_and_right(ui, &row.summary(), |ui| {
                         if row.pinned || !row.missing.is_empty() {
                             let pin = ui.selectable_label(row.pinned, if row.pinned { "Pinned" } else { "Pin" });
                             if pin.clicked() {
@@ -292,21 +330,11 @@ impl BrowseApp {
                             }
                         }
                         if !row.missing.is_empty() {
-                            ui.label(match row.cost() {
-                                Lazy::Ready(None) => "not all for sale".to_string(),
-                                cost => format!("buy the rest: {}", lazy_price_str(cost)),
-                            });
+                            ui.label(row.offer());
                         }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(row.summary()).truncate());
-                        });
                     });
-                });
-                if every_price || ui.is_rect_visible(header.response.rect) {
-                    let target = |m: &MissingPart| Some((wf_relic::reward_label(&m.part), targets.get(&m.part)?.clone()));
-                    wanted.extend(row.missing.iter().filter_map(target));
-                }
-                state.show_body_indented(&header.response, ui, |ui| {
+                };
+                let visible = list_row(ui, ("prime", &row.prime), only_one, &row.prime, head, |ui| {
                     if row.missing.is_empty() {
                         spare_parts_ui(ui, &row.prime, &owned_parts);
                         return;
@@ -324,9 +352,14 @@ impl BrowseApp {
                         }
                     });
                 });
+                if (every_price || visible) && !row.missing.is_empty() {
+                    wanted.0.extend(parts);
+                    wanted.1.extend(set.map(|slug| (row.prime.clone(), slug)));
+                }
             }
         });
-        self.ensure_lazy_prices(wanted, &self.part_prices);
+        self.ensure_lazy_prices(wanted.0, &self.part_prices);
+        self.ensure_lazy_prices(wanted.1, &self.set_prices);
         if let Some(row) = toggled {
             set_pinned(&mut self.wishlist, row, !row.pinned);
             if let Err(e) = wf_relic::wishlist::save(&self.wishlist) {
@@ -365,7 +398,12 @@ mod tests {
     }
 
     fn rows(view: &PrimesView, wishlist: &wf_relic::Wishlist) -> Vec<PrimeRow> {
-        view.rows(&world(), &LazyPrices::default(), wishlist)
+        rows_in(&world(), view, wishlist)
+    }
+
+    fn rows_in(l: &Loaded, view: &PrimesView, wishlist: &wf_relic::Wishlist) -> Vec<PrimeRow> {
+        let none = LazyPrices::default();
+        view.rows(l, &PrimePrices { parts: &none, sets: &none }, wishlist)
     }
 
     fn names(view: PrimesView, wishlist: &wf_relic::Wishlist) -> Vec<String> {
@@ -392,7 +430,7 @@ mod tests {
             part("Nova Prime", EquipmentCategory::Primary),
         ]));
         let view = PrimesView { category: Some(EquipmentCategory::Primary), ..Default::default() };
-        let listed: Vec<_> = view.rows(&l, &LazyPrices::default(), &none).into_iter().map(|r| r.prime).collect();
+        let listed: Vec<_> = rows_in(&l, &view, &none).into_iter().map(|r| r.prime).collect();
         assert_eq!(listed, ["Nova Prime"]);
 
         let search = |text: &str| names(PrimesView { search: text.to_string(), ..Default::default() }, &none);
@@ -406,7 +444,7 @@ mod tests {
         let mut l = world();
         l.mastery_rows.push(MasteryEntry { prime: "Kavasa Prime".to_string(), mastered: Some(false) });
         let view = PrimesView { show: Show::All, ..Default::default() };
-        assert_eq!(view.rows(&l, &LazyPrices::default(), &wf_relic::Wishlist::new()).len(), 3);
+        assert_eq!(rows_in(&l, &view, &wf_relic::Wishlist::new()).len(), 3);
         assert_eq!(mastered_of(view.of_category(&l).into_iter()), "1 / 3");
     }
 
@@ -441,5 +479,22 @@ mod tests {
         let mut view = PrimesView { show: Show::Pinned, category: Some(EquipmentCategory::Melee), ..Default::default() };
         view.look_up("Done Prime");
         assert_eq!(names(view, &wf_relic::Wishlist::new()), ["Done Prime"]);
+    }
+
+    #[test]
+    fn the_set_is_offered_when_it_costs_less_than_the_missing_parts() {
+        let row = |rest: Option<u32>, set| {
+            let mut row = rows(&PrimesView::default(), &wf_relic::Wishlist::new()).remove(0);
+            row.missing[0].price = Lazy::Ready(rest);
+            row.set = set;
+            (row.offer(), row.cheapest())
+        };
+        let known = |plat| Lazy::Ready(Some(plat));
+        assert_eq!(row(Some(14), known(60)), ("buy the rest: 14p (set 60p)".to_string(), known(14)));
+        assert_eq!(row(Some(80), known(60)), ("buy the set: 60p (missing parts 80p)".to_string(), known(60)));
+        assert_eq!(row(None, known(60)), ("buy the set: 60p".to_string(), known(60)));
+        assert_eq!(row(Some(14), Lazy::Ready(None)), ("buy the rest: 14p".to_string(), known(14)));
+        assert_eq!(row(None, Lazy::Ready(None)).0, "not all for sale");
+        assert_eq!(row(Some(14), Lazy::Loading).0, "buy the rest: 14p (set …)");
     }
 }

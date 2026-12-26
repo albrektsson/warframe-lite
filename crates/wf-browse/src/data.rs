@@ -3,11 +3,9 @@
 
 use crate::*;
 
-/// How often the Relics & Plan, Sell, and Farm tabs' Owned relic counts and
-/// active-Fissure flag refresh while the window stays open. Only these two (a
-/// local file and a lightweight world-state fetch) are cheap enough to poll;
-/// mastery is re-read too, but from its daily cache; the catalogues are loaded
-/// once at launch. Matches the overlay's default
+/// How often what the player owns and the open Fissures refresh while the window
+/// stays open. Mastery is re-read too, but from its daily cache; the catalogues
+/// are loaded once at launch. Matches the overlay's default
 /// `fissure_refresh_secs` (issue #100) — Fissures change on the order of
 /// minutes in-game, so the old fixed 15s bought no real freshness, just
 /// extra load on DE's server.
@@ -25,15 +23,6 @@ pub(crate) const POLL_JITTER: f64 = 0.2;
 /// Ceiling on the one-time random delay before `load_data`'s first network
 /// call (issue #100) — see [`wf_data::poll::startup_delay`].
 pub(crate) const STARTUP_JITTER_MAX: Duration = Duration::from_secs(3);
-
-/// What has been fetched so far of the lazy prices (ADR-0012) that
-/// [`Live::compute`] ranks by: relic slug → plat, and built Prime → its Set's
-/// plat.
-#[derive(Default)]
-pub(crate) struct Prices {
-    pub(crate) sell: HashMap<String, Option<u32>>,
-    pub(crate) set: HashMap<String, Option<u32>>,
-}
 
 /// `(key, market slug)` pairs for a [`LazyMap`] to fetch.
 pub(crate) type PriceTargets = Vec<(String, String)>;
@@ -61,67 +50,24 @@ impl Mastery {
     /// Why mastery is unknown, if it is, and what to do about it.
     pub(crate) fn unknown_because(&self) -> Option<String> {
         let why = self.set.unknown_because()?;
-        let hint = if self.account.is_none() { " (add it on the Home tab)" } else { "" };
+        let hint = if self.account.is_none() { " (add it in Settings)" } else { "" };
         Some(format!("{why}{hint}"))
     }
 }
 
-/// The Relics & Plan / Sell / Farm tabs' data — refreshed periodically by
-/// [`poll`] while the window is open, independent of the launch-time
-/// [`LoadedData`].
+/// What [`poll`] keeps current while the window is open.
 pub(crate) struct Live {
-    /// `None` when no relics have been scanned yet.
-    pub(crate) plans: Option<Vec<PrimePlan>>,
-    /// `None` when no relics have been scanned yet.
-    pub(crate) sell_picks: Option<Vec<RelicPick>>,
-    /// Confirmed copies per relic, `None` when no relics have been scanned
-    /// yet. The Farm tab ranks these itself, since which reward is a relic's
-    /// best changes as prices arrive.
-    pub(crate) owned_counts: Option<HashMap<String, u32>>,
-    /// The Buy-or-Farm tab's full-BOM view — always populated (driven by
-    /// `PartQuantities`/mastery, not owned-relic evidence), unlike the other
-    /// three fields above.
+    /// What every unmastered Prime still needs.
     pub(crate) bom_plans: Vec<wf_relic::BomPlan>,
-    /// Freshest and stalest Intact scan ages `(newest, oldest)`, for the summary
-    /// line; `None` when nothing has been scanned.
+    /// Freshest and stalest Intact scan ages `(newest, oldest)`; `None` when
+    /// nothing has been scanned.
     pub(crate) owned_age_range: Option<(Duration, Duration)>,
-    /// Per-relic-code Intact scan age, for the per-relic freshness markers.
-    pub(crate) ages: HashMap<String, Duration>,
-    pub(crate) active_tiers: HashSet<String>,
-    /// The Fissures `active_tiers` comes from.
     pub(crate) fissures: Vec<Fissure>,
     /// What was scanned, per refinement; empty when nothing was.
     pub(crate) owned_relics: wf_relic::OwnedRelics,
-    /// The scanned owned-Prime-Part set, for the Mastery tab's part-level
-    /// owned/need cell — refreshed on the same poll cadence as every other
-    /// scan-derived field here, unlike the launch-time-only [`Loaded::quantities`].
     pub(crate) owned_parts: OwnedParts,
-    /// Market slugs of every relic with Confirmed *or* Seen evidence (see
-    /// [`wf_relic::owned_evidence`]) — the lazy relic-price fetch's target
-    /// set for the Relics & Plan and Sell tabs (see ADR-0012). Unlike
-    /// `sell_picks`'/`mastery_plan`'s own filtering, this is not
-    /// Confirmed-only: a Seen-only relic is displayed in the Relics & Plan
-    /// tab (see [`wf_relic::RelicEvidence::SeenOnly`] at its render site) and
-    /// so needs a price fetched for it too, even though it never earns a
-    /// sellable count from `owned_counts()`.
-    pub(crate) priceable_relic_slugs: Vec<String>,
-    /// Every unmastered Prime's Set — what the Relics & Plan and Buy or Farm
-    /// tabs need priced. Independent of what's owned.
-    pub(crate) set_targets: PriceTargets,
-    /// Every already-mastered reward the owned relics can drop — what the Farm
-    /// tab needs priced.
-    pub(crate) reward_targets: PriceTargets,
-    /// Every owned Prime Part, by [`wf_relic::reward_label`] — what the Ducats
-    /// tab needs priced.
-    pub(crate) part_targets: PriceTargets,
-    /// The Rivens tab's data, grouped by owned weapon — recomputed each poll
-    /// tick from the latest owned-riven scan. Each group's Verdict is *not*
-    /// carried here (ADR-0020): it's fetched lazily and read
-    /// straight from [`LazyVerdicts`] at render time (see
-    /// [`BrowseApp::rivens_tab`]), the same reason `Live::compute`'s
-    /// snapshot of `LazyPrices` isn't baked into `PrimePlan`/`RelicPick`
-    /// either — reading the map directly means a just-landed Verdict shows
-    /// the frame it lands, not up to [`POLL_INTERVAL`] later.
+    /// The owned rivens by weapon. Their Verdicts are read from
+    /// [`LazyVerdicts`] when drawn (ADR-0020).
     pub(crate) riven_groups: Vec<RivenGroup>,
 }
 
@@ -133,21 +79,13 @@ pub(crate) struct Loaded {
     pub(crate) mastery: Mastery,
     pub(crate) mastery_rows: Vec<MasteryEntry>,
     pub(crate) live: Live,
-    /// Shared with the background poller ([`poll`]) rather than cloned — build
-    /// quantities never change after launch, and the Mastery tab's wishlist
-    /// checkboxes need every part label per prime ([`PartQuantities::parts_for`]).
     pub(crate) quantities: Arc<PartQuantities>,
-    /// Vaulted status + ducat value per Prime Part, for the Mastery tab's
-    /// tree — resolved once at launch (see [`wf_relic::part_market_info`]),
-    /// shared with the poller for the same reason as `quantities`.
+    /// Vaulted status and ducat value per Prime Part.
     pub(crate) part_market: Arc<HashMap<PrimePart, PartMarketInfo>>,
-    /// The whole relic catalogue, for the Relics EV tab's era → code tree
-    /// (unlike every other tab, which only ever shows *owned* relics). Shared
-    /// with the poller, which also holds it for `Live::compute`.
+    /// The whole relic catalogue.
     pub(crate) index: Arc<RelicIndex>,
-    /// The item catalogue, for the Relics EV tab's on-demand ducat-value and
-    /// market-slug lookups (see `BrowseApp::spawn_relic_price_fetch`).
-    pub(crate) item_index: Arc<ItemIndex>,
+    /// Market slugs of everything that is vaulted, relics included.
+    pub(crate) vaulted_slugs: Arc<HashSet<String>>,
     /// Market slug of every item, by the part its name stands for; a Prime's
     /// Set is its part "Set".
     pub(crate) item_slugs: Arc<HashMap<PrimePart, String>>,
@@ -172,16 +110,12 @@ pub(crate) fn lock_loaded(m: &Mutex<Option<Loaded>>) -> std::sync::MutexGuard<'_
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The catalogue-side inputs [`Live::compute`] derives every tab from that
-/// stay fixed after launch (see [`Loaded`]'s docs) — bundled so `compute`
-/// takes one reference instead of growing an argument per catalogue lookup
-/// (clippy's `too_many_arguments`).
+/// The catalogue-side inputs [`Live::compute`] needs.
 #[derive(Clone, Copy)]
 pub(crate) struct StaticData<'a> {
     pub(crate) index: &'a RelicIndex,
     pub(crate) mastery: &'a MasterySet,
     pub(crate) quantities: &'a PartQuantities,
-    pub(crate) item_index: &'a ItemIndex,
 }
 
 impl Loaded {
@@ -191,6 +125,48 @@ impl Loaded {
         match fetched {
             Lazy::Ready(price) => Some(price),
             Lazy::Loading => self.last_prices.get(slug).map(|last| last.lowest_sell),
+        }
+    }
+
+    /// [`Self::known_ask`] for `part`, which nobody can sell if the market
+    /// doesn't list it.
+    pub(crate) fn known_price(&self, part: &PrimePart, fetched: Lazy<u32>) -> Lazy<u32> {
+        match self.item_slugs.get(part) {
+            Some(slug) => self.known_ask(fetched, slug).map_or(Lazy::Loading, Lazy::Ready),
+            None => Lazy::Ready(None),
+        }
+    }
+
+    /// `price`, with what `slug` last cost and fetched where that's still
+    /// loading.
+    pub(crate) fn or_last_known(&self, price: SellPrice, slug: &str) -> SellPrice {
+        let Some(last) = self.last_prices.get(slug) else { return price };
+        let or = |fetched, last| if fetched == Lazy::Loading { Lazy::Ready(last) } else { fetched };
+        SellPrice { offer: or(price.offer, last.highest_buy), ask: or(price.ask, last.lowest_sell) }
+    }
+
+    /// The best known price of a relic's reward; `None` if it isn't known.
+    pub(crate) fn reward_price(&self, fetched: &LazyPrices, name: &str) -> Option<Option<u32>> {
+        match self.item_slugs.get(&wf_relic::prime_part(name)) {
+            Some(slug) => self.known_ask(fetched.get(name), slug),
+            // Nobody can sell what the market doesn't list, but without the
+            // item catalogue that isn't known.
+            None => (!self.item_slugs.is_empty()).then_some(None),
+        }
+    }
+
+    /// What to fetch so that every reward of `relic` has a fresh price.
+    pub(crate) fn reward_targets(&self, relic: &RelicInfo) -> PriceTargets {
+        let target = |name: &String| Some((name.clone(), self.item_slugs.get(&wf_relic::prime_part(name))?.clone()));
+        relic.rewards.iter().filter_map(|r| target(&r.item_name)).collect()
+    }
+
+    pub(crate) fn relic_ctx(&self) -> wf_relic::RelicContext<'_> {
+        wf_relic::RelicContext {
+            index: &self.index,
+            mastery: &self.mastery.set,
+            quantities: &self.quantities,
+            owned_parts: &self.live.owned_parts,
         }
     }
 }
@@ -205,94 +181,42 @@ impl Live {
         (count > 0 || seen).then_some(count)
     }
 
-    /// Derive the live view from a fresh Owned relic read + active-Fissure
-    /// set, mastery and the prices fetched so far, against the launch-time
-    /// catalogues.
+    /// Derive the live view from a fresh read of what the player owns and the
+    /// open Fissures.
     pub(crate) fn compute(
         owned: Option<&wf_data::cache::Stamped<wf_relic::OwnedRelics>>,
         owned_parts: &OwnedParts,
         owned_rivens: &OwnedRivens,
         static_data: &StaticData,
-        prices: &Prices,
         fissures: Vec<Fissure>,
     ) -> Self {
-        let StaticData { index, mastery, quantities, item_index } = *static_data;
-        // sell_picks and the Farm tab only rank relics with a confirmed count;
-        // mastery_plan additionally surfaces seen-but-unconfirmed relics via
-        // the richer evidence map (see wf_relic::owned_evidence).
-        let counts = owned.map(|o| wf_relic::owned_counts(&o.value));
-        let evidence = owned.map(|o| wf_relic::owned_evidence(&o.value));
-        let ctx = wf_relic::RelicContext { index, mastery, quantities, owned_parts };
-        // mastery_plan/sell_picks already rank their output.
-        let plans = evidence
-            .as_ref()
-            .map(|e| wf_relic::mastery_plan(e, &prices.sell, &prices.set, &ctx));
-        let sell_picks = counts.as_ref().map(|c| wf_relic::sell_picks(c, &prices.sell, &ctx));
-        let bom_plans = wf_relic::buy_or_farm_plan(
-            &prices.sell,
-            &prices.set,
-            index,
-            mastery,
-            quantities,
-            owned_parts,
-        );
-        let owned_age_range = owned.and_then(|o| wf_relic::intact_age_range(&o.value));
-        let ages = owned.map(|o| wf_relic::intact_ages(&o.value)).unwrap_or_default();
-        let priceable_relic_slugs: Vec<String> = evidence
-            .as_ref()
-            .map(|e| index.all().iter().filter(|r| e.contains_key(&r.display)).map(|r| r.slug()).collect())
-            .unwrap_or_default();
-        // Looked up here rather than by the tabs: a fuzzy match against the whole
-        // item catalogue is too slow to repeat for every name every frame.
-        let targets = |names: Vec<(String, String)>| -> PriceTargets {
-            names
-                .into_iter()
-                .filter_map(|(key, name)| Some((key, item_index.best_match(&name)?.item.slug.clone())))
-                .collect()
-        };
-        let set_targets = targets(
-            wf_relic::unmastered_primes(quantities, mastery)
-                .into_iter()
-                .map(|prime| (prime.clone(), format!("{prime} Set")))
-                .collect(),
-        );
-        let same = |name: String| (name.clone(), name);
-        let reward_targets = targets(
-            counts
-                .as_ref()
-                .map(|c| wf_relic::farm_reward_names(c, index, mastery))
-                .unwrap_or_default()
-                .into_iter()
-                .map(same)
-                .collect(),
-        );
-        let part_targets =
-            targets(owned_parts.iter().map(|(part, _)| same(wf_relic::reward_label(&part))).collect());
-        let riven_groups = group_owned_rivens(owned_rivens);
-        let active_tiers = fissures.iter().filter(|f| f.active()).map(|f| f.tier.clone()).collect();
-        Self {
-            plans,
-            sell_picks,
-            owned_counts: counts,
-            bom_plans,
-            owned_age_range,
-            ages,
-            active_tiers,
+        let StaticData { index, mastery, quantities } = *static_data;
+        let mut live = Self {
+            bom_plans: wf_relic::bom_plans(index, mastery, quantities, owned_parts),
+            owned_age_range: None,
             fissures,
-            owned_relics: owned.map(|o| o.value.clone()).unwrap_or_default(),
+            owned_relics: wf_relic::OwnedRelics::new(),
             owned_parts: owned_parts.clone(),
-            priceable_relic_slugs,
-            set_targets,
-            reward_targets,
-            part_targets,
-            riven_groups,
-        }
+            riven_groups: group_owned_rivens(owned_rivens),
+        };
+        live.set_owned_relics(owned);
+        live
+    }
+
+    pub(crate) fn set_owned_relics(&mut self, owned: Option<&wf_data::cache::Stamped<wf_relic::OwnedRelics>>) {
+        self.owned_age_range = owned.and_then(|o| wf_relic::intact_age_range(&o.value));
+        self.owned_relics = owned.map(|o| o.value.clone()).unwrap_or_default();
     }
 }
 
 /// See [`Loaded::item_slugs`].
 pub(crate) fn item_slugs(items: &ItemIndex) -> HashMap<PrimePart, String> {
     items.all().iter().map(|item| (wf_relic::prime_part(&item.name), item.slug.clone())).collect()
+}
+
+/// See [`Loaded::vaulted_slugs`].
+fn vaulted_slugs(items: &ItemIndex) -> HashSet<String> {
+    items.all().iter().filter(|item| item.vaulted).map(|item| item.slug.clone()).collect()
 }
 
 /// See [`Loaded::last_prices`].
@@ -303,16 +227,13 @@ fn last_prices(items: &ItemIndex) -> HashMap<String, PriceSummary> {
 }
 
 /// Run [`load_data`] in the background and populate `loaded` the moment it's
-/// ready — unblocking the Mastery/Relics & Plan/Buy or Farm/Sell/Farm tabs'
-/// "Loading…" placeholder — then hand off into [`poll`]'s ongoing refresh
+/// ready, which every tab waits for with a "Loading…" placeholder, then hand off into [`poll`]'s ongoing refresh
 /// loop for as long as the window stays open.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_and_poll(
     loaded: Arc<Mutex<Option<Loaded>>>,
     config: Config,
     mut account: tokio::sync::watch::Receiver<Option<String>>,
-    relic_prices: LazyPrices,
-    set_prices: LazyPrices,
     scan_notify: Arc<tokio::sync::Notify>,
     load_progress: Progress,
     scan_progress: SharedScanProgress,
@@ -331,13 +252,11 @@ pub(crate) async fn load_and_poll(
     } = load_data(&config, &mut account, &load_progress).await;
     let quantities = Arc::new(quantities);
     let index = Arc::new(index);
-    let item_index = Arc::new(item_index);
     let live = Live::compute(
         owned.as_ref(),
         &owned_parts,
         &owned_rivens,
-        &StaticData { index: &index, mastery: &mastery.set, quantities: &quantities, item_index: &item_index },
-        &Prices::default(),
+        &StaticData { index: &index, mastery: &mastery.set, quantities: &quantities },
         fissures,
     );
     *lock_loaded(&loaded) = Some(Loaded {
@@ -349,7 +268,7 @@ pub(crate) async fn load_and_poll(
         index: index.clone(),
         item_slugs: Arc::new(item_slugs(&item_index)),
         last_prices: Arc::new(last_prices(&item_index)),
-        item_index: item_index.clone(),
+        vaulted_slugs: Arc::new(vaulted_slugs(&item_index)),
         riven_slug_by_weapon: Arc::new(riven_slug_by_weapon),
     });
 
@@ -357,10 +276,7 @@ pub(crate) async fn load_and_poll(
         loaded,
         index,
         quantities,
-        item_index,
         account,
-        relic_prices,
-        set_prices,
         scan_notify,
         scan_progress,
     })
@@ -373,17 +289,14 @@ pub(crate) struct PollArgs {
     pub(crate) loaded: Arc<Mutex<Option<Loaded>>>,
     pub(crate) index: Arc<RelicIndex>,
     pub(crate) quantities: Arc<PartQuantities>,
-    pub(crate) item_index: Arc<ItemIndex>,
     /// The configured account id. A change wakes the loop to read that
     /// account's mastery.
     pub(crate) account: tokio::sync::watch::Receiver<Option<String>>,
-    pub(crate) relic_prices: LazyPrices,
-    pub(crate) set_prices: LazyPrices,
     /// Signaled by [`BrowseApp::spawn_scan`] once a Scan Memory run has
     /// written fresh `owned-relics.json`/`owned-prime-parts.json`/
     /// `rivens.json` — wakes the loop below immediately instead of leaving
-    /// the Rivens/Relics & Plan/Sell/Farm/Mastery tabs showing stale (often
-    /// empty) data for up to [`POLL_INTERVAL`] after a scan completes.
+    /// every tab showing stale (often empty) data for up to [`POLL_INTERVAL`]
+    /// after a scan completes.
     pub(crate) scan_notify: Arc<tokio::sync::Notify>,
     /// The latest Scan Memory's step list — its last step ("Refresh tabs")
     /// is this loop's to run and mark, on the tick `scan_notify` wakes.
@@ -399,10 +312,7 @@ pub(crate) async fn poll(args: PollArgs) {
         loaded,
         index,
         quantities,
-        item_index,
         mut account,
-        relic_prices,
-        set_prices,
         scan_notify,
         scan_progress,
     } = args;
@@ -452,15 +362,12 @@ pub(crate) async fn poll(args: PollArgs) {
             index: &index,
             mastery: &mastery.set,
             quantities: &quantities,
-            item_index: &item_index,
         };
-        let prices = Prices { sell: relic_prices.snapshot(), set: set_prices.snapshot() };
         let fresh = Live::compute(
             owned.as_ref(),
             &owned_parts,
             &owned_rivens,
             &static_data,
-            &prices,
             fissures,
         );
         if let Some(l) = lock_loaded(&loaded).as_mut() {
@@ -525,31 +432,14 @@ pub(crate) struct LoadedData {
     pub(crate) owned_rivens: OwnedRivens,
     pub(crate) fissures: Vec<Fissure>,
     /// Vaulted status + ducat value per Prime Part, resolved once against the
-    /// item catalogue for the Mastery tab's tree — see
+    /// item catalogue — see
     /// [`wf_relic::part_market_info`].
     pub(crate) part_market: HashMap<PrimePart, PartMarketInfo>,
-    /// The item catalogue, kept (rather than dropped after `load_data`'s own
-    /// pricing lookups) for the Relics EV tab's on-demand ducat/market-slug
-    /// lookups.
     pub(crate) item_index: ItemIndex,
     /// warframe.market's riven-eligible weapon catalogue slug map — see
     /// [`Loaded::riven_slug_by_weapon`]'s doc for why this stays eager while
     /// the Verdict fetch itself (ADR-0020) doesn't.
     pub(crate) riven_slug_by_weapon: HashMap<String, String>,
-}
-
-/// Price every `(key, slug)` pair through `cache`.
-pub(crate) async fn fetch_prices(
-    inputs: Vec<(String, String)>,
-    cache: &wf_relic::PriceCache,
-    market: &wf_data::market::MarketClient,
-) -> HashMap<String, Option<u32>> {
-    let mut resolved = HashMap::new();
-    lazy::fetch_batch(inputs, price_lookup(cache, market), |key, plat, _| {
-        resolved.insert(key.to_string(), plat);
-    })
-    .await;
-    resolved
 }
 
 /// A [`lazy::fetch_batch`] lookup for the platinum price of a market slug.

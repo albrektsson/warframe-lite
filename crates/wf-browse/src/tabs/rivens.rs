@@ -9,23 +9,15 @@ use crate::*;
 /// depth — [`lazy`]'s retries cover the rest.
 pub(crate) const RIVEN_VERDICT_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
 
-/// Shown on the Rivens tab when no Unveiled riven has been scanned yet.
-/// Unlike relics/parts, rivens only ever come from a mem-scan (Scan Memory /
-/// `wf-lite mem-scan`) — there is no OCR path for them (ADR-0001/ADR-0003).
-pub(crate) const NO_OWNED_RIVENS_MSG: &str =
-    "no owned riven data yet. Click Scan Memory on the Home tab (or run `wf-lite mem-scan`) \
-     once you have at least one Unveiled riven.";
+/// Shown when no Unveiled riven has been scanned. Rivens only ever come from a
+/// memory scan (ADR-0001, ADR-0003).
+const NO_OWNED_RIVENS_MSG: &str =
+    "No rivens scanned yet. Use Scan Memory in Settings once you have an unveiled riven.";
 
-/// Fixed minimum width for the Rivens tab's "modifiers" grid column, set on
-/// every cell in every weapon group's own `egui::Grid` instance — since each
-/// `Grid` otherwise auto-sizes its columns from only its own rows, without
-/// this the Polarity/Mastery columns that follow would land at a different
-/// x position in every group instead of one straight vertical line down the
-/// whole scrolled list.
-pub(crate) const RIVEN_STATS_COL_WIDTH: f32 = 260.0;
+/// Minimum width of the stats, so that what follows lines up for every weapon.
+const STATS_WIDTH: f32 = 260.0;
 
-/// Mirrors [`RIVEN_STATS_COL_WIDTH`]'s role, for the Polarity column.
-pub(crate) const RIVEN_POLARITY_COL_WIDTH: f32 = 110.0;
+const POLARITY_WIDTH: f32 = 110.0;
 
 /// Bundled polarity icons (ADR-0019) for the Riven browse tab's polarity
 /// column — sourced from WFCD/genesis-assets (Apache 2.0) rather than the
@@ -102,29 +94,6 @@ pub(crate) fn riven_mod_category_label(c: wf_relic::RivenModCategory) -> &'stati
     }
 }
 
-/// Mirrors [`tier_filter_ui`]'s exact pattern, over [`RIVEN_MOD_CATEGORIES`]
-/// instead of [`TIERS`].
-pub(crate) fn riven_type_filter_ui(ui: &mut egui::Ui, selected: &mut HashSet<wf_relic::RivenModCategory>) {
-    ui.horizontal(|ui| {
-        ui.label("Type:");
-        for cat in RIVEN_MOD_CATEGORIES {
-            let mut checked = selected.contains(&cat);
-            if ui.checkbox(&mut checked, riven_mod_category_label(cat)).changed() {
-                if checked {
-                    selected.insert(cat);
-                } else {
-                    selected.remove(&cat);
-                }
-            }
-        }
-    });
-}
-
-/// Mirrors [`tier_matches`]'s exact "empty selection means no filter" rule.
-pub(crate) fn riven_type_matches(selected: &HashSet<wf_relic::RivenModCategory>, cat: wf_relic::RivenModCategory) -> bool {
-    selected.is_empty() || selected.contains(&cat)
-}
-
 /// The Rivens tab's bulk historical-stats prefetch state — a single flag
 /// rather than a [`LazyMap`], since
 /// [`wf_relic::RivenBulkStats::load_cached`] is one fetch for the whole
@@ -138,14 +107,6 @@ pub(crate) enum RivenBulkStatsState {
     NotStarted,
     Loading,
     Ready(Arc<wf_relic::RivenBulkStats>),
-}
-
-/// The Rivens tab's per-frame snapshot from [`Loaded`] (mirrors
-/// [`RelicsTabData`]) — bundled since it needs both the owned-riven groups
-/// and the weapon → market-slug map to compute [`riven_verdict_targets`].
-pub(crate) struct RivensTabData {
-    pub(crate) groups: Vec<RivenGroup>,
-    pub(crate) riven_slug_by_weapon: Arc<HashMap<String, String>>,
 }
 
 /// Every Unveiled riven the player owns of one weapon (a group-level fact
@@ -186,58 +147,9 @@ pub(crate) fn group_owned_rivens(owned: &OwnedRivens) -> Vec<RivenGroup> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum RivenSort {
-    Alphabetical,
+enum RivenSort {
     Price,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum RivenUselessFilter {
-    All,
-    UselessOnly,
-    GoodOnly,
-}
-
-/// Rivens tab: Floor price cell — see CONTEXT.md's Floor price entry. `None`
-/// only when there are zero price-bearing listings (see
-/// [`wf_relic::RivenTypeVerdict::floor`]'s doc); the low-listing-count
-/// abstain case is communicated by the Verdict label sitting right next to
-/// this, not by a separate caveat on the number itself (spec §3.3).
-pub(crate) fn floor_str(floor: Option<u32>) -> String {
-    floor.map(|p| format!("{p}p")).unwrap_or_else(|| "—".to_string())
-}
-
-/// Rivens tab: Ceiling price cell — see CONTEXT.md's Ceiling price entry.
-/// Unlike Floor, a thin sample is flagged inline (`low_confidence`) rather
-/// than just relying on the Verdict label, since Ceiling is informational
-/// upside rather than the number the Verdict is derived from (spec §3.3).
-pub(crate) fn ceiling_str(ceiling: Option<u32>, low_confidence: bool) -> String {
-    match ceiling {
-        None => "—".to_string(),
-        Some(p) if low_confidence => format!("{p}p (low confidence)"),
-        Some(p) => format!("{p}p"),
-    }
-}
-
-pub(crate) fn verdict_label(v: RivenVerdict) -> &'static str {
-    match v {
-        RivenVerdict::LikelyKeep => "likely keep",
-        RivenVerdict::LikelyDissolve => "likely dissolve/transmute",
-        RivenVerdict::InsufficientData => "insufficient data",
-    }
-}
-
-/// Mirrors the `/prototype`-validated palette from issue #99's winning
-/// variant: [`MASTERED_COLOR`] for a real "keep" recommendation,
-/// [`UNMASTERED_COLOR`] (neutral gray) for an abstain, and a dedicated muted
-/// red for "likely dissolve/transmute" — distinct from both, since it's an
-/// actionable negative signal, not a neutral unknown.
-pub(crate) fn verdict_color(v: RivenVerdict) -> egui::Color32 {
-    match v {
-        RivenVerdict::LikelyKeep => MASTERED_COLOR,
-        RivenVerdict::LikelyDissolve => NEGATIVE_COLOR,
-        RivenVerdict::InsufficientData => UNMASTERED_COLOR,
-    }
+    Name,
 }
 
 /// A decoded stat's display color: green for a buff, the shared
@@ -303,8 +215,7 @@ pub(crate) fn camel_case_split(leaf: &str) -> String {
 
 /// Every distinct owned weapon with a resolvable warframe.market slug — the
 /// [`BrowseApp::ensure_riven_verdicts`] input for the Rivens tab's lazy
-/// Verdict fetch (ADR-0020), mirroring [`set_price_targets`]'s role for Set
-/// prices. A weapon absent from `riven_slug_by_weapon` (not in
+/// Verdict fetch (ADR-0020), for the groups on screen. A weapon absent from `riven_slug_by_weapon` (not in
 /// warframe.market's riven-weapon catalogue at all) is skipped — nothing to
 /// query.
 pub(crate) fn riven_verdict_targets(
@@ -319,129 +230,164 @@ pub(crate) fn riven_verdict_targets(
         .collect()
 }
 
-/// A weapon group's representative bulk historical-price signal — the
-/// higher of its rerolled/unrolled median, mirroring the live Verdict's own
-/// Ceiling (top potential value, not a guaranteed floor): whichever state
-/// a given owned copy is actually in, this is "the best this weapon type has
-/// recently sold for." `None` only when bulk stats have no entry at all for
-/// this weapon in *either* state (name unmatched — see
-/// [`wf_relic::RivenBulkStats::median_plat`]'s doc for why a thin sample
-/// still counts).
+/// What rivens like the owned ones sold for lately: rerolled or not, and if both
+/// are owned, whichever sold for more. If there were no such sales, what the
+/// others went for.
 pub(crate) fn riven_group_bulk_price(bulk: &wf_relic::RivenBulkStats, group: &RivenGroup) -> Option<u32> {
-    let rerolled = bulk.median_plat(group.mod_category, &group.weapon_name, true);
-    let unrolled = bulk.median_plat(group.mod_category, &group.weapon_name, false);
-    match (rerolled, unrolled) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
+    let sold = |rerolled| bulk.median_plat(group.mod_category, &group.weapon_name, rerolled);
+    let owned = |rerolled| group.rivens.iter().any(|riven| (riven.rerolls > 0) == rerolled);
+    let like_owned = [false, true].into_iter().filter(|rerolled| owned(*rerolled)).filter_map(sold).max();
+    like_owned.or_else(|| [false, true].into_iter().filter_map(sold).max())
+}
+
+/// What is known about selling rivens for one weapon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RivenPrice {
+    /// Today's listings.
+    listed: Lazy<RivenTypeVerdict>,
+    /// What they sold for lately.
+    sold: Option<u32>,
+}
+
+impl RivenPrice {
+    /// What one is likely to bring: no more than others ask today, whatever
+    /// a few sold for before.
+    fn plat(&self) -> Option<u32> {
+        let listed = match self.listed {
+            Lazy::Ready(Some(listed)) => listed.floor,
+            _ => None,
+        };
+        self.sold.into_iter().chain(listed).min()
+    }
+
+    /// Whether they are worth keeping, by today's listings if there are enough
+    /// of them, or else by past sales. `None` if neither says.
+    fn is_good(&self) -> Option<bool> {
+        match self.listed {
+            Lazy::Ready(Some(RivenTypeVerdict { verdict: RivenVerdict::LikelyKeep, .. })) => Some(true),
+            Lazy::Ready(Some(RivenTypeVerdict { verdict: RivenVerdict::LikelyDissolve, .. })) => Some(false),
+            _ => self.sold.map(|plat| plat >= wf_relic::WORTHLESS_THRESHOLD_PLAT),
+        }
+    }
+
+    fn estimate(&self) -> String {
+        match (self.plat(), self.listed) {
+            (Some(plat), _) => format!("~{plat}p"),
+            (None, Lazy::Loading) => "…".to_string(),
+            (None, _) => "no price".to_string(),
+        }
+    }
+
+    /// Where the estimate comes from.
+    fn details(&self) -> String {
+        let sold = self.sold.map(|plat| format!("Rivens for this weapon sold for about {plat}p lately."));
+        let listed = match self.listed {
+            Lazy::Loading => "Looking up today's listings…".to_string(),
+            Lazy::Ready(Some(RivenTypeVerdict { floor: Some(floor), ceiling, .. })) => match ceiling {
+                Some(ceiling) if ceiling > floor => format!("Listed today from {floor}p up to {ceiling}p."),
+                _ => format!("Listed today from {floor}p."),
+            },
+            Lazy::Ready(_) => "None are listed today.".to_string(),
+        };
+        sold.into_iter().chain([listed]).collect::<Vec<_>>().join(" ")
     }
 }
 
-/// Rivens tab: header text and Verdict (for [`verdict_color`]) for one
-/// [`RivenGroup`], sourced from its lazily-fetched [`LazyVerdicts`] entry
-/// (ADR-0020) — mirrors [`lazy_price_str`]'s three explicit states (loading,
-/// genuinely-still-unresolved, resolved) rather than the old plain
-/// `Option<RivenTypeVerdict>` field this replaced. Reads `map` directly
-/// rather than a `Live`-computed snapshot, for the same reason
-/// `lazy_price_str` does (see its doc): a just-landed Verdict shows the
-/// frame it lands, not up to [`POLL_INTERVAL`] later.
-///
-/// While the live Verdict is still loading (or was never triggered yet),
-/// `bulk` — if already fetched — fills in a placeholder estimate instead of
-/// a bare "loading price…", so the whole list reads with rough prices
-/// immediately rather than one group at a time as each lazily resolves.
-pub(crate) fn riven_group_header_text(
-    map: &LazyVerdicts,
-    bulk: Option<&wf_relic::RivenBulkStats>,
-    group: &RivenGroup,
-) -> (String, Option<RivenVerdict>) {
-    let owned = group.rivens.len();
-    let type_label = riven_mod_category_label(group.mod_category);
-    match map.get(&group.weapon_unique_name) {
-        Lazy::Ready(Some(v)) => (
-            format!(
-                "{}  ·  {type_label}  —  Floor {} · Ceiling {} · {}  ({owned} owned)",
-                group.weapon_name,
-                floor_str(v.floor),
-                ceiling_str(v.ceiling, v.ceiling_low_confidence),
-                verdict_label(v.verdict),
-            ),
-            Some(v.verdict),
-        ),
-        Lazy::Ready(None) => (
-            format!("{}  ·  {type_label}  —  price unavailable  ({owned} owned)", group.weapon_name),
-            None,
-        ),
-        Lazy::Loading => {
-            let price_bit = bulk
-                .and_then(|b| riven_group_bulk_price(b, group))
-                .map(|p| format!("~{p}p (est.)"))
-                .unwrap_or_else(|| "loading price…".to_string());
-            (format!("{}  ·  {type_label}  —  {price_bit}  ({owned} owned)", group.weapon_name), None)
-        }
+/// The stats of a weapon's only riven, or how many there are.
+fn summary(group: &RivenGroup) -> String {
+    match group.rivens.as_slice() {
+        [riven] => riven.stats.iter().map(stat_display).collect::<Vec<_>>().join(", "),
+        rivens => format!("{} rivens", rivens.len()),
     }
 }
 
 /// The tab's controls.
 pub(crate) struct RivensView {
     search: String,
-    types: HashSet<wf_relic::RivenModCategory>,
-    show: RivenUselessFilter,
+    /// `None` for every type.
+    category: Option<wf_relic::RivenModCategory>,
+    /// Only the good ones, or only the useless ones.
+    good: Option<bool>,
     sort: RivenSort,
 }
 
 impl Default for RivensView {
     fn default() -> Self {
-        Self {
-            search: String::new(),
-            types: HashSet::new(),
-            show: RivenUselessFilter::All,
-            sort: RivenSort::Alphabetical,
-        }
+        Self { search: String::new(), category: None, good: None, sort: RivenSort::Price }
     }
 }
 
 impl RivensView {
     fn controls(&mut self, ui: &mut egui::Ui) {
-        search_ui(ui, &mut self.search);
-        riven_type_filter_ui(ui, &mut self.types);
-        ui.horizontal(|ui| {
-            ui.label("Show:");
-            ui.selectable_value(&mut self.show, RivenUselessFilter::All, "All");
-            ui.selectable_value(&mut self.show, RivenUselessFilter::UselessOnly, "Useless only");
-            ui.selectable_value(&mut self.show, RivenUselessFilter::GoodOnly, "Good only");
-            ui.add_space(12.0);
+        search_ui(ui, &mut self.search, "Filter by weapon or stat");
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.category, None, "All types");
+            for category in RIVEN_MOD_CATEGORIES {
+                ui.selectable_value(&mut self.category, Some(category), riven_mod_category_label(category));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            choices_ui(ui, &mut self.good, &[(None, "All"), (Some(true), "Good"), (Some(false), "Useless")]);
+            ui.separator();
             ui.label("Sort:");
-            ui.selectable_value(&mut self.sort, RivenSort::Alphabetical, "Alphabetical");
-            ui.selectable_value(&mut self.sort, RivenSort::Price, "Price");
+            choices_ui(ui, &mut self.sort, &[(RivenSort::Price, "Price"), (RivenSort::Name, "A to Z")]);
         });
     }
 
-    /// Whether the current controls can only do their job with bulk prices.
-    fn needs_bulk_prices(&self) -> bool {
-        self.sort == RivenSort::Price || self.show != RivenUselessFilter::All
-    }
-
-    /// The weapon groups to list; `price` is a group's bulk price, if known. A
-    /// group without one is neither useless nor good, and sorts last by price.
-    /// `groups` arrive alphabetical.
-    fn rows(&self, mut groups: Vec<RivenGroup>, price: impl Fn(&RivenGroup) -> Option<u32>) -> Vec<RivenGroup> {
-        let search = Search::new(&self.search);
-        groups.retain(|g| {
-            let useless = || price(g).map(|p| p < wf_relic::WORTHLESS_THRESHOLD_PLAT);
-            search.matches(&g.weapon_name)
-                && riven_type_matches(&self.types, g.mod_category)
-                && match self.show {
-                    RivenUselessFilter::All => true,
-                    RivenUselessFilter::UselessOnly => useless() == Some(true),
-                    RivenUselessFilter::GoodOnly => useless() == Some(false),
-                }
-        });
+    /// The weapons to list, with their prices. One without a price is neither
+    /// good nor useless, and sorts last by price. `groups` arrive alphabetical.
+    fn rows(
+        &self,
+        groups: Vec<RivenGroup>,
+        price: impl Fn(&RivenGroup) -> RivenPrice,
+    ) -> Vec<(RivenGroup, RivenPrice)> {
+        let words = words_of(&self.search);
+        let mut rows: Vec<_> = groups
+            .into_iter()
+            .filter(|group| self.category.is_none_or(|category| group.mod_category == category))
+            .filter(|group| {
+                group.rivens.iter().any(|riven| {
+                    let stats: Vec<String> = riven.stats.iter().map(|s| stat_tag_label(&s.tag)).collect();
+                    names_it(&words, &format!("{} {}", group.weapon_name, stats.join(" ")))
+                })
+            })
+            .map(|group| {
+                let price = price(&group);
+                (group, price)
+            })
+            .filter(|(_, price)| self.good.is_none() || price.is_good() == self.good)
+            .collect();
         if self.sort == RivenSort::Price {
-            groups.sort_by_key(|g| std::cmp::Reverse(price(g)));
+            rows.sort_by_key(|(_, price)| std::cmp::Reverse(price.plat()));
         }
-        groups
+        rows
     }
+}
+
+/// The owned rivens for one weapon.
+fn copies_ui(ui: &mut egui::Ui, group: &RivenGroup, icons: &PolarityIcons) {
+    egui::Grid::new(("riven_copies", &group.weapon_unique_name)).num_columns(3).striped(true).show(ui, |ui| {
+        for riven in &group.rivens {
+            ui.vertical(|ui| {
+                ui.set_min_width(STATS_WIDTH);
+                for stat in &riven.stats {
+                    ui.colored_label(stat_color(stat), stat_display(stat));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.set_min_width(POLARITY_WIDTH);
+                if let Some(polarity) = &riven.polarity {
+                    if let Some(icon) = icons.get(polarity) {
+                        ui.image((icon.id(), egui::vec2(16.0, 16.0)));
+                    }
+                    ui.label(polarity.display_name());
+                }
+            });
+            let mastery = riven.mastery_req.map(|rank| format!("needs mastery rank {rank}, ")).unwrap_or_default();
+            ui.label(format!("{mastery}rank {} of 8, {} rerolls", riven.rank, riven.rerolls));
+            ui.end_row();
+        }
+    });
 }
 
 impl BrowseApp {
@@ -493,115 +439,65 @@ impl BrowseApp {
         });
     }
 
-    /// The riven browse tab (`docs/specs/riven-browse-tab.md`): every
-    /// Unveiled riven grouped by owned weapon, one collapsing section per
-    /// weapon stating Floor/Ceiling/Verdict once (a weapon-level fact, not
-    /// per-copy — see §3/§4 and CONTEXT.md's Verdict entry), with each owned
-    /// copy's decoded stats nested underneath, one colored modifier per line.
-    /// Sort/filter/search all operate on whole weapon groups, not individual
-    /// copies — price, Verdict, type, and weapon name are every one of them a
-    /// group-level fact (a riven copy only differs from its siblings by
-    /// rank/rerolls/exact roll), so collapsing/hiding/reordering a group is
-    /// the natural unit here, same as the pre-existing Floor/Ceiling/Verdict
-    /// header already treated it.
+    /// Every unveiled riven by weapon (`docs/specs/riven-browse-tab.md`): price
+    /// and verdict are facts about a weapon, not about one roll.
     pub(crate) fn rivens_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(RivensTabData { groups, riven_slug_by_weapon }) = self.loaded_or_placeholder(ui, |l| {
-            RivensTabData {
-                groups: l.live.riven_groups.clone(),
-                riven_slug_by_weapon: l.riven_slug_by_weapon.clone(),
-            }
-        }) else {
+        let Some((groups, slugs)) =
+            self.loaded_or_placeholder(ui, |l| (l.live.riven_groups.clone(), l.riven_slug_by_weapon.clone()))
+        else {
             return;
         };
-
+        self.rivens.controls(ui);
+        ui.add_space(4.0);
         if groups.is_empty() {
             ui.label(NO_OWNED_RIVENS_MSG);
             return;
         }
 
-        // Fire (or retry) this tab's lazy Verdict fetch every frame it
-        // renders (ADR-0020, mirrors `ensure_lazy_prices` — see its doc):
-        // cheap, since `ensure_riven_verdicts` only spawns a fetch for a
-        // weapon that's not already `Loading` or still on cooldown. The
-        // one-shot bulk-stats prefetch mirrors the same "cheap, call every
-        // frame" contract (see `ensure_riven_bulk_stats`'s doc).
-        self.ensure_riven_verdicts(riven_verdict_targets(&groups, &riven_slug_by_weapon));
         self.ensure_riven_bulk_stats();
-        let bulk = match &*self.riven_bulk_stats.lock().unwrap_or_else(|p| p.into_inner()) {
+        let sold = match &*self.riven_bulk_stats.lock().unwrap_or_else(|p| p.into_inner()) {
             RivenBulkStatsState::Ready(stats) => Some(stats.clone()),
             RivenBulkStatsState::NotStarted | RivenBulkStatsState::Loading => None,
         };
-
-        self.rivens.controls(ui);
-        if bulk.is_none() && self.rivens.needs_bulk_prices() {
-            ui.label(egui::RichText::new("loading bulk price data…").small().weak());
-        }
-        ui.add_space(4.0);
-
-        let groups = self.rivens.rows(groups, |g| bulk.as_deref().and_then(|b| riven_group_bulk_price(b, g)));
-        if groups.is_empty() {
-            ui.label("no rivens match the current filter");
+        let rows = self.rivens.rows(groups, |group| RivenPrice {
+            listed: if slugs.contains_key(&group.weapon_unique_name) {
+                self.riven_verdicts.get(&group.weapon_unique_name)
+            } else {
+                Lazy::Ready(None)
+            },
+            sold: sold.as_deref().and_then(|sold| riven_group_bulk_price(sold, group)),
+        });
+        if rows.is_empty() {
+            ui.label("No rivens match these filters.");
             return;
         }
 
         let icons = &*self.polarity_icons.get_or_insert_with(|| PolarityIcons::load(ui.ctx()));
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for group in &groups {
-                let (header_text, verdict) =
-                    riven_group_header_text(&self.riven_verdicts, bulk.as_deref(), group);
-                let color = verdict.map(verdict_color).unwrap_or(UNMASTERED_COLOR);
-
-                egui::CollapsingHeader::new(egui::RichText::new(header_text).color(color))
-                    .default_open(true)
-                    .id_salt(&group.weapon_unique_name)
-                    .show(ui, |ui| {
-                        egui::Grid::new(format!("riven_grid_{}", group.weapon_unique_name))
-                            .num_columns(3)
-                            .striped(true)
-                            .show(ui, |ui| {
-                                ui.strong("modifiers");
-                                ui.strong("polarity");
-                                ui.strong("mastery / rank / rerolls");
-                                ui.end_row();
-                                for r in &group.rivens {
-                                    ui.vertical(|ui| {
-                                        ui.set_min_width(RIVEN_STATS_COL_WIDTH);
-                                        if r.stats.is_empty() {
-                                            ui.label("—");
-                                        } else {
-                                            for s in &r.stats {
-                                                ui.colored_label(stat_color(s), stat_display(s));
-                                            }
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.set_min_width(RIVEN_POLARITY_COL_WIDTH);
-                                        match &r.polarity {
-                                            Some(p) => {
-                                                if let Some(tex) = icons.get(p) {
-                                                    ui.image((tex.id(), egui::vec2(16.0, 16.0)));
-                                                }
-                                                ui.label(p.display_name());
-                                            }
-                                            None => {
-                                                ui.label("—");
-                                            }
-                                        }
-                                    });
-                                    ui.label(format!(
-                                        "{} · R{}/8 · {} rerolls",
-                                        r.mastery_req.map(|v| format!("MR{v}")).unwrap_or_else(|| "—".to_string()),
-                                        r.rank,
-                                        r.rerolls
-                                    ));
-                                    ui.end_row();
-                                }
-                            });
+        let only_one = rows.len() == 1;
+        let mut on_screen = Vec::new();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for (group, price) in rows {
+                let head = |ui: &mut egui::Ui| {
+                    ui.weak(riven_mod_category_label(group.mod_category));
+                    summary_and_right(ui, &summary(&group), |ui| {
+                        match price.is_good() {
+                            Some(true) => ui.colored_label(MASTERED_COLOR, "Good"),
+                            Some(false) => ui.colored_label(NEGATIVE_COLOR, "Useless"),
+                            None => ui.weak("Can't tell"),
+                        };
+                        ui.label(price.estimate());
                     });
-                ui.add_space(4.0);
+                };
+                let visible = list_row(ui, ("riven", &group.weapon_unique_name), only_one, &group.weapon_name, head, |ui| {
+                    ui.label(price.details());
+                    copies_ui(ui, &group, icons);
+                });
+                if visible {
+                    on_screen.push(group);
+                }
             }
         });
+        self.ensure_riven_verdicts(riven_verdict_targets(&on_screen, &slugs));
     }
 }
 
@@ -639,70 +535,82 @@ mod tests {
         assert_eq!(targets, vec![("known_unique".to_string(), "known_slug".to_string())]);
     }
 
-    #[test]
-    fn riven_group_header_text_distinguishes_loading_from_unavailable_from_resolved() {
-        let verdict = RivenTypeVerdict {
-            floor: Some(20),
-            ceiling: Some(80),
+    fn listed(floor: u32, ceiling: u32, verdict: RivenVerdict) -> Lazy<RivenTypeVerdict> {
+        Lazy::Ready(Some(RivenTypeVerdict {
+            floor: Some(floor),
+            ceiling: Some(ceiling),
             ceiling_low_confidence: false,
-            verdict: wf_relic::RivenVerdict::LikelyKeep,
-        };
-        let map = LazyVerdicts::of(&[("resolved", Some(verdict)), ("unavailable", None)]);
-
-        let (text, v) = riven_group_header_text(&map, None, &test_group("resolved", "Resolved Weapon"));
-        assert!(text.contains("Floor 20p"), "{text}");
-        assert!(text.contains("Pistol"), "{text}");
-        assert_eq!(v, Some(wf_relic::RivenVerdict::LikelyKeep));
-
-        let (text, v) = riven_group_header_text(&map, None, &test_group("unavailable", "Unavailable Weapon"));
-        assert!(text.contains("price unavailable"), "{text}");
-        assert_eq!(v, None);
-
-        let (text, v) = riven_group_header_text(&map, None, &test_group("never_seen", "Never Seen Weapon"));
-        assert!(text.contains("loading price"), "{text}");
-        assert_eq!(v, None);
+            verdict,
+        }))
     }
 
     #[test]
-    fn riven_group_header_text_shows_a_bulk_estimate_ahead_of_the_live_verdict() {
-        let map = LazyVerdicts::default();
-        let bulk = wf_relic::RivenBulkStats::empty();
-        let group = test_group("still_loading", "Still Loading Weapon");
-        let (text, v) = riven_group_header_text(&map, Some(&bulk), &group);
-        // No entry at all for this weapon in the (empty) bulk stats either,
-        // so this still falls back to the bare "loading price…" text.
-        assert!(text.contains("loading price"), "{text}");
-        assert_eq!(v, None);
+    fn a_price_says_where_it_comes_from() {
+        let price = RivenPrice { listed: listed(20, 80, RivenVerdict::LikelyKeep), sold: Some(50) };
+        assert_eq!((price.estimate(), price.is_good()), ("~20p".to_string(), Some(true)));
+        assert_eq!(
+            price.details(),
+            "Rivens for this weapon sold for about 50p lately. Listed today from 20p up to 80p."
+        );
+        let price = RivenPrice { sold: None, ..price };
+        assert_eq!(price.estimate(), "~20p");
+        let unknown = |listed| RivenPrice { listed, sold: None };
+        assert_eq!((unknown(Lazy::Loading).estimate(), unknown(Lazy::Loading).is_good()), ("…".to_string(), None));
+        assert_eq!(unknown(Lazy::Ready(None)).estimate(), "no price");
     }
 
     #[test]
-    fn riven_group_bulk_price_prefers_the_higher_of_rerolled_and_unrolled() {
-        let bulk = wf_relic::RivenBulkStats::from_entries_for_test(vec![
-            (wf_relic::RivenModCategory::Pistol, "Resolved Weapon".to_string(), false, 30),
-            (wf_relic::RivenModCategory::Pistol, "Resolved Weapon".to_string(), true, 90),
+    fn past_sales_decide_until_todays_listings_do() {
+        let good = |listed| RivenPrice { listed, sold: Some(wf_relic::WORTHLESS_THRESHOLD_PLAT) }.is_good();
+        assert_eq!(good(Lazy::Loading), Some(true));
+        assert_eq!(good(listed(1, 2, RivenVerdict::InsufficientData)), Some(true));
+        assert_eq!(good(listed(1, 2, RivenVerdict::LikelyDissolve)), Some(false));
+    }
+
+    #[test]
+    fn past_sales_count_for_rivens_like_the_owned_ones() {
+        let entry = |weapon: &str, rerolled, plat| (wf_relic::RivenModCategory::Pistol, weapon.to_string(), rerolled, plat);
+        let sold = wf_relic::RivenBulkStats::from_entries_for_test(vec![
+            entry("Acrid", false, 30),
+            entry("Acrid", true, 900),
+            entry("Bolto", true, 90),
         ]);
-        let group = test_group("resolved_unique", "Resolved Weapon");
-        assert_eq!(riven_group_bulk_price(&bulk, &group), Some(90));
+        let mut acrid = test_group("a", "Acrid");
+        assert_eq!(riven_group_bulk_price(&sold, &acrid), Some(30));
+        acrid.rivens[0].rerolls = 3;
+        assert_eq!(riven_group_bulk_price(&sold, &acrid), Some(900));
+        assert_eq!(riven_group_bulk_price(&sold, &test_group("b", "Bolto")), Some(90), "none sold unrolled");
+        assert_eq!(riven_group_bulk_price(&sold, &test_group("c", "Cestra")), None);
     }
 
     #[test]
-    fn price_sort_and_filters_leave_unknown_prices_last_and_unjudged() {
-        let groups = vec![test_group("a", "Acrid"), test_group("b", "Bolto"), test_group("c", "Cestra")];
-        let price = |g: &RivenGroup| match g.weapon_name.as_str() {
+    fn filters_leave_out_what_has_no_price_and_sorting_puts_it_last() {
+        let mut groups = vec![test_group("a", "Acrid"), test_group("b", "Bolto"), test_group("c", "Cestra")];
+        groups[0].rivens[0].stats = vec![wf_relic::DecodedStat {
+            tag: "WeaponCritChanceMod".to_string(),
+            value: 90.0,
+            is_positive: true,
+            is_multiplier: false,
+            is_non_percentage: false,
+        }];
+        let sold = |g: &RivenGroup| match g.weapon_name.as_str() {
             "Bolto" => Some(wf_relic::WORTHLESS_THRESHOLD_PLAT - 1),
             "Cestra" => Some(wf_relic::WORTHLESS_THRESHOLD_PLAT),
             _ => None,
         };
-        let listed = |view: RivensView| -> Vec<String> {
-            view.rows(groups.clone(), price).into_iter().map(|g| g.weapon_name).collect()
+        let names = |view: RivensView| -> Vec<String> {
+            let price = |g: &RivenGroup| RivenPrice { listed: Lazy::Loading, sold: sold(g) };
+            view.rows(groups.clone(), price).into_iter().map(|(g, _)| g.weapon_name).collect()
         };
-        assert_eq!(listed(RivensView::default()), ["Acrid", "Bolto", "Cestra"]);
-        assert_eq!(listed(RivensView { sort: RivenSort::Price, ..Default::default() }), ["Cestra", "Bolto", "Acrid"]);
-        let show = |show| listed(RivensView { show, ..Default::default() });
-        assert_eq!(show(RivenUselessFilter::UselessOnly), ["Bolto"]);
-        assert_eq!(show(RivenUselessFilter::GoodOnly), ["Cestra"]);
-        assert_eq!(listed(RivensView { search: "ces".to_string(), ..Default::default() }), ["Cestra"]);
-        let melee = HashSet::from([wf_relic::RivenModCategory::Melee]);
-        assert!(listed(RivensView { types: melee, ..Default::default() }).is_empty());
+        assert_eq!(names(RivensView::default()), ["Cestra", "Bolto", "Acrid"]);
+        assert_eq!(names(RivensView { sort: RivenSort::Name, ..Default::default() }), ["Acrid", "Bolto", "Cestra"]);
+        assert_eq!(names(RivensView { good: Some(false), ..Default::default() }), ["Bolto"]);
+        assert_eq!(names(RivensView { good: Some(true), ..Default::default() }), ["Cestra"]);
+        let search = |text: &str| names(RivensView { search: text.to_string(), ..Default::default() });
+        assert_eq!(search("ces"), ["Cestra"]);
+        assert_eq!(search("crit"), ["Acrid"]);
+        let melee = Some(wf_relic::RivenModCategory::Melee);
+        assert!(names(RivensView { category: melee, ..Default::default() }).is_empty());
+        assert_eq!(summary(&groups[0]), "+90.0% Crit Chance");
     }
 }

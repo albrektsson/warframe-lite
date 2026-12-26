@@ -6,7 +6,6 @@ pub mod index;
 pub mod inventory;
 pub mod mastery;
 pub mod owned;
-pub mod ducats;
 pub mod owned_parts;
 pub mod owned_rivens;
 pub mod part_market;
@@ -24,15 +23,14 @@ pub mod run_pick;
 mod wfcd;
 pub mod wishlist;
 
-pub use bom::{buy_or_farm_plan, unmastered_primes, BomGap, BomPlan};
+pub use bom::{bom_plans, BomGap, BomPlan};
 pub use index::ItemIndex;
 pub use mastery::MasterySet;
 pub use owned::{
     apply_confirmed_count, count_source, intact_age,
-    intact_age_range, intact_ages, mark_seen, owned_counts, owned_evidence, parse_refinement,
+    intact_age_range, mark_seen, owned_counts, owned_evidence, parse_refinement,
     OwnedCount, OwnedEntry, OwnedRelics, RelicEvidence, Refinement, Source, STALE_AFTER,
 };
-pub use ducats::{ducat_picks, DucatPick};
 pub use inventory::OwnedInventory;
 pub use owned_parts::{OwnedParts, OwnedPrimeParts};
 pub use owned_rivens::OwnedRivens;
@@ -44,9 +42,8 @@ pub use regions::{
 };
 pub use relic_names::{RelicIdentity, RelicNameIndex};
 pub use relics::{
-    active_tier_reward_names, expected_value, farm_picks, farm_reward_names, mastery_browser,
-    mastery_plan, rank as rank_relics, sell_picks, tier_of, vaulted_rewards, EvRefinement,
-    FarmPick, MasteryEntry, PartsOwnedSummary, PrimePartGroup, PrimePlan, PrimeRelicSource,
+    active_tier_reward_names, mastery_browser, mastery_plan, rank as rank_relics, tier_of,
+    vaulted_rewards, MasteryEntry, PrimePartGroup, PrimePlan, PrimeRelicSource,
     RelicContext, RelicIndex, RelicInfo, RelicPick, RelicReward,
 };
 pub use riven_bulk_stats::RivenBulkStats;

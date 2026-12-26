@@ -156,14 +156,13 @@ fn strip_relic_word(s: &str) -> String {
     }
 }
 
-/// Project the owned set to a `display → count` map the planners
-/// ([`crate::sell_picks`], [`crate::farm_picks`]) consume — summing the
+/// Project the owned set to a `display → count` map — summing the
 /// confirmed count across every refinement of a relic (a relic's reward *set*
 /// is refinement-independent; only drop chances differ), and dropping codes
 /// with no confirmed count anywhere (they need an actual number to rank by; a
 /// Seen-but-uncounted relic doesn't feed these — see [`owned_evidence`] for
-/// the richer view [`crate::mastery_plan`]/[`crate::bom::buy_or_farm_plan`]
-/// use instead).
+/// the richer view [`crate::mastery_plan`]
+/// uses instead).
 pub fn owned_counts(owned: &OwnedRelics) -> HashMap<String, u32> {
     owned_evidence(owned)
         .into_iter()
@@ -212,18 +211,6 @@ pub fn owned_evidence(owned: &OwnedRelics) -> HashMap<String, RelicEvidence> {
 /// acceptable gap in the staleness indicator, not a planning-correctness bug.
 pub fn intact_age(owned: &OwnedRelics, code: &str) -> Option<Duration> {
     owned.get(code)?.get(&Refinement::Intact)?.count.as_ref().map(|s| s.age())
-}
-
-/// Per-code age of each Intact count's last-seen stamp — the source for the
-/// per-relic freshness markers in the browse UI.
-pub fn intact_ages(owned: &OwnedRelics) -> HashMap<String, Duration> {
-    owned
-        .iter()
-        .filter_map(|(code, by_ref)| {
-            let count = by_ref.get(&Refinement::Intact)?.count.as_ref()?;
-            Some((code.clone(), count.age()))
-        })
-        .collect()
 }
 
 /// The freshest and stalest ages across all Intact entries, for the summary

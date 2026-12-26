@@ -104,8 +104,7 @@ the `EE.log` path is auto-detected from the Steam Proton prefix but can be
 overridden there. Network results (item catalogue, prices, mastered set) are
 cached under `~/.cache/warframe-lite/`.
 
-`wf-lite settings` (an alias for `wf-lite browse`) opens the browse window on
-its **Settings** tab, to edit placement, opacity, and the fissure-panel
+`wf-lite settings` opens the browse window on its **Settings** tab, to edit placement, opacity, and the fissure-panel
 toggle, detect your account id, and help bind the KDE hotkey — all writing
 the same `config.toml`. Restart `wf-lite overlay` to apply placement changes.
 

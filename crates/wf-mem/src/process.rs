@@ -148,7 +148,7 @@ pub fn scan_authz(pid: i32, saved_account: Option<&str>) -> Result<Authz> {
         Session::NonceOnly { nonce, .. } => {
             let account_id = saved_account.map(str::trim).filter(|id| !id.is_empty()).context(
                 "found the session token, but not which account it belongs to — save your account id \
-                 first (Detect on the Home tab, or `wf-lite detect-account`), then retry",
+                 first (Detect in the window's Settings tab, or `wf-lite detect-account`), then retry",
             )?;
             Ok(Authz { account_id: account_id.to_string(), nonce })
         }

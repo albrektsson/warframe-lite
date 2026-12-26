@@ -80,17 +80,6 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
         self.entries().values().any(|entry| matches!(entry, Entry::Loading { .. }))
     }
 
-    /// Every key fetched so far with its value; keys still loading are absent.
-    pub fn snapshot(&self) -> HashMap<String, Option<V>> {
-        self.entries()
-            .iter()
-            .filter_map(|(key, entry)| match entry {
-                Entry::Ready { value, .. } => Some((key.clone(), *value)),
-                Entry::Loading { .. } => None,
-            })
-            .collect()
-    }
-
     /// Store a value that another map's fetch brought along.
     pub fn put(&self, key: &str, value: Option<V>) {
         self.land(key, value, FetchStatus::Ok, Instant::now());
@@ -252,16 +241,6 @@ mod tests {
         map.claim(needed(), t);
         map.land("key", None, FetchStatus::Ok, t);
         assert!(due(&map, t, RETRY_COOLDOWN));
-    }
-
-    #[test]
-    fn a_snapshot_leaves_out_what_is_still_loading() {
-        let map = LazyMap::of(&[("priced", Some(15)), ("empty", None)]);
-        map.claim(needed(), Instant::now());
-        assert_eq!(
-            map.snapshot(),
-            HashMap::from([("priced".to_string(), Some(15)), ("empty".to_string(), None)])
-        );
     }
 
     #[tokio::test(start_paused = true)]
