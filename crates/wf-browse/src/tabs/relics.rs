@@ -354,6 +354,73 @@ fn drops_ui(ui: &mut egui::Ui, row: &RelicRow, price: impl Fn(&str) -> Lazy<u32>
     });
 }
 
+fn refinement_ui(
+    ui: &mut egui::Ui,
+    row: &RelicRow,
+    filter: Option<Refinement>,
+    loaded: &Mutex<Option<Loaded>>,
+    prices: &LazyPrices,
+) {
+    use wf_relic::run_pick::{efficient_upgrade, upgrades};
+
+    ui.separator();
+    ui.strong("Void Trace advisor");
+    let id = ui.scope_id().with(("refine_from", &row.relic.display, filter));
+    let first = row.entries.first().map_or(Refinement::Intact, |(r, _)| *r);
+    let mut from = ui.data(|d| d.get_temp::<Refinement>(id)).or(filter)
+        .filter(|r| row.entries.iter().any(|(held, _)| held == r))
+        .unwrap_or(first);
+    if row.entries.is_empty() {
+        ui.weak("No copy scanned. Comparing upgrades from Intact.");
+    } else {
+        ui.horizontal(|ui| {
+            ui.label("Starting copy");
+            for &(r, _) in &row.entries {
+                if ui.selectable_value(&mut from, r, format!("{r:?}")).clicked() {
+                    ui.data_mut(|d| d.insert_temp(id, r));
+                }
+            }
+        });
+    }
+    if from == Refinement::Radiant {
+        ui.weak("Already Radiant. No further refinement is possible.");
+        return;
+    }
+    let options = {
+        let guard = lock_loaded(loaded);
+        let Some(l) = guard.as_ref() else { return };
+        let rewards = row.relic.rewards.iter().filter_map(|r| {
+            Some((r.item_name.clone(), l.reward_price(prices, &r.item_name)?))
+        }).collect();
+        upgrades(&row.relic, from, &rewards, &l.relic_ctx())
+    };
+    egui::Grid::new(id.with("options")).striped(true).show(ui, |ui| {
+        for title in ["Refinement", "Extra traces", "Rare", "Needed part", "Avg. reward"] {
+            ui.strong(title);
+        }
+        ui.end_row();
+        for u in &options {
+            ui.label(format!("{:?}", u.refinement));
+            ui.label(u.traces.to_string());
+            ui.label(percent(u.rare));
+            ui.label(u.needed.map_or_else(|| "Unknown".into(), percent));
+            ui.label(u.plat.map_or_else(|| "Pending".into(), |p| format!("{p:.2}p")));
+            ui.end_row();
+        }
+    });
+    ui.weak("Best gain per trace for one roll of your relic, compared with the starting copy.");
+    for (goal, label) in [(Goal::Mastery, "Needed parts"), (Goal::Platinum, "Platinum")] {
+        let Some(best) = efficient_upgrade(&options, goal) else { continue };
+        let action = if best.traces == 0 {
+            format!("keep {from:?} and save your traces")
+        } else {
+            format!("upgrade to {:?} for {} traces", best.refinement, best.traces)
+        };
+        ui.label(format!("{label} — {action}"));
+    }
+    ui.separator();
+}
+
 /// What was scanned of a relic. Returns the refinement to forget, if asked to.
 fn scanned_ui(ui: &mut egui::Ui, row: &RelicRow) -> Option<Refinement> {
     let mut forget = None;
@@ -439,6 +506,7 @@ impl BrowseApp {
                         }
                     });
                     ui.label(format!("The relic itself is listed from {}.", lazy_price_str(row.price.ask)));
+                    refinement_ui(ui, row, self.relics.refinement, &self.loaded, &self.reward_prices);
                     if let Some(refinement) = scanned_ui(ui, row) {
                         forget = Some((display.clone(), refinement));
                     }

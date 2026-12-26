@@ -463,7 +463,7 @@ fn reason(pick: &RunPick, goal: Goal) -> String {
         Some(n) => format!(" You own {n} copies of this relic."),
         None => String::new(),
     };
-    let refine = if pick.refine_first { " None are Radiant yet: refine one first (100 traces)." } else { "" };
+    let refine = if pick.refine_first { " To run Radiant, refine one first. Check the cost in Relics." } else { "" };
     format!("{why}{have}{refine}")
 }
 

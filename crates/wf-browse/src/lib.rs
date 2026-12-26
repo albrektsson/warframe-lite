@@ -646,7 +646,7 @@ mod tests {
         let mut app = app(&rt, known_mastery());
         app.relics.look_up("Axi A1");
         let text = drawn(&mut app, Tab::Relics);
-        for expected in ["Volt Prime Systems Blueprint", "you need this", "5 Intact, scanned", "I have none left"] {
+        for expected in ["Volt Prime Systems Blueprint", "you need this", "Void Trace advisor", "Extra traces", "5 Intact, scanned", "I have none left"] {
             assert!(text.contains(expected), "no {expected:?} in\n{text}");
         }
     }

@@ -375,6 +375,69 @@ fn best_of(
     Some(value)
 }
 
+/// One possible refinement of a single copy. All odds are for one roll.
+#[derive(Clone, Copy, Debug)]
+pub struct Upgrade {
+    pub refinement: Refinement,
+    pub traces: u32,
+    pub rare: f32,
+    pub needed: Option<f32>,
+    pub plat: Option<f32>,
+}
+
+impl Refinement {
+    fn traces(self) -> u32 {
+        match self {
+            Self::Intact => 0,
+            Self::Exceptional => 25,
+            Self::Flawless => 50,
+            Self::Radiant => 100,
+        }
+    }
+}
+
+/// The current copy first, followed by each reachable upgrade.
+pub fn upgrades(
+    relic: &RelicInfo,
+    from: Refinement,
+    prices: &HashMap<String, Option<u32>>,
+    ctx: &RelicContext,
+) -> Vec<Upgrade> {
+    use Refinement::*;
+    let needed = needed_rewards(relic, ctx);
+    let rare: Vec<_> = relic.rewards.iter().filter(|r| is_rare(r)).collect();
+    [Intact, Exceptional, Flawless, Radiant].into_iter()
+        .filter(|r| r.traces() >= from.traces())
+        .map(|refinement| Upgrade {
+            refinement,
+            traces: refinement.traces() - from.traces(),
+            rare: chance_of_any(relic, &rare, refinement, 1),
+            needed: ctx.mastery.is_known().then(|| chance_of_any(relic, &needed, refinement, 1)),
+            plat: best_of(relic, prices, refinement, 1),
+        })
+        .collect()
+}
+
+/// Maximize the gain over the current copy per trace. Keep the cheaper
+/// refinement on ties and spend nothing when there is no improvement.
+pub fn efficient_upgrade(options: &[Upgrade], goal: Goal) -> Option<Upgrade> {
+    let value = |u: &Upgrade| match goal {
+        Goal::Mastery => u.needed,
+        Goal::Platinum => u.plat,
+    };
+    let mut best = *options.first()?;
+    let base = value(&best)?;
+    let mut rate = 0.0;
+    for option in &options[1..] {
+        let gain = (value(option)? - base) / option.traces as f32;
+        if gain > rate + 1e-6 {
+            rate = gain;
+            best = *option;
+        }
+    }
+    Some(best)
+}
+
 /// Whether running this copy among strangers wastes it: its rare drop is
 /// valuable, or it is needed and this copy is Radiant already or one of the last
 /// `copies`.
@@ -603,6 +666,63 @@ mod tests {
         let mut world = World::new();
         world.owned.clear();
         assert_eq!(world.in_view(&["Neo R1", "Axi S2"]).0.unwrap(), "Neo R1");
+    }
+
+    fn advice(world: &World, from: Refinement) -> Vec<Upgrade> {
+        let ctx = RelicContext {
+            index: &world.index,
+            mastery: &world.mastery,
+            quantities: &world.quantities,
+            owned_parts: &world.parts,
+        };
+        upgrades(&world.index.all()[0], from, &world.prices, &ctx)
+    }
+
+    #[test]
+    fn upgrading_only_costs_the_difference_and_never_downgrades() {
+        use Refinement::*;
+        let world = World::new();
+        for (from, costs) in [
+            (Intact, vec![0, 25, 50, 100]),
+            (Exceptional, vec![0, 25, 75]),
+            (Flawless, vec![0, 50]),
+            (Radiant, vec![0]),
+        ] {
+            let options = advice(&world, from);
+            assert_eq!(options[0].refinement, from);
+            assert_eq!(options.iter().map(|u| u.traces).collect::<Vec<_>>(), costs);
+        }
+        for (u, rare) in advice(&world, Intact).iter().zip([0.02, 0.04, 0.06, 0.10]) {
+            assert!(near(u.rare, rare));
+        }
+    }
+
+    #[test]
+    fn a_needed_common_and_valuable_rare_favor_different_refinements() {
+        use Refinement::*;
+        let mut world = World::new();
+        world.index = RelicIndex::new(vec![relic("Neo A1", [
+            "Rhino Prime Neuroptics Blueprint", FILLER, FILLER, FILLER, FILLER, "Done Prime Chassis Blueprint",
+        ])]);
+        let options = advice(&world, Intact);
+        assert_eq!(efficient_upgrade(&options, Goal::Mastery).unwrap().refinement, Intact);
+        let best = efficient_upgrade(&options, Goal::Platinum).unwrap();
+        assert!(best.traces > 0);
+        assert!(best.plat > options[0].plat);
+        world.prices.clear();
+        world.mastery = MasterySet::unknown("offline");
+        let options = advice(&world, Intact);
+        assert!(efficient_upgrade(&options, Goal::Mastery).is_none());
+        assert!(efficient_upgrade(&options, Goal::Platinum).is_none());
+    }
+
+    #[test]
+    fn efficiency_compares_gain_per_trace_and_prefers_cheaper_ties() {
+        let mut options = advice(&World::new(), Refinement::Intact);
+        for (u, plat) in options.iter_mut().zip([10., 12., 14., 17.]) {
+            u.plat = Some(plat);
+        }
+        assert_eq!(efficient_upgrade(&options, Goal::Platinum).unwrap().traces, 25);
     }
 
     fn near(a: f32, b: f32) -> bool {

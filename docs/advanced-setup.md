@@ -44,6 +44,21 @@ wf-lite overlay & %command%
 panel to its top-right corner (correct in fullscreen *and*
 borderless-windowed).
 
+## Void Trace advisor
+
+Expand a row in **Relics** and select the starting copy. The advisor uses
+the current refinement filter when possible, otherwise the lowest refinement
+you own. If no copy has been scanned, it assumes Intact.
+
+Each row shows the additional Void Traces needed, the chance of a rare
+reward, the chance of a part you still need for mastery, and the average
+platinum value of a single roll. Other players’ rewards are excluded.
+
+The two recommendations compare the gain over your starting copy per trace.
+They can differ when you need a common drop but the rare sells for more.
+Ties favor the cheaper upgrade. If nothing improves, keep your traces.
+Missing mastery or prices leave the corresponding recommendation blank.
+
 ## Mastery badges
 
 The relic reward picker highlights primes you've already mastered with a
