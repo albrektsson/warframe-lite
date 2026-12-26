@@ -48,7 +48,7 @@ jobs:
       # links libtesseract/libleptonica in-process via `leptess` (ADR-0008);
       # clang backs its bindgen build step.
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libtesseract-dev libleptonica-dev clang
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev tesseract-ocr-eng libtesseract-dev libleptonica-dev clang
       - name: cargo test
         run: cargo test --locked --workspace
       - name: cargo clippy

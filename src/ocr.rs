@@ -1164,7 +1164,7 @@ mod tests {
     /// Every card the picker fixture shows, with its badge read as it is and
     /// again after `change`.
     fn badges(change: impl Fn(u8) -> u8) -> Vec<(ObsKind, ObsKind)> {
-        let Ok(ocr) = wf_ocr::Ocr::new() else { return Vec::new() };
+        let ocr = wf_ocr::Ocr::new().expect("OCR fixtures require Tesseract English data");
         let image = image::open("tests/fixtures/ocr/relic-picker-3440x1440.png").unwrap().to_rgba8();
         let mut changed = image.clone();
         changed.pixels_mut().for_each(|p| (0..3).for_each(|i| p.0[i] = change(p.0[i])));
@@ -1192,11 +1192,14 @@ mod tests {
     #[test]
     fn a_badge_in_worse_light_is_read_right_or_not_at_all() {
         for (gain, lift) in [(0.6, 0.0), (0.7, 0.0), (0.8, 0.0), (0.8, 25.0), (1.2, 0.0)] {
+            let mut checked = 0;
             for (normal, worse) in badges(|c| (f32::from(c) * gain + lift).min(255.0) as u8) {
                 if matches!(normal, ObsKind::Count(n) if n > 1) {
+                    checked += 1;
                     assert!(worse == normal || worse == ObsKind::Abstain, "{normal:?} read as {worse:?} at {gain}");
                 }
             }
+            assert!(checked > 0, "no readable reference badges at gain {gain}");
         }
     }
 }

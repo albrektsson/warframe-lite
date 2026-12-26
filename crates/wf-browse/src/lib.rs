@@ -416,20 +416,15 @@ impl BrowseApp {
         map.ensure(&self.rt_handle, needed, |due, landing| async move {
             let market = wf_data::market::MarketClient::new(client, platform);
             let cache = wf_relic::price_cache();
-            let ask = price_lookup(&cache, &market);
-            let lookup = |slug: String| {
-                let ask = ask(slug.clone());
-                let (cache, offers) = (&cache, &offers);
-                async move {
-                    let result = ask.await;
-                    // Nothing cached means the fetch failed, not that nobody buys.
-                    if let Some(price) = cache.get(&slug) {
-                        offers.put(&slug, price.value.highest_buy);
-                    }
-                    result
-                }
-            };
-            lazy::fetch_batch(due, lookup, |key, plat, status| landing.land(key, plat, status)).await;
+            let lookup = price_lookup(&cache, &market);
+            lazy::fetch_batch(due, lookup, |key, slug, plat, status| {
+                let age = cache.get(slug).map_or(Duration::ZERO, |price| {
+                    offers.put(slug, price.value.highest_buy);
+                    price.age()
+                });
+                landing.land(key, plat, status, age);
+            })
+            .await;
             cache.save();
         });
     }

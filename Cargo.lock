@@ -3828,6 +3828,7 @@ dependencies = [
  "ksni",
  "libc",
  "reqwest",
+ "tempfile",
  "time",
  "tokio",
  "tracing",

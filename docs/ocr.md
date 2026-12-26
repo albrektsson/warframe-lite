@@ -47,7 +47,11 @@ libraries present at *runtime*, not the CLI on `PATH`.
 | Bazzite / atomic | `brew install tesseract` |
 
 These packages happen to also ship the `tesseract` CLI binary, but wf-lite
-never invokes it — only the shared libraries actually matter (ADR-0008).
+never invokes it (ADR-0008). OCR and its tests require English language data.
+
+Run `cargo test --test relic_grid_fixtures` to check both captured grids. The
+tests use a temporary cache seeded with a snapshot of the WFCD relic names
+in `tests/fixtures/ocr/relic-names.txt`. They work offline on a fresh install.
 
 No packaged builds (Fedora/COPR, GitHub Releases, or otherwise) are
 published pre-1.0 — build from source (see the root

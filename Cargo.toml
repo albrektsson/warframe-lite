@@ -71,4 +71,5 @@ libc.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }

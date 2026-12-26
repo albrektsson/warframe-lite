@@ -3,10 +3,8 @@
 //! silently reads *zero* cards (the bug these fixtures were added to catch), so
 //! the test asserts a healthy fraction of known relics still resolve.
 //!
-//! It drives the real `wf-lite relic-grid-file` command rather than reaching
-//! into the binary's internals, and **self-skips** when there is no cached relic
-//! catalogue, as on a fresh CI box. Run it locally with a populated
-//! `~/.cache/warframe-lite/`.
+//! Run the real CLI with an isolated catalogue. Keep the other relic names
+//! in the fixture because competing matches affect whether OCR abstains.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,10 +26,26 @@ Neo N13 24, Neo D2 21, Neo I2 20, Neo T3 20, Neo C2 18, Neo K5 15, Neo C7 14,
 Neo S14 14, Neo E2 12, Neo G3 12, Neo L2 12, Neo C3 11, Neo N14 11, Neo Z6 11,
 Neo B7 10, Neo C6 10, Neo N15 10, Neo S17 10, Neo A11 9, Neo A16 9, Neo B6 9";
 
-/// The scanner reads the relic catalogue from the disk cache; without it the
-/// command would need the network, which a CI box doesn't have.
-fn catalogue_cached() -> bool {
-    wf_data::cache::cache_dir().map(|d| d.join(wf_relic::relics::CACHE_FILE).exists()).unwrap_or(false)
+fn test_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("warframe-lite");
+    std::fs::create_dir(&dir).unwrap();
+    let relics: Vec<_> = include_str!("fixtures/ocr/relic-names.txt")
+        .lines()
+        .map(|display| {
+            let (tier, code) = display.split_once(' ').unwrap();
+            wf_relic::relics::RelicInfo {
+                tier: tier.into(),
+                code: code.into(),
+                display: display.into(),
+                rewards: Vec::new(),
+            }
+        })
+        .collect();
+    wf_data::cache::Store::at(dir)
+        .save(wf_relic::relics::CACHE_FILE, &relics)
+        .unwrap();
+    home
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -41,17 +55,22 @@ fn fixture(name: &str) -> PathBuf {
 /// Scan `image` with `wf-lite relic-grid-file`. One frame may leave a few of
 /// the `expected` cards unread, but must not get any wrong.
 fn assert_reads(image: &str, flags: &[&str], expected: &str) {
-    if !catalogue_cached() {
-        eprintln!("skipping: no cached relic catalogue");
-        return;
-    }
+    let home = test_home();
     let out = Command::new(env!("CARGO_BIN_EXE_wf-lite"))
+        .env("XDG_CACHE_HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
         .arg("relic-grid-file")
         .arg(fixture(image))
         .args(flags)
         .output()
         .expect("run wf-lite relic-grid-file");
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "relic-grid-file exited with {}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     // Only the final observations, not the per-slot debug lines above them.
     // "Neo M3   [Intact] x56" becomes ("Neo M3", "56"), as in `expected`.
     let read: Vec<(String, &str)> = stdout
@@ -67,19 +86,22 @@ fn assert_reads(image: &str, flags: &[&str], expected: &str) {
     let expected: Vec<(&str, &str)> =
         expected.split(',').map(|card| card.trim().rsplit_once(' ').unwrap()).collect();
 
-    let mut complete = 0;
+    let mut complete = std::collections::HashSet::new();
     for (relic, count) in &read {
         let (_, truth) = expected
             .iter()
             .find(|(name, _)| name == relic)
             .unwrap_or_else(|| panic!("{relic} isn't in the picture\n{stdout}"));
         if *count == "badge unreadable (abstain)" {
-            complete += usize::from(*truth == "?");
+            if *truth == "?" {
+                complete.insert(relic);
+            }
         } else {
             assert_eq!(count, truth, "count of {relic}\n{stdout}");
-            complete += 1;
+            complete.insert(relic);
         }
     }
+    let complete = complete.len();
     assert!(
         complete * 10 >= expected.len() * 8,
         "only {complete} of {} cards read completely — calibration regressed.\n{stdout}",

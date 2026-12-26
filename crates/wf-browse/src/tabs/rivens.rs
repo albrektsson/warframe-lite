@@ -395,7 +395,8 @@ impl BrowseApp {
     /// `needed` comes from [`riven_verdict_targets`]. Uses the shared
     /// `riven_market` rather than a fresh client, since its rate limiter must
     /// persist across calls.
-    pub(crate) fn ensure_riven_verdicts(&self, needed: Vec<(String, String)>) {
+    pub(crate) fn ensure_riven_verdicts(&self, ctx: &egui::Context, needed: Vec<(String, String)>) {
+        let ctx = ctx.clone();
         let market = self.riven_market.clone();
         self.riven_verdicts.ensure(&self.rt_handle, needed, |due, landing| async move {
             let cache = wf_relic::riven_price_cache();
@@ -407,7 +408,12 @@ impl BrowseApp {
             let lookup = |slug: String| async move {
                 wf_relic::cached_riven_verdict_status(cache_ref, market, &slug, opts).await
             };
-            lazy::fetch_batch(due, lookup, |key, verdict, status| landing.land(key, verdict, status)).await;
+            lazy::fetch_batch(due, lookup, |key, slug, verdict, status| {
+                let age = cache.get(slug).map_or(Duration::ZERO, |price| price.age());
+                landing.land(key, verdict, status, age);
+                ctx.request_repaint();
+            })
+            .await;
             cache.save();
         });
     }
@@ -417,7 +423,7 @@ impl BrowseApp {
     /// every later call is a cheap no-op lock-check. Called every frame
     /// [`Self::rivens_tab`] renders, same unconditional-but-cheap pattern as
     /// [`Self::ensure_riven_verdicts`]/[`Self::ensure_lazy_prices`].
-    pub(crate) fn ensure_riven_bulk_stats(&self) {
+    pub(crate) fn ensure_riven_bulk_stats(&self, ctx: &egui::Context) {
         {
             let mut guard = self.riven_bulk_stats.lock().unwrap_or_else(|p| p.into_inner());
             if !matches!(&*guard, RivenBulkStatsState::NotStarted) {
@@ -426,6 +432,7 @@ impl BrowseApp {
             *guard = RivenBulkStatsState::Loading;
         }
 
+        let ctx = ctx.clone();
         let state = self.riven_bulk_stats.clone();
         let client = self.client.clone();
         self.rt_handle.spawn(async move {
@@ -436,6 +443,7 @@ impl BrowseApp {
                     wf_relic::RivenBulkStats::empty()
                 });
             *state.lock().unwrap_or_else(|p| p.into_inner()) = RivenBulkStatsState::Ready(Arc::new(stats));
+            ctx.request_repaint();
         });
     }
 
@@ -454,7 +462,7 @@ impl BrowseApp {
             return;
         }
 
-        self.ensure_riven_bulk_stats();
+        self.ensure_riven_bulk_stats(ui.ctx());
         let sold = match &*self.riven_bulk_stats.lock().unwrap_or_else(|p| p.into_inner()) {
             RivenBulkStatsState::Ready(stats) => Some(stats.clone()),
             RivenBulkStatsState::NotStarted | RivenBulkStatsState::Loading => None,
@@ -497,7 +505,7 @@ impl BrowseApp {
                 }
             }
         });
-        self.ensure_riven_verdicts(riven_verdict_targets(&on_screen, &slugs));
+        self.ensure_riven_verdicts(ui.ctx(), riven_verdict_targets(&on_screen, &slugs));
     }
 }
 

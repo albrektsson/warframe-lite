@@ -3,8 +3,7 @@
 //!
 //! A tab calls [`LazyMap::ensure`] with everything it shows, every frame, and
 //! reads back [`LazyMap::get`]. The map decides what actually needs a request:
-//! each key is fetched once, and one that came back empty is retried after a
-//! cooldown for as long as something keeps asking for it.
+//! expired prices stay visible during refresh, and failures retry with backoff.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -38,9 +37,11 @@ const RETRY_COOLDOWN: Duration = Duration::from_secs(45);
 /// a fetch that worked is retried at the plain cooldown.
 const RETRY_CAP: Duration = Duration::from_secs(600);
 
-enum Entry<V> {
-    Loading { failures: u32 },
-    Ready { value: Option<V>, resolved_at: Instant, failures: u32 },
+struct Entry<V> {
+    shown: Lazy<V>,
+    /// None while a fetch is in flight.
+    next_fetch: Option<Instant>,
+    failures: u32,
 }
 
 /// What a tab can show for one key.
@@ -69,20 +70,17 @@ impl<V> Default for LazyMap<V> {
 
 impl<V: Copy + Send + 'static> LazyMap<V> {
     pub fn get(&self, key: &str) -> Lazy<V> {
-        match self.entries().get(key) {
-            Some(Entry::Ready { value, .. }) => Lazy::Ready(*value),
-            Some(Entry::Loading { .. }) | None => Lazy::Loading,
-        }
+        self.entries().get(key).map_or(Lazy::Loading, |entry| entry.shown)
     }
 
     /// Whether anything is on its way.
     pub fn is_loading(&self) -> bool {
-        self.entries().values().any(|entry| matches!(entry, Entry::Loading { .. }))
+        self.entries().values().any(|entry| entry.next_fetch.is_none())
     }
 
     /// Store a value that another map's fetch brought along.
     pub fn put(&self, key: &str, value: Option<V>) {
-        self.land(key, value, FetchStatus::Ok, Instant::now());
+        self.land(key, value, FetchStatus::Ok, Duration::ZERO, Instant::now());
     }
 
     /// Fetch whichever of `needed` — `(key, market slug)` pairs — are due, on
@@ -110,31 +108,36 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
         needed
             .into_iter()
             .filter(|(key, _)| {
-                let failures = match entries.get(key) {
-                    None => 0,
-                    Some(Entry::Ready { value: None, resolved_at, failures }) => {
-                        let cooldown = backoff_interval(RETRY_COOLDOWN, *failures, RETRY_CAP);
-                        if now.saturating_duration_since(*resolved_at) < cooldown {
-                            return false;
-                        }
-                        *failures
+                if let Some(entry) = entries.get_mut(key) {
+                    if entry.next_fetch.is_none_or(|due| now < due) {
+                        return false;
                     }
-                    Some(_) => return false,
-                };
-                entries.insert(key.clone(), Entry::Loading { failures });
+                    entry.next_fetch = None;
+                } else {
+                    entries.insert(key.clone(), Entry { shown: Lazy::Loading, next_fetch: None, failures: 0 });
+                }
                 true
             })
             .collect()
     }
 
-    fn land(&self, key: &str, value: Option<V>, status: FetchStatus, now: Instant) {
+    fn land(&self, key: &str, value: Option<V>, status: FetchStatus, age: Duration, now: Instant) {
         let mut entries = self.entries();
-        let failures = match (status, entries.get(key)) {
-            (FetchStatus::Ok, _) => 0,
-            (FetchStatus::Failed, Some(Entry::Loading { failures } | Entry::Ready { failures, .. })) => failures + 1,
-            (FetchStatus::Failed, None) => 1,
+        let previous = entries.get(key);
+        let failures = match status {
+            FetchStatus::Ok => 0,
+            FetchStatus::Failed => previous.map_or(1, |entry| entry.failures + 1),
         };
-        entries.insert(key.to_string(), Entry::Ready { value, resolved_at: now, failures });
+        let shown = match (status, value, previous.map(|entry| entry.shown)) {
+            (FetchStatus::Failed, None, Some(Lazy::Ready(last))) => Lazy::Ready(last),
+            _ => Lazy::Ready(value),
+        };
+        let delay = if failures > 0 || value.is_none() {
+            backoff_interval(RETRY_COOLDOWN, failures, RETRY_CAP)
+        } else {
+            wf_relic::PriceOpts::default().fresh_ttl.saturating_sub(age)
+        };
+        entries.insert(key.to_string(), Entry { shown, next_fetch: Some(now + delay), failures });
     }
 
     /// A map already holding these values, for tests.
@@ -142,7 +145,7 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
     pub fn of(values: &[(&str, Option<V>)]) -> Self {
         let map = Self::default();
         for (key, value) in values {
-            map.land(key, *value, FetchStatus::Ok, Instant::now());
+            map.land(key, *value, FetchStatus::Ok, Duration::ZERO, Instant::now());
         }
         map
     }
@@ -156,8 +159,8 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
 pub struct Landing<V>(LazyMap<V>);
 
 impl<V: Copy + Send + 'static> Landing<V> {
-    pub fn land(&self, key: &str, value: Option<V>, status: FetchStatus) {
-        self.0.land(key, value, status, Instant::now());
+    pub fn land(&self, key: &str, value: Option<V>, status: FetchStatus, age: Duration) {
+        self.0.land(key, value, status, age, Instant::now());
     }
 }
 
@@ -167,7 +170,7 @@ impl<V: Copy + Send + 'static> Landing<V> {
 pub async fn fetch_batch<V, F>(
     inputs: Vec<(String, String)>,
     lookup: impl Fn(String) -> F,
-    mut on_result: impl FnMut(&str, Option<V>, FetchStatus),
+    mut on_result: impl FnMut(&str, &str, Option<V>, FetchStatus),
 ) where
     F: Future<Output = (Option<V>, FetchStatus)>,
 {
@@ -186,7 +189,7 @@ pub async fn fetch_batch<V, F>(
             if value.is_none() && status == FetchStatus::Failed && round < BATCH_RETRIES {
                 pending.push((key, slug));
             } else {
-                on_result(&key, value, status);
+                on_result(&key, &slug, value, status);
             }
         }
         if pending.is_empty() {
@@ -210,20 +213,42 @@ mod tests {
     }
 
     #[test]
-    fn a_key_is_fetched_once_however_often_it_is_asked_for() {
+    fn cached_prices_refresh_at_expiry_and_stay_visible_until_replaced() {
         let (map, t) = (LazyMap::<u32>::default(), Instant::now());
         assert_eq!(map.get("key"), Lazy::Loading);
         assert_eq!(map.claim(needed(), t), needed());
         assert!(map.claim(needed(), t).is_empty(), "in flight");
-        map.land("key", Some(42), FetchStatus::Ok, t);
+        let remaining = Duration::from_secs(10);
+        let age = wf_relic::PriceOpts::default().fresh_ttl - remaining;
+        map.land("key", Some(42), FetchStatus::Ok, age, t);
+        assert!(!due(&map, t, remaining / 2));
+        assert!(due(&map, t, remaining));
+        assert!(!due(&map, t, remaining));
+        assert!(map.is_loading());
         assert_eq!(map.get("key"), Lazy::Ready(Some(42)));
-        assert!(!due(&map, t, RETRY_CAP * 10));
+        map.land("key", Some(50), FetchStatus::Ok, Duration::ZERO, t + remaining);
+        assert_eq!(map.get("key"), Lazy::Ready(Some(50)));
+        assert!(!map.is_loading());
+    }
+
+    #[test]
+    fn stale_fallback_retries_and_survives_a_failed_refresh() {
+        let (map, t) = (LazyMap::<u32>::default(), Instant::now());
+        map.land("key", Some(42), FetchStatus::Failed, RETRY_CAP, t);
+        assert!(!due(&map, t, RETRY_COOLDOWN));
+        assert!(due(&map, t, RETRY_COOLDOWN * 2));
+        let next = t + RETRY_COOLDOWN * 2;
+        map.land("key", None, FetchStatus::Failed, Duration::ZERO, next);
+        assert_eq!(map.get("key"), Lazy::Ready(Some(42)));
+        assert!(due(&map, next, RETRY_COOLDOWN * 4));
+        map.land("key", None, FetchStatus::Ok, Duration::ZERO, next + RETRY_COOLDOWN * 4);
+        assert_eq!(map.get("key"), Lazy::Ready(None));
     }
 
     #[test]
     fn an_empty_result_is_retried_after_the_cooldown() {
         let (map, t) = (LazyMap::<u32>::default(), Instant::now());
-        map.land("key", None, FetchStatus::Ok, t);
+        map.land("key", None, FetchStatus::Ok, Duration::ZERO, t);
         assert_eq!(map.get("key"), Lazy::Ready(None));
         assert!(!due(&map, t, RETRY_COOLDOWN / 2));
         assert!(due(&map, t, RETRY_COOLDOWN));
@@ -234,12 +259,12 @@ mod tests {
         let (map, mut t) = (LazyMap::<u32>::default(), Instant::now());
         for expected in [90, 180, 360, 600, 600].map(Duration::from_secs) {
             map.claim(needed(), t);
-            map.land("key", None, FetchStatus::Failed, t);
+            map.land("key", None, FetchStatus::Failed, Duration::ZERO, t);
             assert!(!due(&map, t, expected - Duration::from_secs(1)), "{expected:?}");
             t += expected;
         }
         map.claim(needed(), t);
-        map.land("key", None, FetchStatus::Ok, t);
+        map.land("key", None, FetchStatus::Ok, Duration::ZERO, t);
         assert!(due(&map, t, RETRY_COOLDOWN));
     }
 
@@ -261,7 +286,7 @@ mod tests {
                     }
                 }
             },
-            |key, value, status| results.push((key.to_string(), value, status)),
+            |key, _, value, status| results.push((key.to_string(), value, status)),
         )
         .await;
         results.sort_by(|a, b| a.0.cmp(&b.0));
