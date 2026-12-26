@@ -120,7 +120,9 @@ fn ranked(
                 for_pinned,
                 needed_chance: chance_of_any(relic, &needed, refinement, rolls),
                 plat: best_of(relic, prices, refinement, rolls),
-                save_for_squad: wish.squad == Squad::Random && is_worth_saving(relic, prices, &needed, refinement),
+                save_for_squad: wish.squad == Squad::Random
+                    && (is_worth_saving(relic, prices, &needed, refinement)
+                        || (count == Some(1) && has_pinned_rare(relic, ctx, wish.pinned))),
             });
         }
     }
@@ -166,6 +168,18 @@ fn ways_to_run(entries: &HashMap<Refinement, OwnedEntry>, squad: Squad) -> Vec<(
             vec![(Refinement::Radiant, (count > 0).then_some(count), true)]
         }
     }
+}
+
+/// The parts `relic` can drop that the player still needs. Empty while mastery
+/// is unknown.
+pub fn needed_parts(relic: &RelicInfo, ctx: &RelicContext) -> Vec<PrimePart> {
+    needed_rewards(relic, ctx).into_iter().map(|r| prime_part(&r.item_name)).collect()
+}
+
+/// Whether `relic`'s rare drop is known to be worth waiting for a squad.
+pub fn has_valuable_rare(relic: &RelicInfo, prices: &HashMap<String, Option<u32>>) -> bool {
+    let valuable = |r: &RelicReward| price_of(r, prices).is_some_and(|price| price >= SAVE_FOR_SQUAD_PLAT);
+    relic.rewards.iter().any(|r| is_rare(r) && valuable(r))
 }
 
 /// Rewards for a Prime still to be mastered, less the parts the player already
@@ -246,6 +260,14 @@ fn best_of(
     Some(value)
 }
 
+/// Whether `relic`'s rare drop is still needed for a pinned Prime, which makes
+/// the last copy too good to run among strangers.
+fn has_pinned_rare(relic: &RelicInfo, ctx: &RelicContext, pinned: &HashSet<String>) -> bool {
+    needed_rewards(relic, ctx)
+        .into_iter()
+        .any(|r| is_rare(r) && pinned.contains(&prime_part(&r.item_name).prime))
+}
+
 /// Whether running this copy among strangers wastes it: its rare drop is
 /// valuable, or it is already Radiant and its rare drop is needed.
 fn is_worth_saving(
@@ -254,8 +276,7 @@ fn is_worth_saving(
     needed: &[&RelicReward],
     refinement: Refinement,
 ) -> bool {
-    let valuable = |r: &RelicReward| price_of(r, prices).is_some_and(|price| price >= SAVE_FOR_SQUAD_PLAT);
-    relic.rewards.iter().any(|r| is_rare(r) && valuable(r))
+    has_valuable_rare(relic, prices)
         || (refinement == Refinement::Radiant && needed.iter().any(|r| is_rare(r)))
 }
 
@@ -441,6 +462,20 @@ mod tests {
 
         let share = world.neo(Goal::Mastery, Squad::RadiantShare);
         assert_eq!((share[0].display.as_str(), share[0].for_pinned), ("Neo K2", true));
+    }
+
+    #[test]
+    fn a_last_copy_with_a_pinned_rare_is_saved_for_a_squad() {
+        for (copies, pin, saved) in [(1, true, true), (2, true, false), (1, false, false)] {
+            let mut world = World::new();
+            world.owned = OwnedRelics::default();
+            world.own("Neo R1", Refinement::Intact, copies);
+            if pin {
+                world.pinned.insert("Nova Prime".into());
+            }
+            let picks = world.neo(Goal::Mastery, Squad::Random);
+            assert_eq!(picks[0].save_for_squad, saved, "{copies} copies, pinned: {pin}");
+        }
     }
 
     #[test]

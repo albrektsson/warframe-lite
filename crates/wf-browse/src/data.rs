@@ -88,6 +88,10 @@ pub(crate) struct Live {
     /// Per-relic-code Intact scan age, for the per-relic freshness markers.
     pub(crate) ages: HashMap<String, Duration>,
     pub(crate) active_tiers: HashSet<String>,
+    /// The Fissures `active_tiers` comes from.
+    pub(crate) fissures: Vec<Fissure>,
+    /// What was scanned, per refinement; empty when nothing was.
+    pub(crate) owned_relics: wf_relic::OwnedRelics,
     /// The scanned owned-Prime-Part set, for the Mastery tab's part-level
     /// owned/need cell — refreshed on the same poll cadence as every other
     /// scan-derived field here, unlike the launch-time-only [`Loaded::quantities`].
@@ -144,6 +148,12 @@ pub(crate) struct Loaded {
     /// The item catalogue, for the Relics EV tab's on-demand ducat-value and
     /// market-slug lookups (see `BrowseApp::spawn_relic_price_fetch`).
     pub(crate) item_index: Arc<ItemIndex>,
+    /// Market slug of every item, by the part its name stands for; a Prime's
+    /// Set is its part "Set".
+    pub(crate) item_slugs: Arc<HashMap<PrimePart, String>>,
+    /// The price each market slug had when it was last looked up, however long
+    /// ago: good enough to rank by until a fresh one arrives.
+    pub(crate) last_prices: Arc<HashMap<String, Option<u32>>>,
     /// warframe.market's riven-eligible weapon catalogue, `game_ref` (=
     /// [`DecodedRiven::weapon_unique_name`]) → market slug — for the Rivens
     /// tab's lazy Verdict fetch target set (see
@@ -184,7 +194,7 @@ impl Live {
         owned_rivens: &OwnedRivens,
         static_data: &StaticData,
         prices: &Prices,
-        active_tiers: HashSet<String>,
+        fissures: Vec<Fissure>,
     ) -> Self {
         let StaticData { index, mastery, quantities, item_index } = *static_data;
         // sell_picks and the Farm tab only rank relics with a confirmed count;
@@ -239,6 +249,7 @@ impl Live {
         let part_targets =
             targets(owned_parts.iter().map(|(part, _)| same(wf_relic::reward_label(&part))).collect());
         let riven_groups = group_owned_rivens(owned_rivens);
+        let active_tiers = fissures.iter().filter(|f| f.active()).map(|f| f.tier.clone()).collect();
         Self {
             plans,
             sell_picks,
@@ -247,6 +258,8 @@ impl Live {
             owned_age_range,
             ages,
             active_tiers,
+            fissures,
+            owned_relics: owned.map(|o| o.value.clone()).unwrap_or_default(),
             owned_parts: owned_parts.clone(),
             priceable_relic_slugs,
             set_targets,
@@ -255,6 +268,18 @@ impl Live {
             riven_groups,
         }
     }
+}
+
+/// See [`Loaded::item_slugs`].
+pub(crate) fn item_slugs(items: &ItemIndex) -> HashMap<PrimePart, String> {
+    items.all().iter().map(|item| (wf_relic::prime_part(&item.name), item.slug.clone())).collect()
+}
+
+/// See [`Loaded::last_prices`].
+fn last_prices(items: &ItemIndex) -> HashMap<String, Option<u32>> {
+    let cache = wf_relic::price_cache();
+    let price = |slug: &String| Some((slug.clone(), cache.get(slug)?.value.lowest_sell));
+    items.all().iter().filter_map(|item| price(&item.slug)).collect()
 }
 
 /// Run [`load_data`] in the background and populate `loaded` the moment it's
@@ -279,7 +304,7 @@ pub(crate) async fn load_and_poll(
         owned,
         owned_parts,
         owned_rivens,
-        active_tiers,
+        fissures,
         part_market,
         item_index,
         riven_slug_by_weapon,
@@ -293,7 +318,7 @@ pub(crate) async fn load_and_poll(
         &owned_rivens,
         &StaticData { index: &index, mastery: &mastery.set, quantities: &quantities, item_index: &item_index },
         &Prices::default(),
-        active_tiers,
+        fissures,
     );
     *lock_loaded(&loaded) = Some(Loaded {
         mastery_rows: wf_relic::mastery_browser(&index, &mastery.set),
@@ -302,6 +327,8 @@ pub(crate) async fn load_and_poll(
         quantities: quantities.clone(),
         part_market: Arc::new(part_market),
         index: index.clone(),
+        item_slugs: Arc::new(item_slugs(&item_index)),
+        last_prices: Arc::new(last_prices(&item_index)),
         item_index: item_index.clone(),
         riven_slug_by_weapon: Arc::new(riven_slug_by_weapon),
     });
@@ -384,10 +411,10 @@ pub(crate) async fn poll(args: PollArgs) {
         }
         let inventory = OwnedInventory::open();
         let (owned, owned_parts, owned_rivens) = (inventory.relics(), inventory.parts(), inventory.rivens());
-        let active_tiers = match wf_data::worldstate::fetch(&client).await {
+        let fissures = match wf_data::worldstate::fetch(&client).await {
             Ok(ws) => {
                 consecutive_failures = 0;
-                ws.active_fissure_tiers()
+                ws.fissures
             }
             Err(e) => {
                 consecutive_failures += 1;
@@ -395,7 +422,8 @@ pub(crate) async fn poll(args: PollArgs) {
                     "worldstate refresh failed: {e:#} — backing off to {}s",
                     wf_data::poll::backoff_interval(POLL_INTERVAL, consecutive_failures, POLL_RETRY_CAP).as_secs()
                 );
-                HashSet::default()
+                // Those still open are as open as they were.
+                lock_loaded(&loaded).as_ref().map(|l| l.live.fissures.clone()).unwrap_or_default()
             }
         };
         let current_account = account.borrow_and_update().clone();
@@ -413,7 +441,7 @@ pub(crate) async fn poll(args: PollArgs) {
             &owned_rivens,
             &static_data,
             &prices,
-            active_tiers,
+            fissures,
         );
         if let Some(l) = lock_loaded(&loaded).as_mut() {
             l.live = fresh;
@@ -475,7 +503,7 @@ pub(crate) struct LoadedData {
     /// Every decoded Unveiled riven from the last mem-scan (`rivens.json`),
     /// if any — see [`wf_relic::owned_rivens`].
     pub(crate) owned_rivens: OwnedRivens,
-    pub(crate) active_tiers: HashSet<String>,
+    pub(crate) fissures: Vec<Fissure>,
     /// Vaulted status + ducat value per Prime Part, resolved once against the
     /// item catalogue for the Mastery tab's tree — see
     /// [`wf_relic::part_market_info`].
@@ -597,15 +625,14 @@ pub(crate) async fn load_data(
     );
 
     progress.start(st::FISSURES);
-    let active_tiers = match wf_data::worldstate::fetch(&client).await {
+    let fissures = match wf_data::worldstate::fetch(&client).await {
         Ok(ws) => {
-            let tiers = ws.active_fissure_tiers();
-            progress.done(st::FISSURES, format!("{} relic tiers active", tiers.len()));
-            tiers
+            progress.done(st::FISSURES, format!("{} relic tiers active", ws.active_fissure_tiers().len()));
+            ws.fissures
         }
         Err(e) => {
             progress.warn(st::FISSURES, format!("{e:#} — no fissures flagged as active"));
-            HashSet::default()
+            Vec::new()
         }
     };
 
@@ -662,7 +689,7 @@ pub(crate) async fn load_data(
         owned,
         owned_parts,
         owned_rivens,
-        active_tiers,
+        fissures,
         part_market,
         item_index,
         riven_slug_by_weapon,

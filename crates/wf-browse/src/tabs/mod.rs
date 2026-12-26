@@ -7,6 +7,7 @@ pub(crate) mod ducats;
 pub(crate) mod farm;
 pub(crate) mod home;
 pub(crate) mod mastery;
+pub(crate) mod now;
 pub(crate) mod owned;
 pub(crate) mod placement;
 pub(crate) mod relic_plan;

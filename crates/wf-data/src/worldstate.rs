@@ -41,6 +41,11 @@ impl Fissure {
         format_eta(&self.expiry)
     }
 
+    /// Whole minutes until expiry, 0 once it has passed or if it's unknown.
+    pub fn minutes_left(&self) -> i64 {
+        parse_ts(&self.expiry).map_or(0, |expiry| (expiry - OffsetDateTime::now_utc()).whole_minutes().max(0))
+    }
+
     /// Whether the fissure has not yet expired.
     pub fn active(&self) -> bool {
         !is_expired(&self.expiry)

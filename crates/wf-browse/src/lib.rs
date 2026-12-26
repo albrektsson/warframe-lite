@@ -1,4 +1,5 @@
-//! `wf-browse` — a small graphical browser for warframe-lite: which primes
+//! `wf-browse` — warframe-lite's window. It opens on the Now tab, which says
+//! what to run, finish and sell; the other tabs have everything: which primes
 //! you've mastered, which Owned relics can still get you there, which are
 //! worth selling instead of cracking, and which owned relic's crack has the
 //! best odds of a valuable already-mastered part to sell.
@@ -44,10 +45,11 @@ use eframe::egui;
 use lazy::{Lazy, LazyMap};
 use progress::{Progress, StepLog, StepState};
 use tabs::{
-    ducats::*, farm::*, home::*, mastery::*, owned::*, relic_plan::*, relic_value::*, rivens::*, sell::*,
+    ducats::*, farm::*, home::*, mastery::*, now::*, owned::*, relic_plan::*, relic_value::*, rivens::*, sell::*,
 };
 use theme::*;
 use wf_data::config::Config;
+use wf_data::worldstate::Fissure;
 use wf_relic::{
     DecodedRiven, DucatPick, EquipmentCategory, EvRefinement, FarmPick, ItemIndex, MasteryEntry,
     MasterySet, OwnedInventory, OwnedParts, OwnedRivens, PartMarketInfo, PartQuantities, PrimePart, PrimePlan, RelicIndex,
@@ -204,14 +206,14 @@ type LazyPrices = LazyMap<u32>;
 /// Rivens tab reads them.
 type LazyVerdicts = LazyMap<RivenTypeVerdict>;
 
-/// The browser's tabs: Home, Mastery, Relics & Plan, Relics EV, Buy or Farm,
-/// Sell, Farm, Ducats, and Owned. Home (not Mastery) is selected on open
-/// (#72) — see `BrowseApp::new`. Settings used to be its own tab too, but
+/// The browser's tabs. Now, which answers what to run, build and sell without
+/// a click, is selected on open — see `BrowseApp::new`. Settings used to be its own tab too, but
 /// folded into Home (#77) — this app doesn't have enough options to earn a
 /// dedicated destination. Reachable through [`Group`]'s two-tier nav rather
 /// than a single flat row (#77) — see `impl eframe::App for BrowseApp`.
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Now,
     Home,
     Mastery,
     Relics,
@@ -234,6 +236,7 @@ impl Tab {
     /// part-level.
     fn label(&self) -> &'static str {
         match self {
+            Tab::Now => "Now",
             Tab::Home => "Home",
             Tab::Mastery => "Mastery",
             Tab::Relics => "Relic Plan",
@@ -247,11 +250,13 @@ impl Tab {
         }
     }
 
-    /// Whether what the tab lists depends on what the player has mastered.
+    /// Whether the tab lists unmastered Primes, and so needs a warning while
+    /// mastery is unknown.
     fn uses_mastery(&self) -> bool {
         match self {
             Tab::Mastery | Tab::Relics | Tab::BuyOrFarm | Tab::Sell | Tab::Farm | Tab::Ducats => true,
-            Tab::Home | Tab::RelicsEv | Tab::Rivens | Tab::Owned => false,
+            // Now says itself what it does without.
+            Tab::Now | Tab::Home | Tab::RelicsEv | Tab::Rivens | Tab::Owned => false,
         }
     }
 }
@@ -271,6 +276,7 @@ impl Tab {
 /// economy → prime-part economy).
 #[derive(Clone, Copy, PartialEq)]
 enum Group {
+    Now,
     Home,
     Progress,
     Relics,
@@ -281,6 +287,7 @@ enum Group {
 impl Group {
     fn label(&self) -> &'static str {
         match self {
+            Group::Now => "Now",
             Group::Home => "Home",
             Group::Progress => "Progress",
             Group::Relics => "Relics",
@@ -291,6 +298,7 @@ impl Group {
 
     fn of(tab: Tab) -> Self {
         match tab {
+            Tab::Now => Group::Now,
             Tab::Home => Group::Home,
             Tab::Mastery | Tab::Relics | Tab::BuyOrFarm => Group::Progress,
             Tab::Owned | Tab::Sell | Tab::Farm | Tab::RelicsEv => Group::Relics,
@@ -304,12 +312,13 @@ impl Group {
             Group::Progress => &[Tab::Mastery, Tab::Relics, Tab::BuyOrFarm],
             Group::Relics => &[Tab::Owned, Tab::Sell, Tab::Farm, Tab::RelicsEv],
             // Single tab, no children — same shape as `Group::Ducats`.
-            Group::Home | Group::Rivens | Group::Ducats => &[],
+            Group::Now | Group::Home | Group::Rivens | Group::Ducats => &[],
         }
     }
 
     fn default_tab(&self) -> Tab {
         match self {
+            Group::Now => Tab::Now,
             Group::Home => Tab::Home,
             Group::Progress => Tab::Mastery,
             // Opens on the inventory itself, not an action on it.
@@ -320,14 +329,15 @@ impl Group {
     }
 }
 
-const GROUPS: [Group; 5] =
-    [Group::Home, Group::Progress, Group::Relics, Group::Rivens, Group::Ducats];
+const GROUPS: [Group; 6] =
+    [Group::Now, Group::Home, Group::Progress, Group::Relics, Group::Rivens, Group::Ducats];
 
 struct BrowseApp {
     tab: Tab,
     /// The Home tab's own sub-nav (see [`HomeSubTab`]).
     home_sub_tab: HomeSubTab,
     // Each tab's own controls.
+    now: NowView,
     mastery: MasteryView,
     relic_plan: PlanView,
     relic_value: ValueView,
@@ -476,8 +486,9 @@ impl BrowseApp {
         let account_id = config.account_id.clone().unwrap_or_default();
         let config_mtime = config_modified(&config_path);
         Self {
-            tab: Tab::Home,
+            tab: Tab::Now,
             home_sub_tab: HomeSubTab::Overview,
+            now: NowView::default(),
             mastery: MasteryView::default(),
             relic_plan: PlanView::default(),
             relic_value: ValueView::default(),
@@ -570,6 +581,7 @@ impl BrowseApp {
             }
         }
         match self.tab {
+            Tab::Now => self.now_tab(ui),
             Tab::Home => self.home_tab(ui),
             Tab::Mastery => self.mastery_tab(ui),
             Tab::Relics => self.relics_tab(ui),
@@ -713,13 +725,20 @@ mod tests {
             stats: Vec::new(),
         };
         let item_index = ItemIndex::new(Vec::new());
+        let fissure = Fissure {
+            node: "Hepit (Void)".to_string(),
+            mission_type: "Capture".to_string(),
+            tier: "Axi".to_string(),
+            expiry: "2999-01-01T00:00:00Z".to_string(),
+            ..Default::default()
+        };
         let live = Live::compute(
             Some(&wf_data::cache::Stamped { fetched_at: wf_data::cache::now_unix(), value: owned }),
             &OwnedParts::new(parts, true),
             &vec![riven],
             &StaticData { index: &index, mastery: &mastery.set, quantities: &quantities, item_index: &item_index },
             &Prices::default(),
-            HashSet::new(),
+            vec![fissure],
         );
         Loaded {
             mastery_rows: wf_relic::mastery_browser(&index, &mastery.set),
@@ -728,6 +747,8 @@ mod tests {
             quantities: Arc::new(quantities),
             part_market: Arc::new(HashMap::new()),
             index: Arc::new(index),
+            item_slugs: Arc::new(item_slugs(&item_index)),
+            last_prices: Arc::new(HashMap::new()),
             item_index: Arc::new(item_index),
             riven_slug_by_weapon: Arc::new(HashMap::new()),
         }
@@ -800,6 +821,7 @@ mod tests {
         // Owned Relics reads the inventory on disk, so only that it draws is
         // checked; everything else shows the data above.
         for (tab, expected) in [
+            (Tab::Now, "Run Axi A1 Intact"),
             (Tab::Home, "Scan Memory"),
             (Tab::Mastery, "1 / 2 mastered"),
             (Tab::Relics, "Volt Prime"),
@@ -814,6 +836,17 @@ mod tests {
             let text = drawn(&mut app, tab);
             assert!(text.contains(expected), "{}: no {expected:?} in\n{text}", tab.label());
             assert!(!text.contains("mastery is unknown"), "{}", tab.label());
+        }
+    }
+
+    #[test]
+    fn the_now_tab_draws_a_search_answer_and_a_squad_invite() {
+        let rt = idle_runtime();
+        let mut app = app(&rt, known_mastery());
+        app.now = NowView::for_test("volt", wf_relic::Squad::RadiantShare);
+        let text = drawn(&mut app, Tab::Now);
+        for expected in ["Volt Prime Systems", "Run Axi A1 Radiant", "refine one first", "Copy squad invite"] {
+            assert!(text.contains(expected), "no {expected:?} in\n{text}");
         }
     }
 
