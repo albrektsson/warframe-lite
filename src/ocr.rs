@@ -1156,3 +1156,47 @@ fn capture_rewards(
     let (left, right) = outer.split_at(MIDDLE.start);
     Ok(wf_relic::select_rewards(&[left, &middle, right].concat(), index))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every card the picker fixture shows, with its badge read as it is and
+    /// again after `change`.
+    fn badges(change: impl Fn(u8) -> u8) -> Vec<(ObsKind, ObsKind)> {
+        let Ok(ocr) = wf_ocr::Ocr::new() else { return Vec::new() };
+        let image = image::open("tests/fixtures/ocr/relic-picker-3440x1440.png").unwrap().to_rgba8();
+        let mut changed = image.clone();
+        changed.pixels_mut().for_each(|p| (0..3).for_each(|i| p.0[i] = change(p.0[i])));
+        let regions = relic_grid_regions(RelicGrid::Picker);
+        let cfg = wf_ocr::gridscan::GridConfig::<()> {
+            pre: grid_pre(),
+            max_name_coverage: MAX_NAME_COVERAGE,
+            min_name_hspan: MIN_NAME_HSPAN,
+            name_line_height: Some(RELIC_NAME_LINE_HEIGHT),
+            badge_marker: Some('x'),
+            badge_cap: RELIC_COUNT_CAP,
+            resolve: &|_| None,
+            ownership_signal: None,
+        };
+        let slots = |w, h, phase| regions.slots(w, h, phase).into_iter().map(Into::into).collect::<Vec<_>>();
+        let phase = wf_ocr::gridscan::best_phase(&image, slots, &cfg);
+        let read = |image: &_, badge: &_| wf_ocr::gridscan::read_badge(image, badge, &ocr, &cfg);
+        slots(image.width(), image.height(), phase)
+            .into_iter()
+            .filter_map(|slot| slot.badge)
+            .map(|badge| (read(&image, &badge), read(&changed, &badge)))
+            .collect()
+    }
+
+    #[test]
+    fn a_badge_in_worse_light_is_read_right_or_not_at_all() {
+        for (gain, lift) in [(0.6, 0.0), (0.7, 0.0), (0.8, 0.0), (0.8, 25.0), (1.2, 0.0)] {
+            for (normal, worse) in badges(|c| (f32::from(c) * gain + lift).min(255.0) as u8) {
+                if matches!(normal, ObsKind::Count(n) if n > 1) {
+                    assert!(worse == normal || worse == ObsKind::Abstain, "{normal:?} read as {worse:?} at {gain}");
+                }
+            }
+        }
+    }
+}

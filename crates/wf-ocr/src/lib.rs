@@ -223,6 +223,34 @@ fn text_fraction(img: &GrayImage) -> f32 {
     dark as f32 / total as f32
 }
 
+/// Width and height of every connected patch of text in a preprocessed image.
+fn glyph_sizes(img: &GrayImage) -> Vec<(u32, u32)> {
+    let (w, h) = img.dimensions();
+    let mut left: Vec<bool> = img.pixels().map(|p| p.0[0] == 0).collect();
+    let mut take = |x: u32, y: u32| std::mem::take(&mut left[(y * w + x) as usize]);
+    let mut sizes = Vec::new();
+    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+        if !take(x, y) {
+            continue;
+        }
+        let (mut xs, mut ys) = ((x, x), (y, y));
+        let mut edge = vec![(x, y)];
+        while let Some((x, y)) = edge.pop() {
+            xs = (xs.0.min(x), xs.1.max(x));
+            ys = (ys.0.min(y), ys.1.max(y));
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    if take(nx, ny) {
+                        edge.push((nx, ny));
+                    }
+                }
+            }
+        }
+        sizes.push((xs.1 - xs.0 + 1, ys.1 - ys.0 + 1));
+    }
+    sizes
+}
+
 /// Binarise `img` for OCR: upscale, convert to luminance, and threshold so the
 /// text ends up dark on a light background (what Tesseract expects).
 pub fn preprocess(img: &RgbaImage, pre: Preprocess) -> GrayImage {

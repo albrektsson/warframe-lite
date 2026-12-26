@@ -291,10 +291,30 @@ fn read_slot_badge<T>(
     }
 }
 
+/// A dimmed badge is still lighter than this, though too dark to read.
+const DIM_TEXT: u8 = 70;
+
+/// How high a badge's digits are, as a fraction of its crop. Its marker, an
+/// `x`, is lower.
+const DIGIT_HEIGHT: std::ops::RangeInclusive<f32> = 0.37..=0.52;
+
+/// How many digits can be made out in a badge, going by shape alone.
+fn digits_in(crop: &RgbaImage, threshold: u8) -> usize {
+    let ink = crate::preprocess(crop, crate::Preprocess { scale: 1, threshold, light_text: true });
+    crate::glyph_sizes(&ink)
+        .into_iter()
+        .filter(|(w, h)| DIGIT_HEIGHT.contains(&(*h as f32 / crop.height() as f32)) && w < h)
+        .count()
+}
+
 /// Read one card's count badge: a blank crop means the player owns exactly
 /// one (both known screens' convention for "no badge shown"); otherwise a
 /// strict parse, abstaining on anything unreadable rather than guessing (see
 /// [`crate::parse_badge`]).
+///
+/// The text reader can drop a digit, and does so again on every frame of the
+/// same view, so agreement between frames doesn't catch it. With a
+/// `badge_marker`, a number must have as many digits as the badge shows.
 pub fn read_badge<T>(
     image: &RgbaImage,
     badge: &Rect,
@@ -303,7 +323,8 @@ pub fn read_badge<T>(
 ) -> ObsKind {
     let crop = crop_rect(image, badge);
     if crate::is_blank(&crop, cfg.pre) {
-        return ObsKind::Count(1);
+        let dimmed = cfg.badge_marker.is_some() && digits_in(&crop, DIM_TEXT) > 0;
+        return if dimmed { ObsKind::Abstain } else { ObsKind::Count(1) };
     }
     let text = match cfg.badge_marker {
         Some(marker) => {
@@ -313,6 +334,7 @@ pub fn read_badge<T>(
             ocr.recognize_only(&crop, pre, crate::PageMode::Line, &format!("{marker}0123456789"))
                 .ok()
                 .filter(|text| text.starts_with(marker))
+                .filter(|text| text.len() - marker.len_utf8() == digits_in(&crop, pre.threshold))
         }
         None => ocr.recognize(&crop, cfg.pre, crate::PageMode::Line).ok(),
     };
@@ -526,6 +548,26 @@ mod tests {
         };
         let kind = read_badge(&img, &Rect { x: 0, y: 0, w: 40, h: 20 }, &ocr, &cfg);
         assert_eq!(kind, ObsKind::Count(1));
+    }
+
+    #[test]
+    fn a_badge_too_dark_to_read_is_unknown_not_one() {
+        let mut img = solid(120, 48, [10, 10, 10]);
+        for (x, y) in (14..35).flat_map(|y| (55..62).map(move |x| (x, y))) {
+            img.put_pixel(x, y, image::Rgba([100, 100, 100, 255]));
+        }
+        let cfg: GridConfig<'_, ()> = GridConfig {
+            pre: default_grid_preprocess(),
+            max_name_coverage: 0.30,
+            min_name_hspan: 0.35,
+            name_line_height: None,
+            badge_marker: Some('x'),
+            badge_cap: 99,
+            resolve: &|_| None,
+            ownership_signal: None,
+        };
+        let kind = read_badge(&img, &Rect { x: 0, y: 0, w: 120, h: 48 }, &crate::Ocr::empty_for_test(), &cfg);
+        assert_eq!(kind, ObsKind::Abstain);
     }
 
     /// Testing Decisions (issue #37): badge-parsing/blank-means-1 behavior is
