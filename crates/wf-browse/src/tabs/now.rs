@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 
+use wf_relic::run_pick::SquadReason;
 use wf_relic::{Goal, OwnedRelics, RunPick, RunWish, Squad};
 
 use crate::*;
@@ -480,7 +481,7 @@ impl NowView {
         let mut picks = now.picks(self.tier, self.goal, self.squad);
         let is_needed = |p: &RunPick| p.needed_chance > 0.0;
         let nothing_needed =
-            self.goal == Goal::Mastery && !picks.iter().any(|p| is_needed(p) && !p.save_for_squad);
+            self.goal == Goal::Mastery && !picks.iter().any(|p| is_needed(p) && !p.save_for_squad());
         let goal = if nothing_needed { Goal::Platinum } else { self.goal };
         if nothing_needed {
             picks = now.picks(self.tier, goal, self.squad);
@@ -500,7 +501,7 @@ impl NowView {
             wanted.rewards.extend(now.relic(&pick.display).map(|r| now.l.reward_targets(r)).unwrap_or_default());
         }
 
-        let best = picks.first().filter(|p| !p.save_for_squad).cloned();
+        let best = picks.first().filter(|p| !p.save_for_squad()).cloned();
         let tier = self.tier.or(best.as_ref().map(|p| wf_relic::tier_of(&p.display)));
         NowRows {
             fissure: tier.map(|tier| match now.fissure(tier) {
@@ -591,12 +592,11 @@ fn compare_ui(ui: &mut egui::Ui, picks: &[RunPick]) {
                 ui.label(pick.count.map_or("seen".to_string(), |n| n.to_string()));
                 ui.label(percent(pick.needed_chance));
                 ui.label(average(pick.plat));
-                ui.weak(if pick.save_for_squad {
-                    "save for a squad"
-                } else if pick.refine_first {
-                    "refine first"
-                } else {
-                    ""
+                ui.weak(match pick.squad_reason {
+                    Some(SquadReason::ValuableRare(plat)) => format!("save for squad · {plat}p rare"),
+                    Some(SquadReason::NeededRare) => "save for squad · needed rare".into(),
+                    None if pick.refine_first => "refine first".into(),
+                    None => String::new(),
                 });
                 ui.end_row();
             }

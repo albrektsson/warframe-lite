@@ -19,6 +19,21 @@ The relic OCR features cover:
 - The `ocr`, `ocr-file`, `relic-file`, `relic-scan`, `relic-grid-file`, and
   `inventory-grid-file` CLI commands.
 
+## Reading the picker badges
+
+| Example | Meaning |
+|---|---|
+| **BEST** · 13% needed | Your relic has a 13% chance of dropping a part you still need. |
+| **BEST** · 11% pinned | The chance counts only needed parts for pinned Primes. |
+| **BEST** · 7.8p avg | Average reward value decided the pick. |
+| **SQUAD** · Need rare | You need the rare drop and this copy is Radiant or among your last three. |
+| **SQUAD** · Rare 95p | The rare drop is listed for 95 platinum. The squad threshold is 40p. |
+| **RAD** · Spare 4.2p | The cheapest eligible spare Radiant averages 4.2 platinum in rewards. |
+| **BEST+RAD** · 4.2p avg | The same relic is both the best pick and the cheapest spare Radiant. |
+
+A separate blue price is the Intact relic's listing. Reward averages use
+the chances at the refinement shown on the card.
+
 ## Building
 
 ```

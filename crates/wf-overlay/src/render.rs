@@ -178,10 +178,12 @@ const VAULTED: Color = Color::rgb(235, 165, 70);
 const WISHLIST: Color = Color::rgb(230, 200, 90);
 
 /// Which relic to pick, and which not to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelicMark {
-    Best,
-    SaveForSquad,
+    Best(String),
+    SaveForSquad(String),
+    SpareRad(String),
+    BestAndSpare(String),
 }
 
 /// What to write on one relic card.
@@ -191,34 +193,45 @@ pub struct RelicLabel {
     pub right: i32,
     pub top: i32,
     pub mark: Option<RelicMark>,
-    /// The Radiant relic to use up in a group that only runs those.
-    pub spare_rad: bool,
     pub vaulted: bool,
     pub plat: Option<u32>,
+}
+
+/// Leave the count badge at the opposite corner clear. A recommendation
+/// and its reason can both appear above the vault and listing price.
+pub fn relic_label_size(scale: f32) -> (i32, i32) {
+    ((125.0 * scale).ceil() as i32, 4 * (28.0 * scale).round() as i32)
 }
 
 /// Draw `labels` in their cards' top-right corners, on a transparent
 /// `width`×`height` canvas. `scale` is 1.0 for a 1440 pixels high game.
 pub fn render_relic_labels(labels: &[RelicLabel], (width, height): (u32, u32), scale: f32, font: &Font) -> Canvas {
     let px = 22.0 * scale;
-    let (pad, line_h) = ((7.0 * scale).round() as i32, (28.0 * scale).round() as i32);
+    let (max_width, height_limit) = relic_label_size(scale);
+    let (pad, line_h) = ((7.0 * scale).round() as i32, height_limit / 4);
+    let available = (max_width - 2 * pad - 1).max(1) as f32;
     let mut canvas = Canvas::new(width, height);
     for label in labels {
+        let mark = label.mark.as_ref().map(|mark| match mark {
+            RelicMark::Best(reason) => ("BEST", reason, BG, MASTERED),
+            RelicMark::SaveForSquad(reason) => ("SQUAD", reason, TEXT, BG),
+            RelicMark::SpareRad(reason) => ("RAD", reason, BG, WISHLIST),
+            RelicMark::BestAndSpare(reason) => ("BEST+RAD", reason, BG, MASTERED),
+        });
+        let price = label.plat.map(|plat| format!("{plat}p"));
         let lines = [
-            label.mark.map(|mark| match mark {
-                RelicMark::Best => ("BEST".to_string(), BG, MASTERED),
-                RelicMark::SaveForSquad => ("SQUAD".to_string(), TEXT, BG),
-            }),
-            label.spare_rad.then(|| ("RAD".to_string(), BG, WISHLIST)),
-            label.vaulted.then(|| ("VLT".to_string(), VAULTED, BG)),
-            label.plat.map(|plat| (format!("{plat}p"), PLAT, BG)),
+            mark.map(|(title, _, fg, bg)| (title, fg, bg, px)),
+            mark.map(|(_, reason, _, _)| (reason.as_str(), TEXT, BG, 18.0 * scale)),
+            label.vaulted.then_some(("VLT", VAULTED, BG, px)),
+            price.as_deref().map(|price| (price, PLAT, BG, px)),
         ];
         let mut y = label.top;
-        for (text, color, background) in lines.into_iter().flatten() {
-            let text_w = Canvas::text_width(font, &text, px).ceil() as i32;
+        for (text, color, background, px) in lines.into_iter().flatten() {
+            let px = px.min(px * available / Canvas::text_width(font, text, px));
+            let text_w = Canvas::text_width(font, text, px).ceil() as i32;
             let x = label.right - text_w - 2 * pad;
             canvas.fill_round_rect(x, y, (text_w + 2 * pad) as u32, line_h as u32, pad as u32 / 2, background);
-            canvas.draw_text(font, &text, (x + pad) as f32, y as f32 + line_h as f32 * 0.75, px, color);
+            canvas.draw_text(font, text, (x + pad) as f32, y as f32 + line_h as f32 * 0.75, px, color);
             y += line_h;
         }
     }

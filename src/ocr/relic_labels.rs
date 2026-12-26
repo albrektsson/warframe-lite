@@ -9,6 +9,7 @@ use wf_ocr::gridscan::Card;
 use wf_overlay::layer::{Cover, CoverSurface};
 use wf_overlay::render::Font;
 use wf_overlay::{RelicLabel, RelicMark};
+use wf_relic::run_pick::{BestReason, SquadReason};
 use wf_relic::{
     ItemIndex, PartQuantities, PicksInView, PriceCache, PriceOpts, PrimePart, Refinement, RelicContext,
     RelicIndex,
@@ -208,11 +209,24 @@ fn has_own_price(card: &RelicCard) -> bool {
 }
 
 fn mark(key: &RelicKey, picks: &PicksInView) -> Option<RelicMark> {
-    if picks.best.as_ref() == Some(key) {
-        Some(RelicMark::Best)
-    } else {
-        picks.save_for_squad.contains(key).then_some(RelicMark::SaveForSquad)
+    let spare = picks.spare_rad.as_ref().filter(|(card, _)| card == key);
+    if let Some((_, reason)) = picks.best.as_ref().filter(|(card, _)| card == key) {
+        let text = match reason {
+            BestReason::Mastery { chance, pinned } => {
+                let goal = if *pinned { "pinned" } else { "needed" };
+                format!("{:.0}% {goal}", chance * 100.0)
+            }
+            BestReason::AveragePlat(plat) => format!("{plat:.1}p avg"),
+        };
+        return Some(if spare.is_some() { RelicMark::BestAndSpare(text) } else { RelicMark::Best(text) });
     }
+    if let Some((_, plat)) = spare {
+        return Some(RelicMark::SpareRad(format!("Spare {plat:.1}p")));
+    }
+    picks.save_for_squad.get(key).map(|reason| RelicMark::SaveForSquad(match reason {
+        SquadReason::ValuableRare(plat) => format!("Rare {plat}p"),
+        SquadReason::NeededRare => "Need rare".into(),
+    }))
 }
 
 /// The label for `card`; `None` if there is nothing to say about it, or if its
@@ -233,18 +247,17 @@ fn label(
         right: from_centre(name.x, name.w, CORNER.0),
         top: from_centre(name.y, name.h, CORNER.1),
         mark: mark(&card.key, picks),
-        spare_rad: picks.spare_rad.as_ref() == Some(&card.key),
         vaulted: vaulted(slug),
         plat: has_own_price(card).then(|| plat(slug)).flatten(),
     };
     let list_top = wf_relic::RelicGridRegions::default_calibration().list_top as f32 * scale;
-    ((label.mark.is_some() || label.spare_rad || label.vaulted || label.plat.is_some()) && label.top as f32 >= list_top).then_some(label)
+    ((label.mark.is_some() || label.vaulted || label.plat.is_some()) && label.top as f32 >= list_top).then_some(label)
 }
 
 /// Draw `labels`, given in window coordinates, on a canvas just covering them.
 fn cover(labels: &[RelicLabel], window: (i32, i32), scale: f32, font: &Font) -> Cover {
     // Room for a label's text to the left of its corner, and every line below.
-    let (w, h) = ((150.0 * scale) as i32, (90.0 * scale) as i32);
+    let (w, h) = wf_overlay::render::relic_label_size(scale);
     let edges = |f: fn(&RelicLabel) -> i32| {
         let of = labels.iter().map(f);
         (of.clone().min().unwrap_or(0), of.max().unwrap_or(0))
@@ -274,7 +287,7 @@ mod tests {
         let at = |name| label(&card(Refinement::Intact, name), "neo_n11_relic", &PicksInView::default(), |_| true, |_| Some(12)).unwrap();
         // Name centred on (1000, 700): the card's corner is up and to the right.
         let full = at(Rect { x: 875, y: 658, w: 250, h: 84 });
-        assert_eq!(full, RelicLabel { right: 1106, top: 503, mark: None, spare_rad: false, vaulted: true, plat: Some(12) });
+        assert_eq!(full, RelicLabel { right: 1106, top: 503, mark: None, vaulted: true, plat: Some(12) });
         let half = at(Rect { x: 437, y: 329, w: 126, h: 42 });
         assert_eq!((half.right, half.top), (553, 252));
     }
@@ -294,13 +307,30 @@ mod tests {
     fn a_relic_can_be_both_best_and_the_spare_rad() {
         let radiant = card(Refinement::Radiant, Rect { x: 875, y: 658, w: 250, h: 84 });
         let marks = |best: bool, spare: bool| {
-            let key = |marked: bool| marked.then(|| radiant.key.clone());
-            let picks = PicksInView { best: key(best), spare_rad: key(spare), ..Default::default() };
-            label(&radiant, "", &picks, |_| false, |_| None).map(|l| (l.mark, l.spare_rad))
+            let picks = PicksInView {
+                best: best.then(|| (radiant.key.clone(), BestReason::AveragePlat(4.25))),
+                spare_rad: spare.then(|| (radiant.key.clone(), 4.25)),
+                ..Default::default()
+            };
+            label(&radiant, "", &picks, |_| false, |_| None).and_then(|l| l.mark)
         };
-        assert_eq!(marks(true, true), Some((Some(RelicMark::Best), true)));
-        assert_eq!(marks(false, true), Some((None, true)));
-        assert_eq!(marks(true, false), Some((Some(RelicMark::Best), false)));
+        assert_eq!(marks(true, true), Some(RelicMark::BestAndSpare("4.2p avg".into())));
+        assert_eq!(marks(false, true), Some(RelicMark::SpareRad("Spare 4.2p".into())));
+        assert_eq!(marks(true, false), Some(RelicMark::Best("4.2p avg".into())));
+    }
+
+    #[test]
+    fn badges_distinguish_pinned_parts_and_valuable_rares() {
+        let key = ("Neo R1".into(), Refinement::Intact);
+        for (pinned, text) in [(true, "11% pinned"), (false, "11% needed")] {
+            let reason = BestReason::Mastery { chance: 0.11001, pinned };
+            let picks = PicksInView { best: Some((key.clone(), reason)), ..Default::default() };
+            assert_eq!(mark(&key, &picks), Some(RelicMark::Best(text.into())));
+        }
+        for (reason, text) in [(SquadReason::NeededRare, "Need rare"), (SquadReason::ValuableRare(95), "Rare 95p")] {
+            let picks = PicksInView { save_for_squad: [(key.clone(), reason)].into(), ..Default::default() };
+            assert_eq!(mark(&key, &picks), Some(RelicMark::SaveForSquad(text.into())));
+        }
     }
 
     #[test]
@@ -313,10 +343,10 @@ mod tests {
     #[test]
     fn a_cover_spans_its_labels_and_nothing_more() {
         let Ok(font) = wf_overlay::load_font() else { return };
-        let at = |right, top| RelicLabel { right, top, mark: None, spare_rad: false, vaulted: true, plat: Some(12) };
+        let at = |right, top| RelicLabel { right, top, mark: None, vaulted: true, plat: Some(12) };
         let cover = cover(&[at(300, 270), at(2000, 1080)], (1920, 40), 1.0, &font);
-        assert_eq!((cover.x, cover.y), (1920 + 150, 40 + 270));
-        assert_eq!((cover.canvas.width, cover.canvas.height), (1850, 900));
+        assert_eq!((cover.x, cover.y), (1920 + 175, 40 + 270));
+        assert_eq!((cover.canvas.width, cover.canvas.height), (1825, 922));
         assert!(cover.canvas.buf.iter().any(|b| *b != 0));
     }
 }

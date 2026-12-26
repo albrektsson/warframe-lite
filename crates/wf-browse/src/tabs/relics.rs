@@ -258,13 +258,13 @@ impl RelicsView {
                     .into_iter()
                     .flatten()
                     .max_by(|a, b| {
-                        let to_run = |p: &RunPick| !p.save_for_squad;
+                        let to_run = |p: &RunPick| !p.save_for_squad();
                         to_run(a).cmp(&to_run(b)).then(a.needed_chance.total_cmp(&b.needed_chance))
                     });
                 let squad = squad.remove(&relic.display).and_then(|picks| picks.into_iter().next());
                 let drops_needed = squad.as_ref().is_some_and(|pick| !pick.needed.is_empty());
                 let run_alone =
-                    alone.as_ref().is_some_and(|p| !p.save_for_squad && p.needed_chance >= WORTH_A_RANDOM_RUN);
+                    alone.as_ref().is_some_and(|p| !p.save_for_squad() && p.needed_chance >= WORTH_A_RANDOM_RUN);
                 let verdict = if !l.mastery.set.is_known() {
                     Verdict::MasteryUnknown
                 } else {

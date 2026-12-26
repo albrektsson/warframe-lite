@@ -73,7 +73,25 @@ pub struct RunPick {
     /// reward's price is still unknown.
     pub plat: Option<f32>,
     /// Better kept for a Radiant share than run among strangers.
-    pub save_for_squad: bool,
+    pub squad_reason: Option<SquadReason>,
+}
+
+impl RunPick {
+    pub fn save_for_squad(&self) -> bool {
+        self.squad_reason.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SquadReason {
+    ValuableRare(u32),
+    NeededRare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BestReason {
+    Mastery { chance: f32, pinned: bool },
+    AveragePlat(f32),
 }
 
 /// Every owned relic that fits `wish`, best first, with those to save for a
@@ -90,7 +108,7 @@ pub fn run_picks(
 ) -> Vec<RunPick> {
     if wish.goal == Goal::Mastery && !wish.pinned.is_empty() {
         let picks = ranked(owned, prices, ctx, wish, true);
-        if picks.iter().any(|p| !p.save_for_squad && p.needed_chance >= MIN_PINNED_CHANCE) {
+        if picks.iter().any(|p| !p.save_for_squad() && p.needed_chance >= MIN_PINNED_CHANCE) {
             return picks;
         }
     }
@@ -102,16 +120,18 @@ pub fn pinned_primes(wishlist: &crate::Wishlist) -> HashSet<String> {
     wishlist.iter().map(|key| prime_part(key).prime).collect()
 }
 
+type RelicKey = (String, Refinement);
+
 /// What to do with the relics the game offers to pick from.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PicksInView {
     /// The one to run among strangers, if any is worth more than another.
-    pub best: Option<(String, Refinement)>,
+    pub best: Option<(RelicKey, BestReason)>,
     /// The Radiant one to use up when everyone brings a different one: the least
     /// valuable of those with nothing needed and no valuable rare drop.
-    pub spare_rad: Option<(String, Refinement)>,
+    pub spare_rad: Option<(RelicKey, f32)>,
     /// Better kept for a Radiant share.
-    pub save_for_squad: HashSet<(String, Refinement)>,
+    pub save_for_squad: HashMap<RelicKey, SquadReason>,
 }
 
 /// Judge the relics `in_view` against each other: for mastery, or if none
@@ -141,18 +161,24 @@ pub fn picks_in_view(
     let for_plat = ranked(Goal::Platinum);
     let best = for_mastery
         .iter()
-        .find(|p| !p.save_for_squad && p.needed_chance >= WORTH_A_RANDOM_RUN)
-        .or_else(|| for_plat.iter().find(|p| !p.save_for_squad && p.plat.is_some_and(|plat| plat > 0.0)))
-        .map(key);
+        .find(|p| !p.save_for_squad() && p.needed_chance >= WORTH_A_RANDOM_RUN)
+        .map(|p| (key(p), BestReason::Mastery { chance: p.needed_chance, pinned: p.for_pinned }))
+        .or_else(|| {
+            for_plat.iter().filter(|p| !p.save_for_squad()).find_map(|p| {
+                p.plat.filter(|plat| *plat > 0.0).map(|plat| (key(p), BestReason::AveragePlat(plat)))
+            })
+        });
     let is_spare_rad = |p: &&RunPick| {
         ctx.mastery.is_known()
             && p.refinement == Refinement::Radiant
-            && !p.save_for_squad
+            && !p.save_for_squad()
             && p.needed.is_empty()
-            && p.plat.is_some()
     };
-    let spare_rad = for_plat.iter().filter(is_spare_rad).min_by(|a, b| cmp_plat(a.plat, b.plat)).map(key);
-    PicksInView { best, spare_rad, save_for_squad: for_mastery.iter().filter(|p| p.save_for_squad).map(key).collect() }
+    let spare_rad = for_plat.iter().filter(is_spare_rad)
+        .filter_map(|p| Some((key(p), p.plat?)))
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    let save_for_squad = for_mastery.iter().filter_map(|p| Some((key(p), p.squad_reason?))).collect();
+    PicksInView { best, spare_rad, save_for_squad }
 }
 
 fn ranked(
@@ -189,8 +215,10 @@ fn ranked(
                 for_pinned,
                 needed_chance: chance_of_any(relic, &needed, refinement, rolls),
                 plat: best_of(relic, prices, refinement, rolls),
-                save_for_squad: wish.squad == Squad::Random
-                    && is_worth_saving(relic, prices, &all_needed, refinement, copies),
+                squad_reason: match wish.squad {
+                    Squad::Random => squad_reason(relic, prices, &all_needed, refinement, copies),
+                    Squad::RadiantShare => None,
+                },
             });
         }
     }
@@ -203,8 +231,8 @@ fn ranked(
             Squad::RadiantShare => Ordering::Equal,
         };
         let by_plat = cmp_plat(b.plat, a.plat);
-        a.save_for_squad
-            .cmp(&b.save_for_squad)
+        a.save_for_squad()
+            .cmp(&b.save_for_squad())
             .then(match wish.goal {
                 Goal::Mastery => by_copies.then(by_chance).then(by_plat),
                 Goal::Platinum => by_plat.then(by_chance),
@@ -261,8 +289,12 @@ pub fn is_rare_drop(relic: &RelicInfo, part: &PrimePart) -> bool {
 
 /// Whether `relic`'s rare drop is known to be worth waiting for a squad.
 pub fn has_valuable_rare(relic: &RelicInfo, prices: &HashMap<String, Option<u32>>) -> bool {
-    let valuable = |r: &RelicReward| price_of(r, prices).is_some_and(|price| price >= SAVE_FOR_SQUAD_PLAT);
-    relic.rewards.iter().any(|r| is_rare(r) && valuable(r))
+    valuable_rare(relic, prices).is_some()
+}
+
+fn valuable_rare(relic: &RelicInfo, prices: &HashMap<String, Option<u32>>) -> Option<u32> {
+    relic.rewards.iter().filter(|r| is_rare(r)).filter_map(|r| price_of(r, prices))
+        .find(|price| *price >= SAVE_FOR_SQUAD_PLAT)
 }
 
 /// Rewards for a Prime still to be mastered, less the parts the player already
@@ -346,16 +378,19 @@ fn best_of(
 /// Whether running this copy among strangers wastes it: its rare drop is
 /// valuable, or it is needed and this copy is Radiant already or one of the last
 /// `copies`.
-fn is_worth_saving(
+fn squad_reason(
     relic: &RelicInfo,
     prices: &HashMap<String, Option<u32>>,
     needed: &[&RelicReward],
     refinement: Refinement,
     copies: u32,
-) -> bool {
+) -> Option<SquadReason> {
+    if let Some(plat) = valuable_rare(relic, prices) {
+        return Some(SquadReason::ValuableRare(plat));
+    }
     let scarce = (1..=COPIES_FOR_SQUAD).contains(&copies);
-    has_valuable_rare(relic, prices)
-        || ((refinement == Refinement::Radiant || scarce) && needed.iter().any(|r| is_rare(r)))
+    ((refinement == Refinement::Radiant || scarce) && needed.iter().any(|r| is_rare(r)))
+        .then_some(SquadReason::NeededRare)
 }
 
 #[cfg(test)]
@@ -456,7 +491,7 @@ mod tests {
     }
 
     impl World {
-        fn in_view(&self, codes: &[&str]) -> (Option<String>, Vec<String>) {
+        fn recommendations(&self, codes: &[&str]) -> PicksInView {
             let ctx = RelicContext {
                 index: &self.index,
                 mastery: &self.mastery,
@@ -467,11 +502,38 @@ mod tests {
                 .iter()
                 .map(|code| (code.to_string(), if *code == "Neo V8" { Refinement::Radiant } else { Refinement::Intact }))
                 .collect();
-            let picks = picks_in_view(&view, &self.owned, &self.prices, &ctx, &self.pinned);
-            let mut save: Vec<_> = picks.save_for_squad.into_iter().map(|(code, _)| code).collect();
-            save.sort();
-            (picks.best.map(|(code, _)| code), save)
+            picks_in_view(&view, &self.owned, &self.prices, &ctx, &self.pinned)
         }
+
+        fn in_view(&self, codes: &[&str]) -> (Option<String>, Vec<String>) {
+            let picks = self.recommendations(codes);
+            let mut save: Vec<_> = picks.save_for_squad.into_keys().map(|(code, _)| code).collect();
+            save.sort();
+            (picks.best.map(|((code, _), _)| code), save)
+        }
+    }
+
+    #[test]
+    fn explanations_use_the_rewards_that_decided_the_pick() {
+        let mut world = World::new();
+        let view = ["Neo V8", "Neo K2", "Neo R1"];
+        let picks = world.recommendations(&view);
+        let chance = |picks: &PicksInView, expected_pinned| {
+            let Some((_, BestReason::Mastery { chance, pinned })) = picks.best.as_ref() else {
+                panic!("expected a mastery pick");
+            };
+            assert_eq!(*pinned, expected_pinned);
+            *chance
+        };
+        assert!(near(chance(&picks, false), 0.13));
+        assert_eq!(picks.save_for_squad[&("Neo V8".into(), Refinement::Radiant)], SquadReason::ValuableRare(95));
+        assert_eq!(picks.save_for_squad[&("Neo K2".into(), Refinement::Intact)], SquadReason::NeededRare);
+        world.pinned.insert("Rhino Prime".into());
+        assert!(near(chance(&world.recommendations(&view), true), 0.11));
+        world.mastery = MasterySet::unknown("offline");
+        let picks = world.recommendations(&["Axi S2"]);
+        assert!(matches!(picks.best, Some((_, BestReason::AveragePlat(plat))) if near(plat, 0.04)));
+        assert!(picks.spare_rad.is_none());
     }
 
     #[test]
@@ -521,7 +583,7 @@ mod tests {
                 owned_parts: &world.parts,
             };
             let view: Vec<_> = view.iter().map(|(code, refinement)| (code.to_string(), *refinement)).collect();
-            picks_in_view(&view, &world.owned, &world.prices, &ctx, &world.pinned).spare_rad.map(|(code, _)| code)
+            picks_in_view(&view, &world.owned, &world.prices, &ctx, &world.pinned).spare_rad.map(|((code, _), _)| code)
         };
         use Refinement::{Intact, Radiant};
         let view =
@@ -590,9 +652,9 @@ mod tests {
     #[test]
     fn a_relic_with_a_valuable_rare_is_saved_for_a_squad() {
         let picks = World::new().neo(Goal::Platinum, Squad::Random);
-        assert!(picks.iter().find(|p| p.display == "Neo V8").unwrap().save_for_squad);
-        assert!(!picks[0].save_for_squad);
-        assert!(World::new().neo(Goal::Platinum, Squad::RadiantShare).iter().all(|p| !p.save_for_squad));
+        assert!(picks.iter().find(|p| p.display == "Neo V8").unwrap().save_for_squad());
+        assert!(!picks[0].save_for_squad());
+        assert!(World::new().neo(Goal::Platinum, Squad::RadiantShare).iter().all(|p| !p.save_for_squad()));
     }
 
     #[test]
@@ -600,7 +662,7 @@ mod tests {
         let mut world = World::new();
         world.own("Neo R1", Refinement::Radiant, 2);
         let picks = world.neo(Goal::Mastery, Squad::Random);
-        let saved = |r| picks.iter().find(|p| p.display == "Neo R1" && p.refinement == r).unwrap().save_for_squad;
+        let saved = |r| picks.iter().find(|p| p.display == "Neo R1" && p.refinement == r).unwrap().save_for_squad();
         assert!(saved(Refinement::Radiant));
         assert!(!saved(Refinement::Intact));
         assert_eq!(picks[0].refinement, Refinement::Intact);
@@ -635,7 +697,7 @@ mod tests {
             let mut world = World::new();
             world.owned = OwnedRelics::default();
             world.own("Neo R1", Refinement::Intact, copies);
-            assert_eq!(world.neo(Goal::Mastery, Squad::Random)[0].save_for_squad, saved, "{copies} copies");
+            assert_eq!(world.neo(Goal::Mastery, Squad::Random)[0].save_for_squad(), saved, "{copies} copies");
         }
     }
 
