@@ -7,7 +7,9 @@ The relic OCR features cover:
   Relics screen, the in-mission relic picker, and the Inventory/Sell screen).
 - Labels on the relic cards of the Void Relics screen and the relic picker:
   `VLT` for a vaulted relic, and its lowest warframe.market price. Refined
-  relics get no price, since listings aren't told apart by refinement. The
+  relics get no price, since listings aren't told apart by refinement. In the
+  picker, `BEST` marks the relic in view to run among strangers, ranked like
+  the browse window's Now tab, and `SQUAD` those to save for a Radiant share. The
   labels go away while the list scrolls, and `wf-lite hide` hides them too.
 - Relics are only read while the list is still, as a moving one is too blurred
   to trust. Pause about a second on each page.

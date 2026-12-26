@@ -140,7 +140,7 @@ impl PrimesView {
     /// The Primes to list: pinned ones first, then those still to be mastered.
     fn rows(&self, l: &Loaded, prices: &LazyPrices, wishlist: &wf_relic::Wishlist) -> Vec<PrimeRow> {
         let words: Vec<String> = self.search.to_lowercase().split_whitespace().map(str::to_string).collect();
-        let pinned = pinned_primes(wishlist);
+        let pinned = wf_relic::pinned_primes(wishlist);
         let plans: HashMap<&str, &wf_relic::BomPlan> =
             l.live.bom_plans.iter().map(|plan| (plan.prime.as_str(), plan)).collect();
         let mut rows: Vec<PrimeRow> = self

@@ -177,12 +177,20 @@ const MASTERED: Color = Color::rgb(130, 200, 140);
 const VAULTED: Color = Color::rgb(235, 165, 70);
 const WISHLIST: Color = Color::rgb(230, 200, 90);
 
+/// Which relic to pick, and which not to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelicMark {
+    Best,
+    SaveForSquad,
+}
+
 /// What to write on one relic card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelicLabel {
     /// The card's top-right corner.
     pub right: i32,
     pub top: i32,
+    pub mark: Option<RelicMark>,
     pub vaulted: bool,
     pub plat: Option<u32>,
 }
@@ -195,14 +203,18 @@ pub fn render_relic_labels(labels: &[RelicLabel], (width, height): (u32, u32), s
     let mut canvas = Canvas::new(width, height);
     for label in labels {
         let lines = [
-            label.vaulted.then(|| ("VLT".to_string(), VAULTED)),
-            label.plat.map(|plat| (format!("{plat}p"), PLAT)),
+            label.mark.map(|mark| match mark {
+                RelicMark::Best => ("BEST".to_string(), BG, MASTERED),
+                RelicMark::SaveForSquad => ("SQUAD".to_string(), TEXT, BG),
+            }),
+            label.vaulted.then(|| ("VLT".to_string(), VAULTED, BG)),
+            label.plat.map(|plat| (format!("{plat}p"), PLAT, BG)),
         ];
         let mut y = label.top;
-        for (text, color) in lines.into_iter().flatten() {
+        for (text, color, background) in lines.into_iter().flatten() {
             let text_w = Canvas::text_width(font, &text, px).ceil() as i32;
             let x = label.right - text_w - 2 * pad;
-            canvas.fill_round_rect(x, y, (text_w + 2 * pad) as u32, line_h as u32, pad as u32 / 2, BG);
+            canvas.fill_round_rect(x, y, (text_w + 2 * pad) as u32, line_h as u32, pad as u32 / 2, background);
             canvas.draw_text(font, &text, (x + pad) as f32, y as f32 + line_h as f32 * 0.75, px, color);
             y += line_h;
         }

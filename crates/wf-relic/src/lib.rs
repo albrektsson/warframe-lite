@@ -56,7 +56,10 @@ pub use riven_pricing::{
     evaluate as evaluate_riven_price, ListingInput, RivenTypeVerdict, Verdict as RivenVerdict,
     MIN_LISTINGS as RIVEN_MIN_LISTINGS, WORTHLESS_THRESHOLD_PLAT,
 };
-pub use run_pick::{has_valuable_rare, is_rare_drop, needed_parts, run_picks, Goal, RunPick, RunWish, Squad};
+pub use run_pick::{
+    has_valuable_rare, is_rare_drop, needed_parts, picks_in_view, pinned_primes, run_picks, Goal, PicksInView, RunPick,
+    RunWish, Squad,
+};
 pub use wishlist::Wishlist;
 
 use std::collections::HashMap;

@@ -13,7 +13,7 @@ mod reward_watch;
 mod scan_session;
 
 use relic_grid_watch::{RelicGrid, RelicGridWatch, Scan};
-use relic_labels::RelicLabels;
+use relic_labels::{RelicJudge, RelicLabels};
 use reward_watch::{settle_rewards, RewardWatch, MIN_REWARDS};
 
 use crate::catalogues::{load_mastery, load_vaulted, mastery_with};
@@ -620,8 +620,8 @@ pub(crate) async fn start_relic_watch(
         .inspect_err(|e| tracing::warn!("Prime Part catalogue unavailable; owned-part scanning is off: {e:#}"))
         .ok()
         .map(Arc::new);
-    let mastery =
-        mastery_with(config, client, &part_quantities.clone().unwrap_or_else(|| Arc::new(wf_relic::PartQuantities::empty()))).await;
+    let quantities = part_quantities.clone().unwrap_or_else(|| Arc::new(wf_relic::PartQuantities::empty()));
+    let mastery = Arc::new(mastery_with(config, client, &quantities).await);
     println!(
         "  relic auto-detect: ON ({} items; {} relics; {} cached prices; {}; watching {})",
         index.len(),
@@ -648,11 +648,12 @@ pub(crate) async fn start_relic_watch(
     // catches it, not waiting out a fixed interval.
     let relic_scan = relic_index.map(|relic_index| {
         let control = RelicScanControl::default();
+        let judge = RelicJudge::new(mastery.clone(), quantities, &index);
         tokio::spawn(relic_scan_loop(
             control.clone(),
             ocr.clone(),
             relic_index.clone(),
-            RelicLabels::new(relic_index, index.clone(), market.clone(), cache.clone(), screen.clone()),
+            RelicLabels::new(relic_index, index.clone(), market.clone(), cache.clone(), screen.clone(), judge),
             screen.clone(),
             wf_relic::OwnedInventory::open(),
         ));
@@ -803,7 +804,7 @@ struct RewardScanner {
     index: Arc<wf_relic::ItemIndex>,
     market: MarketClient,
     cache: Arc<wf_relic::PriceCache>,
-    mastery: wf_relic::MasterySet,
+    mastery: Arc<wf_relic::MasterySet>,
     vaulted: HashMap<String, bool>,
 }
 
@@ -935,7 +936,8 @@ impl wf_ocr::gridscan::ScanLoopBody for RelicScanBody {
         };
         match &view {
             Some(view) => {
-                self.labels.show(&view.cards().collect::<Vec<_>>(), (cap.root_x.into(), cap.root_y.into()));
+                let window = (cap.root_x.into(), cap.root_y.into());
+                self.labels.show(&view.cards().collect::<Vec<_>>(), window, grid == RelicGrid::Picker);
                 self.keep_scanning(grid);
             }
             None => self.labels.hide(),

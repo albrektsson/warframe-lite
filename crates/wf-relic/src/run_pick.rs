@@ -93,6 +93,50 @@ pub fn run_picks(
     ranked(owned, prices, ctx, wish, false)
 }
 
+/// The Primes to work towards first: those with a part on the wishlist.
+pub fn pinned_primes(wishlist: &crate::Wishlist) -> HashSet<String> {
+    wishlist.iter().map(|key| prime_part(key).prime).collect()
+}
+
+/// What to do with the relics the game offers to pick from.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PicksInView {
+    /// The one to run among strangers, if any is worth more than another.
+    pub best: Option<(String, Refinement)>,
+    /// Better kept for a Radiant share.
+    pub save_for_squad: HashSet<(String, Refinement)>,
+}
+
+/// Judge the relics `in_view` against each other: for mastery, or if none
+/// that can be run now helps with that, for platinum.
+pub fn picks_in_view(
+    in_view: &[(String, Refinement)],
+    owned: &OwnedRelics,
+    prices: &HashMap<String, Option<u32>>,
+    ctx: &RelicContext,
+    pinned: &HashSet<String>,
+) -> PicksInView {
+    let mut offered = OwnedRelics::new();
+    for (code, refinement) in in_view {
+        if let Some(entries) = owned.get(code) {
+            offered.entry(code.clone()).or_insert_with(|| entries.clone());
+        }
+        // The game offers it, so the player has it, scanned or not.
+        crate::owned::mark_seen(&mut offered, code, *refinement);
+    }
+    let ranked = |goal| {
+        let mut picks = run_picks(&offered, prices, ctx, RunWish { tier: None, goal, squad: Squad::Random, pinned });
+        picks.retain(|p| in_view.iter().any(|(code, refinement)| *code == p.display && *refinement == p.refinement));
+        picks
+    };
+    let key = |p: &RunPick| (p.display.clone(), p.refinement);
+    let for_mastery = ranked(Goal::Mastery);
+    let best = for_mastery.iter().find(|p| !p.save_for_squad && p.needed_chance > 0.0).map(key).or_else(|| {
+        ranked(Goal::Platinum).iter().find(|p| !p.save_for_squad && p.plat.is_some_and(|plat| plat > 0.0)).map(key)
+    });
+    PicksInView { best, save_for_squad: for_mastery.iter().filter(|p| p.save_for_squad).map(key).collect() }
+}
+
 fn ranked(
     owned: &OwnedRelics,
     prices: &HashMap<String, Option<u32>>,
@@ -391,6 +435,48 @@ mod tests {
         fn neo(&self, goal: Goal, squad: Squad) -> Vec<RunPick> {
             self.picks(Some("Neo"), goal, squad)
         }
+    }
+
+    impl World {
+        fn in_view(&self, codes: &[&str]) -> (Option<String>, Vec<String>) {
+            let ctx = RelicContext {
+                index: &self.index,
+                mastery: &self.mastery,
+                quantities: &self.quantities,
+                owned_parts: &self.parts,
+            };
+            let view: Vec<_> = codes
+                .iter()
+                .map(|code| (code.to_string(), if *code == "Neo V8" { Refinement::Radiant } else { Refinement::Intact }))
+                .collect();
+            let picks = picks_in_view(&view, &self.owned, &self.prices, &ctx, &self.pinned);
+            let mut save: Vec<_> = picks.save_for_squad.into_iter().map(|(code, _)| code).collect();
+            save.sort();
+            (picks.best.map(|(code, _)| code), save)
+        }
+    }
+
+    #[test]
+    fn of_the_relics_in_view_one_is_best_and_scarce_ones_are_saved() {
+        let world = World::new();
+        let saved = vec!["Neo K2".to_string(), "Neo V8".to_string()];
+        assert_eq!(world.in_view(&["Neo V8", "Neo K2", "Neo R1"]), (Some("Neo R1".into()), saved.clone()));
+        assert_eq!(world.in_view(&["Neo V8", "Neo K2"]), (None, saved), "nothing to spend among strangers");
+    }
+
+    #[test]
+    fn relics_in_view_without_a_needed_part_go_by_platinum() {
+        let mut world = World::new();
+        assert_eq!(world.in_view(&["Axi S2"]).0.unwrap(), "Axi S2");
+        world.prices.clear();
+        assert_eq!(world.in_view(&["Axi S2"]).0, None, "nothing known to go by");
+    }
+
+    #[test]
+    fn a_relic_in_view_counts_even_if_it_was_never_scanned() {
+        let mut world = World::new();
+        world.owned.clear();
+        assert_eq!(world.in_view(&["Neo R1", "Axi S2"]).0.unwrap(), "Neo R1");
     }
 
     fn near(a: f32, b: f32) -> bool {

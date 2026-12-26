@@ -1,15 +1,18 @@
 //! What to write on the relic cards in view, and showing it over the game.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wf_data::market::MarketClient;
 use wf_ocr::gridscan::Card;
 use wf_overlay::layer::{Cover, CoverSurface};
 use wf_overlay::render::Font;
-use wf_overlay::RelicLabel;
-use wf_relic::{ItemIndex, PriceCache, PriceOpts, Refinement, RelicIndex};
+use wf_overlay::{RelicLabel, RelicMark};
+use wf_relic::{
+    ItemIndex, MasterySet, PartQuantities, PicksInView, PriceCache, PriceOpts, PrimePart, Refinement, RelicContext,
+    RelicIndex,
+};
 
 use crate::screen::SharedScreen;
 
@@ -23,7 +26,78 @@ const PRICES: PriceOpts =
 const CORNER: (f32, f32) = (106.0, -197.0);
 const NAME_H: f32 = 84.0;
 
-type RelicCard = Card<(String, Refinement)>;
+type RelicKey = (String, Refinement);
+type RelicCard = Card<RelicKey>;
+
+/// How long a judgement of the same cards stands. Prices still come in, and
+/// counts still get confirmed, while the player looks at them.
+const JUDGE_AGAIN: Duration = Duration::from_secs(1);
+
+/// Judges which of the relics in the picker to run.
+pub(crate) struct RelicJudge {
+    mastery: Arc<MasterySet>,
+    quantities: Arc<PartQuantities>,
+    /// Market slugs by part.
+    slugs: HashMap<PrimePart, String>,
+    judged: Option<(Instant, Vec<RelicKey>, PicksInView)>,
+}
+
+impl RelicJudge {
+    pub(crate) fn new(mastery: Arc<MasterySet>, quantities: Arc<PartQuantities>, items: &ItemIndex) -> Self {
+        let slugs = items
+            .all()
+            .iter()
+            .filter(|item| item.tags.iter().any(|tag| tag == "prime"))
+            .map(|item| (wf_relic::prime_part(&item.name), item.slug.clone()))
+            .collect();
+        Self { mastery, quantities, slugs, judged: None }
+    }
+
+    fn judge(&mut self, in_view: Vec<RelicKey>, relics: &RelicIndex, prices: &PriceCache) -> &PicksInView {
+        let stands = self.judged.as_ref().is_some_and(|(at, of, _)| at.elapsed() < JUDGE_AGAIN && *of == in_view);
+        if !stands {
+            let inventory = wf_relic::OwnedInventory::open();
+            let ctx = RelicContext {
+                index: relics,
+                mastery: &self.mastery,
+                quantities: &self.quantities,
+                owned_parts: &inventory.parts(),
+            };
+            let owned = inventory.relics().map(|s| s.value).unwrap_or_default();
+            let pinned = wf_relic::pinned_primes(&wf_relic::wishlist::load());
+            let rewards = self.reward_prices(&in_view, relics, prices);
+            let picks = wf_relic::picks_in_view(&in_view, &owned, &rewards, &ctx, &pinned);
+            self.judged = Some((Instant::now(), in_view, picks));
+        }
+        &self.judged.as_ref().expect("judged above").2
+    }
+
+    /// What each reward of `in_view` sells for, as far as that is known.
+    fn reward_prices(
+        &self,
+        in_view: &[RelicKey],
+        relics: &RelicIndex,
+        prices: &PriceCache,
+    ) -> HashMap<String, Option<u32>> {
+        self.rewards(in_view, relics)
+            .filter_map(|(name, slug)| Some((name.to_string(), prices.get(slug)?.value.lowest_sell)))
+            .collect()
+    }
+
+    /// The name and market slug of every reward that can be sold.
+    fn rewards<'a>(
+        &'a self,
+        in_view: &'a [RelicKey],
+        relics: &'a RelicIndex,
+    ) -> impl Iterator<Item = (&'a str, &'a String)> {
+        relics
+            .all()
+            .iter()
+            .filter(|relic| in_view.iter().any(|(code, _)| *code == relic.display))
+            .flat_map(|relic| &relic.rewards)
+            .filter_map(|r| Some((r.item_name.as_str(), self.slugs.get(&wf_relic::prime_part(&r.item_name))?)))
+    }
+}
 
 /// Everything needed to label relic cards.
 pub(crate) struct RelicLabels {
@@ -32,6 +106,7 @@ pub(crate) struct RelicLabels {
     pub(crate) market: MarketClient,
     pub(crate) prices: Arc<PriceCache>,
     pub(crate) screen: SharedScreen,
+    judge: RelicJudge,
     font: Option<Font>,
     surface: CoverSurface,
     /// What the surface shows: labels, the game window's corner, and opacity.
@@ -48,20 +123,28 @@ impl RelicLabels {
         market: MarketClient,
         prices: Arc<PriceCache>,
         screen: SharedScreen,
+        judge: RelicJudge,
     ) -> Self {
         let font = wf_overlay::load_font().inspect_err(|e| tracing::warn!("no relic labels: {e:#}")).ok();
         let surface = CoverSurface::start();
-        Self { relics, items, market, prices, screen, font, surface, shown: None, asked: HashSet::new() }
+        Self { relics, items, market, prices, screen, judge, font, surface, shown: None, asked: HashSet::new() }
     }
 
-    /// Label `cards`, on a game window whose top-left corner is at `window`.
-    pub(crate) fn show(&mut self, cards: &[&RelicCard], window: (i32, i32)) {
+    /// Label `cards`, on a game window whose top-left corner is at `window`. If
+    /// the player is to `pick` one of them, mark which.
+    pub(crate) fn show(&mut self, cards: &[&RelicCard], window: (i32, i32), pick: bool) {
         let Some(opacity) = self.screen.lock().opacity() else { return self.hide() };
-        self.update_prices(cards);
+        self.update_prices(cards, pick);
+        let picks = if pick {
+            let in_view = cards.iter().map(|card| card.key.clone()).collect();
+            self.judge.judge(in_view, &self.relics, &self.prices).clone()
+        } else {
+            PicksInView::default()
+        };
         let plat = |slug: &str| self.prices.get(slug)?.value.lowest_sell;
         let vaulted = |slug: &str| self.items.by_slug(slug).is_some_and(|item| item.vaulted);
         let scale = cards.first().map_or(1.0, |c| c.name.h as f32 / NAME_H);
-        let mut labels: Vec<_> = cards.iter().filter_map(|card| label(card, &self.slug(card)?, vaulted, plat)).collect();
+        let mut labels: Vec<_> = cards.iter().filter_map(|card| label(card, &self.slug(card)?, mark(&card.key, &picks), vaulted, plat)).collect();
         labels.sort_by_key(|l| (l.top, l.right));
 
         let next = (!labels.is_empty()).then_some((labels, window, opacity));
@@ -94,14 +177,18 @@ impl RelicLabels {
 
     /// Fetch missing and old prices in the background; a later [`Self::show`]
     /// picks them up.
-    fn update_prices(&mut self, cards: &[&RelicCard]) {
+    fn update_prices(&mut self, cards: &[&RelicCard], pick: bool) {
         let slugs: Vec<String> = cards
             .iter()
             .filter(|card| has_own_price(card))
             .filter_map(|card| self.slug(card))
             .filter(|slug| self.prices.get(slug).is_none_or(|price| price.age() >= PRICES.fresh_ttl))
             .collect();
-        let slugs: Vec<String> = slugs.into_iter().filter(|slug| self.asked.insert(slug.clone())).collect();
+        // Old prices of rewards will do to judge by; none at all won't.
+        let in_view: Vec<RelicKey> = cards.iter().filter(|_| pick).map(|card| card.key.clone()).collect();
+        let rewards = self.judge.rewards(&in_view, &self.relics).map(|(_, slug)| slug);
+        let unknown = rewards.filter(|slug| self.prices.get(slug).is_none()).cloned();
+        let slugs: Vec<String> = slugs.into_iter().chain(unknown).filter(|slug| self.asked.insert(slug.clone())).collect();
         if slugs.is_empty() {
             return;
         }
@@ -118,11 +205,20 @@ fn has_own_price(card: &RelicCard) -> bool {
     card.key.1 == Refinement::Intact
 }
 
+fn mark(key: &RelicKey, picks: &PicksInView) -> Option<RelicMark> {
+    if picks.best.as_ref() == Some(key) {
+        Some(RelicMark::Best)
+    } else {
+        picks.save_for_squad.contains(key).then_some(RelicMark::SaveForSquad)
+    }
+}
+
 /// The label for `card`; `None` if there is nothing to say about it, or if its
 /// corner is scrolled out of the list, where the label would cover the header.
 fn label(
     card: &RelicCard,
     slug: &str,
+    mark: Option<RelicMark>,
     vaulted: impl Fn(&str) -> bool,
     plat: impl Fn(&str) -> Option<u32>,
 ) -> Option<RelicLabel> {
@@ -134,17 +230,18 @@ fn label(
     let label = RelicLabel {
         right: from_centre(name.x, name.w, CORNER.0),
         top: from_centre(name.y, name.h, CORNER.1),
+        mark,
         vaulted: vaulted(slug),
         plat: has_own_price(card).then(|| plat(slug)).flatten(),
     };
     let list_top = wf_relic::RelicGridRegions::default_calibration().list_top as f32 * scale;
-    ((label.vaulted || label.plat.is_some()) && label.top as f32 >= list_top).then_some(label)
+    ((label.mark.is_some() || label.vaulted || label.plat.is_some()) && label.top as f32 >= list_top).then_some(label)
 }
 
 /// Draw `labels`, given in window coordinates, on a canvas just covering them.
 fn cover(labels: &[RelicLabel], window: (i32, i32), scale: f32, font: &Font) -> Cover {
-    // Room for a label's text to the left of its corner, and both lines below.
-    let (w, h) = ((150.0 * scale) as i32, (60.0 * scale) as i32);
+    // Room for a label's text to the left of its corner, and every line below.
+    let (w, h) = ((150.0 * scale) as i32, (90.0 * scale) as i32);
     let edges = |f: fn(&RelicLabel) -> i32| {
         let of = labels.iter().map(f);
         (of.clone().min().unwrap_or(0), of.max().unwrap_or(0))
@@ -171,10 +268,10 @@ mod tests {
 
     #[test]
     fn labels_sit_in_the_cards_corner_at_any_size() {
-        let at = |name| label(&card(Refinement::Intact, name), "neo_n11_relic", |_| true, |_| Some(12)).unwrap();
+        let at = |name| label(&card(Refinement::Intact, name), "neo_n11_relic", None, |_| true, |_| Some(12)).unwrap();
         // Name centred on (1000, 700): the card's corner is up and to the right.
         let full = at(Rect { x: 875, y: 658, w: 250, h: 84 });
-        assert_eq!(full, RelicLabel { right: 1106, top: 503, vaulted: true, plat: Some(12) });
+        assert_eq!(full, RelicLabel { right: 1106, top: 503, mark: None, vaulted: true, plat: Some(12) });
         let half = at(Rect { x: 437, y: 329, w: 126, h: 42 });
         assert_eq!((half.right, half.top), (553, 252));
     }
@@ -183,15 +280,16 @@ mod tests {
     fn a_refined_relic_gets_no_price_and_an_unremarkable_one_no_label() {
         let name = Rect { x: 875, y: 658, w: 250, h: 84 };
         let radiant = card(Refinement::Radiant, name);
-        let both = label(&radiant, "", |_| true, |_| Some(12)).unwrap();
+        let both = label(&radiant, "", None, |_| true, |_| Some(12)).unwrap();
         assert_eq!((both.vaulted, both.plat), (true, None));
-        assert_eq!(label(&radiant, "", |_| false, |_| Some(12)), None);
-        assert_eq!(label(&card(Refinement::Intact, name), "", |_| false, |_| None), None);
+        assert_eq!(label(&radiant, "", None, |_| false, |_| Some(12)), None);
+        assert_eq!(label(&card(Refinement::Intact, name), "", None, |_| false, |_| None), None);
+        assert!(label(&radiant, "", Some(RelicMark::Best), |_| false, |_| None).is_some());
     }
 
     #[test]
     fn a_card_whose_corner_is_out_of_view_gets_no_label() {
-        let at = |y| label(&card(Refinement::Intact, Rect { x: 875, y, w: 250, h: 84 }), "", |_| true, |_| None);
+        let at = |y| label(&card(Refinement::Intact, Rect { x: 875, y, w: 250, h: 84 }), "", None, |_| true, |_| None);
         assert!(at(427).is_some(), "top row, not scrolled");
         assert!(at(380).is_none());
     }
@@ -199,10 +297,10 @@ mod tests {
     #[test]
     fn a_cover_spans_its_labels_and_nothing_more() {
         let Ok(font) = wf_overlay::load_font() else { return };
-        let at = |right, top| RelicLabel { right, top, vaulted: true, plat: Some(12) };
+        let at = |right, top| RelicLabel { right, top, mark: None, vaulted: true, plat: Some(12) };
         let cover = cover(&[at(300, 270), at(2000, 1080)], (1920, 40), 1.0, &font);
         assert_eq!((cover.x, cover.y), (1920 + 150, 40 + 270));
-        assert_eq!((cover.canvas.width, cover.canvas.height), (1850, 870));
+        assert_eq!((cover.canvas.width, cover.canvas.height), (1850, 900));
         assert!(cover.canvas.buf.iter().any(|b| *b != 0));
     }
 }

@@ -117,7 +117,7 @@ struct Now<'a> {
 
 impl<'a> Now<'a> {
     fn new(l: &'a Loaded, prices: &'a NowPrices<'a>, wishlist: &wf_relic::Wishlist) -> Self {
-        let mut now = Self { l, prices, pinned: pinned_primes(wishlist), reward_prices: HashMap::new() };
+        let mut now = Self { l, prices, pinned: wf_relic::pinned_primes(wishlist), reward_prices: HashMap::new() };
         now.reward_prices = l
             .index
             .all()

@@ -153,11 +153,6 @@ pub(crate) fn target_price_str(prices: &LazyPrices, targets: &PriceTargets, key:
     }
 }
 
-/// The Primes to work towards first: those with a part on the wishlist.
-pub(crate) fn pinned_primes(wishlist: &wf_relic::Wishlist) -> HashSet<String> {
-    wishlist.iter().map(|key| wf_relic::prime_part(key).prime).collect()
-}
-
 /// A relic's market slug by its exact display label (e.g. `"Axi H3"`) — the
 /// key the Relics & Plan/Sell tabs' relic-level [`LazyPrices`] uses.
 /// Exact-match only, unlike [`RelicIndex::best_match`]'s fuzzy OCR lookup:
