@@ -184,7 +184,27 @@ pub(crate) struct StaticData<'a> {
     pub(crate) item_index: &'a ItemIndex,
 }
 
+impl Loaded {
+    /// The `fetched` asking price of `slug`, or else the last one known. `None`
+    /// if neither.
+    pub(crate) fn known_ask(&self, fetched: Lazy<u32>, slug: &str) -> Option<Option<u32>> {
+        match fetched {
+            Lazy::Ready(price) => Some(price),
+            Lazy::Loading => self.last_prices.get(slug).map(|last| last.lowest_sell),
+        }
+    }
+}
+
 impl Live {
+    /// Copies of `relic` in any refinement: `None` if there are none, `Some(0)`
+    /// if it has only been Seen.
+    pub(crate) fn owned_copies(&self, relic: &str) -> Option<u32> {
+        let entries = self.owned_relics.get(relic)?;
+        let count: u32 = entries.values().filter_map(|e| e.count.as_ref().map(|c| c.value)).sum();
+        let seen = entries.values().any(|e| e.seen && e.count.is_none());
+        (count > 0 || seen).then_some(count)
+    }
+
     /// Derive the live view from a fresh Owned relic read + active-Fissure
     /// set, mastery and the prices fetched so far, against the launch-time
     /// catalogues.

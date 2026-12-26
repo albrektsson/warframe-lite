@@ -102,7 +102,7 @@ impl MasteryView {
 }
 
 /// "3 / 10" of these Primes are mastered, or "? / 10" when that's unknown.
-fn mastered_of<'a>(entries: impl Iterator<Item = &'a MasteryEntry>) -> String {
+pub(crate) fn mastered_of<'a>(entries: impl Iterator<Item = &'a MasteryEntry>) -> String {
     let status: Vec<Option<bool>> = entries.map(|e| e.mastered).collect();
     let mastered = match status.iter().copied().collect::<Option<Vec<bool>>>() {
         Some(known) => known.into_iter().filter(|m| *m).count().to_string(),

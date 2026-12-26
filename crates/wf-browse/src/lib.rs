@@ -45,7 +45,7 @@ use eframe::egui;
 use lazy::{Lazy, LazyMap};
 use progress::{Progress, StepLog, StepState};
 use tabs::{
-    ducats::*, farm::*, home::*, mastery::*, now::*, owned::*, relic_plan::*, relic_value::*, rivens::*, sell::*,
+    ducats::*, farm::*, home::*, mastery::*, now::*, owned::*, primes::*, relic_plan::*, relic_value::*, rivens::*, sell::*,
 };
 use theme::*;
 use wf_data::config::Config;
@@ -215,6 +215,7 @@ type LazyVerdicts = LazyMap<RivenTypeVerdict>;
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Now,
+    Primes,
     Home,
     Mastery,
     Relics,
@@ -238,6 +239,7 @@ impl Tab {
     fn label(&self) -> &'static str {
         match self {
             Tab::Now => "Now",
+            Tab::Primes => "Primes",
             Tab::Home => "Home",
             Tab::Mastery => "Mastery",
             Tab::Relics => "Relic Plan",
@@ -255,7 +257,7 @@ impl Tab {
     /// mastery is unknown.
     fn uses_mastery(&self) -> bool {
         match self {
-            Tab::Mastery | Tab::Relics | Tab::BuyOrFarm | Tab::Sell | Tab::Farm | Tab::Ducats => true,
+            Tab::Primes | Tab::Mastery | Tab::Relics | Tab::BuyOrFarm | Tab::Sell | Tab::Farm | Tab::Ducats => true,
             // Now says itself what it does without.
             Tab::Now | Tab::Home | Tab::RelicsEv | Tab::Rivens | Tab::Owned => false,
         }
@@ -278,6 +280,7 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Group {
     Now,
+    Primes,
     Home,
     Progress,
     Relics,
@@ -289,6 +292,7 @@ impl Group {
     fn label(&self) -> &'static str {
         match self {
             Group::Now => "Now",
+            Group::Primes => "Primes",
             Group::Home => "Home",
             Group::Progress => "Progress",
             Group::Relics => "Relics",
@@ -300,6 +304,7 @@ impl Group {
     fn of(tab: Tab) -> Self {
         match tab {
             Tab::Now => Group::Now,
+            Tab::Primes => Group::Primes,
             Tab::Home => Group::Home,
             Tab::Mastery | Tab::Relics | Tab::BuyOrFarm => Group::Progress,
             Tab::Owned | Tab::Sell | Tab::Farm | Tab::RelicsEv => Group::Relics,
@@ -313,13 +318,14 @@ impl Group {
             Group::Progress => &[Tab::Mastery, Tab::Relics, Tab::BuyOrFarm],
             Group::Relics => &[Tab::Owned, Tab::Sell, Tab::Farm, Tab::RelicsEv],
             // Single tab, no children — same shape as `Group::Ducats`.
-            Group::Now | Group::Home | Group::Rivens | Group::Ducats => &[],
+            Group::Now | Group::Primes | Group::Home | Group::Rivens | Group::Ducats => &[],
         }
     }
 
     fn default_tab(&self) -> Tab {
         match self {
             Group::Now => Tab::Now,
+            Group::Primes => Tab::Primes,
             Group::Home => Tab::Home,
             Group::Progress => Tab::Mastery,
             // Opens on the inventory itself, not an action on it.
@@ -330,8 +336,8 @@ impl Group {
     }
 }
 
-const GROUPS: [Group; 6] =
-    [Group::Now, Group::Home, Group::Progress, Group::Relics, Group::Rivens, Group::Ducats];
+const GROUPS: [Group; 7] =
+    [Group::Now, Group::Primes, Group::Home, Group::Progress, Group::Relics, Group::Rivens, Group::Ducats];
 
 struct BrowseApp {
     tab: Tab,
@@ -339,6 +345,7 @@ struct BrowseApp {
     home_sub_tab: HomeSubTab,
     // Each tab's own controls.
     now: NowView,
+    primes: PrimesView,
     mastery: MasteryView,
     relic_plan: PlanView,
     relic_value: ValueView,
@@ -492,6 +499,7 @@ impl BrowseApp {
             tab: Tab::Now,
             home_sub_tab: HomeSubTab::Overview,
             now: NowView::default(),
+            primes: PrimesView::default(),
             mastery: MasteryView::default(),
             relic_plan: PlanView::default(),
             relic_value: ValueView::default(),
@@ -597,6 +605,7 @@ impl BrowseApp {
         }
         match self.tab {
             Tab::Now => self.now_tab(ui),
+            Tab::Primes => self.primes_tab(ui),
             Tab::Home => self.home_tab(ui),
             Tab::Mastery => self.mastery_tab(ui),
             Tab::Relics => self.relics_tab(ui),
@@ -837,6 +846,7 @@ mod tests {
         // checked; everything else shows the data above.
         for (tab, expected) in [
             (Tab::Now, "Run Axi A1 Intact"),
+            (Tab::Primes, "Missing Systems"),
             (Tab::Home, "Scan Memory"),
             (Tab::Mastery, "1 / 2 mastered"),
             (Tab::Relics, "Volt Prime"),
@@ -919,7 +929,7 @@ mod tests {
             account: Some("someone".to_string()),
         };
         let mut app = app(&rt, unknown);
-        for tab in [Tab::Mastery, Tab::Relics, Tab::BuyOrFarm, Tab::Sell, Tab::Farm, Tab::Ducats] {
+        for tab in [Tab::Primes, Tab::Mastery, Tab::Relics, Tab::BuyOrFarm, Tab::Sell, Tab::Farm, Tab::Ducats] {
             let text = drawn(&mut app, tab);
             assert!(text.contains("mastery is unknown: the profile is down"), "{}\n{text}", tab.label());
         }

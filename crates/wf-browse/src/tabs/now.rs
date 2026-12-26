@@ -115,8 +115,7 @@ struct Now<'a> {
 
 impl<'a> Now<'a> {
     fn new(l: &'a Loaded, prices: &'a NowPrices<'a>, wishlist: &wf_relic::Wishlist) -> Self {
-        let pinned = wishlist.iter().map(|key| wf_relic::prime_part(key).prime).collect();
-        let mut now = Self { l, prices, pinned, reward_prices: HashMap::new() };
+        let mut now = Self { l, prices, pinned: pinned_primes(wishlist), reward_prices: HashMap::new() };
         now.reward_prices = l
             .index
             .all()
@@ -145,14 +144,6 @@ impl<'a> Now<'a> {
         self.l.item_slugs.get(part)
     }
 
-    /// The fetched price, or else the last one known. `None` if neither.
-    fn known(&self, fetched: Lazy<u32>, slug: &str) -> Option<Option<u32>> {
-        match fetched {
-            Lazy::Ready(price) => Some(price),
-            Lazy::Loading => self.l.last_prices.get(slug).map(|last| last.lowest_sell),
-        }
-    }
-
     /// The best known price to sell at, to rank by. `None` if nobody is known
     /// to buy or sell it.
     fn sell_rank(&self, price: SellPrice, slug: &str) -> Option<SellRank> {
@@ -161,7 +152,7 @@ impl<'a> Now<'a> {
             Lazy::Ready(offer) => offer,
             Lazy::Loading => last.and_then(|last| last.highest_buy),
         };
-        let ask = self.known(price.ask, slug).flatten();
+        let ask = self.l.known_ask(price.ask, slug).flatten();
         (offer.is_some() || ask.is_some()).then_some((offer, ask))
     }
 
@@ -172,7 +163,7 @@ impl<'a> Now<'a> {
 
     fn reward_price(&self, name: &str) -> Option<Option<u32>> {
         match self.slug(&wf_relic::prime_part(name)) {
-            Some(slug) => self.known(self.prices.rewards.get(name), slug),
+            Some(slug) => self.l.known_ask(self.prices.rewards.get(name), slug),
             // Nobody can sell what the market doesn't list, but without the
             // item catalogue that isn't known.
             None => (!self.l.item_slugs.is_empty()).then_some(None),
@@ -219,7 +210,7 @@ impl<'a> Now<'a> {
                             .relics
                             .iter()
                             .map(|r| &r.relic_display)
-                            .find(|relic| self.owned_copies(relic).is_some())
+                            .find(|relic| self.l.live.owned_copies(relic).is_some())
                             .cloned(),
                     })
                     .collect(),
@@ -235,15 +226,6 @@ impl<'a> Now<'a> {
         rows
     }
 
-    /// Copies of `relic` in any refinement: `None` if there are none, `Some(0)`
-    /// if it has only been Seen.
-    fn owned_copies(&self, relic: &str) -> Option<u32> {
-        let entries = self.owned().get(relic)?;
-        let count: u32 = entries.values().filter_map(|e| e.count.as_ref().map(|c| c.value)).sum();
-        let seen = entries.values().any(|e| e.seen && e.count.is_none());
-        (count > 0 || seen).then_some(count)
-    }
-
     fn sell(&self, wanted: &mut Wanted) -> Vec<SellRow> {
         if !self.l.mastery.set.is_known() {
             return Vec::new();
@@ -251,7 +233,7 @@ impl<'a> Now<'a> {
         let ctx = self.ctx();
         let mut candidates: Vec<(SellRank, SellRow, Option<&RelicInfo>)> = Vec::new();
         for relic in self.l.index.all() {
-            let Some(count) = self.owned_copies(&relic.display).filter(|count| *count > 0) else { continue };
+            let Some(count) = self.l.live.owned_copies(&relic.display).filter(|count| *count > 0) else { continue };
             let slug = relic.slug();
             let price = SellPrice { offer: self.prices.offers.get(&slug), ask: self.prices.relics.get(&slug) };
             if !wf_relic::needed_parts(relic, &ctx).is_empty()
@@ -331,7 +313,7 @@ impl<'a> Now<'a> {
         wanted.relics.push((slug.clone(), slug.clone()));
         wanted.rewards.extend(self.reward_targets(relic));
         let price = lazy_price_str(self.prices.relics.get(&slug));
-        let copies = self.owned_copies(&relic.display);
+        let copies = self.l.live.owned_copies(&relic.display);
         let have = match copies {
             Some(0) => "You have some.".to_string(),
             Some(n) => format!("You have {n}."),
@@ -413,7 +395,7 @@ impl<'a> Now<'a> {
                     .index
                     .all()
                     .iter()
-                    .filter(|r| self.owned_copies(&r.display).is_some())
+                    .filter(|r| self.l.live.owned_copies(&r.display).is_some())
                     .find(|r| r.rewards.iter().any(|reward| wf_relic::prime_part(&reward.item_name) == *part));
                 match relic {
                     Some(relic) => ("Need", format!("Run {}, or buy it. {have} Price: {price}.", relic.display)),
@@ -453,7 +435,7 @@ fn sell_str(price: SellPrice) -> String {
 }
 
 /// Whether every one of `words` starts a word of `name`.
-fn names_it(words: &[String], name: &str) -> bool {
+pub(crate) fn names_it(words: &[String], name: &str) -> bool {
     let name = name.to_lowercase();
     words.iter().all(|word| name.split_whitespace().any(|part| part.starts_with(word.as_str())))
 }
@@ -486,7 +468,7 @@ fn reason(pick: &RunPick, goal: Goal) -> String {
         match (pick.needed.len(), pick.for_pinned) {
             (3.., false) => format!("{chance} chance of a part you still need: it drops {}.", pick.needed.len()),
             (_, false) => format!("{chance} chance of {}, which you still need.", any_of(&pick.needed)),
-            (_, true) => format!("{chance} chance of {}, for a Prime on your wishlist.", any_of(&pick.needed)),
+            (_, true) => format!("{chance} chance of {}, for a Prime you pinned.", any_of(&pick.needed)),
         }
     } else {
         format!("Worth {} per run on average.", average(pick.plat))
@@ -704,11 +686,14 @@ impl BrowseApp {
             compare_ui(ui, &rows.picks);
 
             if !rows.finish.is_empty() {
-                section(ui, "Finish", "All Primes", Tab::BuyOrFarm, &mut self.tab);
+                section(ui, "Finish", "All Primes", Tab::Primes, &mut self.tab);
             }
             for row in &rows.finish {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ACCENT, &row.prime);
+                    if ui.link(&row.prime).clicked() {
+                        self.primes.look_up(&row.prime);
+                        self.tab = Tab::Primes;
+                    }
                     if row.missing.is_empty() {
                         ui.label("You have every part. Build it.");
                     }
@@ -738,7 +723,7 @@ impl BrowseApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use wf_relic::{Refinement, Source};
 
@@ -870,7 +855,7 @@ mod tests {
         (rows, wanted)
     }
 
-    fn known() -> Loaded {
+    pub(crate) fn known() -> Loaded {
         loaded(MasterySet::of_primes_for_test(&["Done Prime"]))
     }
 
@@ -986,7 +971,7 @@ mod tests {
         pick.for_pinned = true;
         assert_eq!(
             reason(&pick, Goal::Mastery),
-            "11% chance of Rhino Prime Systems, for a Prime on your wishlist. You have 5."
+            "11% chance of Rhino Prime Systems, for a Prime you pinned. You have 5."
         );
     }
 
