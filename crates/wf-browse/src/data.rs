@@ -3,12 +3,10 @@
 
 use crate::*;
 
-/// How often what the player owns and the open Fissures refresh while the window
-/// stays open. Mastery is re-read too, but from its daily cache; the catalogues
-/// are loaded once at launch. Matches the overlay's default
-/// `fissure_refresh_secs` (issue #100) — Fissures change on the order of
-/// minutes in-game, so the old fixed 15s bought no real freshness, just
-/// extra load on DE's server.
+/// How often to check for inventory files replaced by another process.
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Base interval for open Fissures and idle UI repaints.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Ceiling on the poll loop's failure backoff (see [`wf_data::poll::backoff_interval`]),
@@ -55,7 +53,7 @@ impl Mastery {
     }
 }
 
-/// What [`poll`] keeps current while the window is open.
+/// What [`load_and_poll`] keeps current while the window is open.
 pub(crate) struct Live {
     /// What every unmastered Prime still needs.
     pub(crate) bom_plans: Vec<wf_relic::BomPlan>,
@@ -226,10 +224,7 @@ fn last_prices(items: &ItemIndex) -> HashMap<String, PriceSummary> {
     items.all().iter().filter_map(|item| price(&item.slug)).collect()
 }
 
-/// Run [`load_data`] in the background and populate `loaded` the moment it's
-/// ready, which every tab waits for with a "Loading…" placeholder, then hand off into [`poll`]'s ongoing refresh
-/// loop for as long as the window stays open.
-#[allow(clippy::too_many_arguments)]
+/// Publish the initial data, then refresh each source independently.
 pub(crate) async fn load_and_poll(
     loaded: Arc<Mutex<Option<Loaded>>>,
     config: Config,
@@ -237,7 +232,10 @@ pub(crate) async fn load_and_poll(
     scan_notify: Arc<tokio::sync::Notify>,
     load_progress: Progress,
     scan_progress: SharedScanProgress,
+    ctx: egui::Context,
 ) {
+    let inventory = OwnedInventory::open();
+    let revision = inventory.revision();
     let LoadedData {
         index,
         mastery,
@@ -272,116 +270,124 @@ pub(crate) async fn load_and_poll(
         riven_slug_by_weapon: Arc::new(riven_slug_by_weapon),
     });
 
-    poll(PollArgs {
-        loaded,
-        index,
-        quantities,
-        account,
-        scan_notify,
-        scan_progress,
-    })
-    .await;
-}
+    ctx.request_repaint();
 
-/// [`poll`]'s inputs, bundled to keep the function under clippy's
-/// `too_many_arguments` threshold.
-pub(crate) struct PollArgs {
-    pub(crate) loaded: Arc<Mutex<Option<Loaded>>>,
-    pub(crate) index: Arc<RelicIndex>,
-    pub(crate) quantities: Arc<PartQuantities>,
-    /// The configured account id. A change wakes the loop to read that
-    /// account's mastery.
-    pub(crate) account: tokio::sync::watch::Receiver<Option<String>>,
-    /// Signaled by [`BrowseApp::spawn_scan`] once a Scan Memory run has
-    /// written fresh `owned-relics.json`/`owned-prime-parts.json`/
-    /// `rivens.json` — wakes the loop below immediately instead of leaving
-    /// every tab showing stale (often empty) data for up to [`POLL_INTERVAL`]
-    /// after a scan completes.
-    pub(crate) scan_notify: Arc<tokio::sync::Notify>,
-    /// The latest Scan Memory's step list — its last step ("Refresh tabs")
-    /// is this loop's to run and mark, on the tick `scan_notify` wakes.
-    pub(crate) scan_progress: SharedScanProgress,
-}
-
-/// Re-read the owned inventory and mastery, and re-fetch world state, every
-/// [`POLL_INTERVAL`] — or at once when a scan finishes or the account id changes
-/// — and rebuild `loaded` from them and the lazy prices fetched so far. Only the
-/// catalogues stay as loaded at launch.
-pub(crate) async fn poll(args: PollArgs) {
-    let PollArgs {
-        loaded,
-        index,
-        quantities,
-        mut account,
-        scan_notify,
-        scan_progress,
-    } = args;
     let client = wf_data::http_client();
-    // Consecutive world-state fetch failures — backs off the poll cadence
-    // instead of hammering a struggling server at a fixed interval
-    // forever (issue #100; mirrors the overlay's own worldstate refresh loop
-    // in `src/overlay.rs`).
-    let mut consecutive_failures: u32 = 0;
-    loop {
-        let interval = wf_data::poll::jitter(
-            wf_data::poll::backoff_interval(POLL_INTERVAL, consecutive_failures, POLL_RETRY_CAP),
-            POLL_JITTER,
-        );
-        let woken_by_scan = tokio::select! {
-            () = tokio::time::sleep(interval) => false,
-            Ok(()) = account.changed() => false,
-            () = scan_notify.notified() => true,
+    let profiles = wf_relic::mastery::follow(&client, &quantities, account, |account, set| {
+        let parts = {
+            let guard = lock_loaded(&loaded);
+            let Some(l) = guard.as_ref() else { return };
+            if l.mastery.account == account && *l.mastery.set == set {
+                return;
+            }
+            l.live.owned_parts.clone()
         };
-        // The scan's own "Refresh tabs" step, run by this tick.
-        let scan_step = woken_by_scan
-            .then(|| scan_progress.lock().unwrap_or_else(|p| p.into_inner()).clone())
-            .flatten();
-        if let Some(p) = &scan_step {
+        let plans = wf_relic::bom_plans(&index, &set, &quantities, &parts);
+        let rows = wf_relic::mastery_browser(&index, &set);
+        if let Some(l) = lock_loaded(&loaded).as_mut() {
+            l.live.bom_plans = plans;
+            l.mastery_rows = rows;
+            l.mastery = Mastery { account, set: Arc::new(set) };
+        }
+        ctx.request_repaint();
+    });
+    let local = poll_inventory(&inventory, revision, &scan_notify, |change| {
+        if change == InventoryRefresh::Relics {
+            let owned = inventory.relics();
+            if let Some(l) = lock_loaded(&loaded).as_mut() {
+                l.live.set_owned_relics(owned.as_ref());
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let progress = if change == InventoryRefresh::Scan {
+            scan_progress.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        } else {
+            None
+        };
+        if let Some(p) = &progress {
             p.start(scan_step::REFRESH);
         }
-        let inventory = OwnedInventory::open();
-        let (owned, owned_parts, owned_rivens) = (inventory.relics(), inventory.parts(), inventory.rivens());
-        let fissures = match wf_data::worldstate::fetch(&client).await {
-            Ok(ws) => {
-                consecutive_failures = 0;
-                ws.fissures
-            }
-            Err(e) => {
-                consecutive_failures += 1;
-                tracing::warn!(
-                    "worldstate refresh failed: {e:#} — backing off to {}s",
-                    wf_data::poll::backoff_interval(POLL_INTERVAL, consecutive_failures, POLL_RETRY_CAP).as_secs()
-                );
-                // Those still open are as open as they were.
-                lock_loaded(&loaded).as_ref().map(|l| l.live.fissures.clone()).unwrap_or_default()
-            }
-        };
-        let current_account = account.borrow_and_update().clone();
-        let (mastery, _) = Mastery::load(&client, current_account, &quantities).await;
-        let static_data = StaticData {
-            index: &index,
-            mastery: &mastery.set,
-            quantities: &quantities,
-        };
-        let fresh = Live::compute(
-            owned.as_ref(),
-            &owned_parts,
-            &owned_rivens,
-            &static_data,
+        let Some((mastery, fissures)) = lock_loaded(&loaded)
+            .as_ref()
+            .map(|l| (l.mastery.set.clone(), l.live.fissures.clone()))
+        else { return };
+        let live = Live::compute(
+            inventory.relics().as_ref(),
+            &inventory.parts(),
+            &inventory.rivens(),
+            &StaticData { index: &index, mastery: &mastery, quantities: &quantities },
             fissures,
         );
         if let Some(l) = lock_loaded(&loaded).as_mut() {
-            l.live = fresh;
-            l.mastery_rows = wf_relic::mastery_browser(&index, &mastery.set);
-            l.mastery = mastery;
+            l.live = live;
         }
-        if let Some(p) = scan_step {
-            if consecutive_failures == 0 {
-                p.done(scan_step::REFRESH, "tabs now show the new scan");
-            } else {
-                p.warn(scan_step::REFRESH, "tabs show the new scan; fissure refresh failed");
-            }
+        if let Some(p) = progress {
+            p.done(scan_step::REFRESH, "tabs now show the new scan");
             p.finish();
+        }
+        ctx.request_repaint();
+    });
+    tokio::select! {
+        _ = profiles => {}
+        _ = local => {}
+        _ = poll_fissures(&client, &loaded, &ctx) => {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InventoryRefresh {
+    Relics,
+    All,
+    Scan,
+}
+
+async fn poll_inventory(
+    inventory: &OwnedInventory,
+    mut previous: wf_relic::inventory::InventoryRevision,
+    notify: &tokio::sync::Notify,
+    mut refresh: impl FnMut(InventoryRefresh),
+) {
+    let mut tick = tokio::time::interval(INVENTORY_INTERVAL);
+    let mut last_read = tokio::time::Instant::now();
+    loop {
+        let scan = tokio::select! {
+            _ = tick.tick() => false,
+            () = notify.notified() => true,
+        };
+        let revision = inventory.revision();
+        let change = if scan {
+            InventoryRefresh::Scan
+        } else if !previous.same_parts_and_rivens(&revision) {
+            InventoryRefresh::All
+        } else if revision != previous || last_read.elapsed() >= POLL_INTERVAL {
+            InventoryRefresh::Relics
+        } else {
+            continue;
+        };
+        previous = revision;
+        refresh(change);
+        last_read = tokio::time::Instant::now();
+    }
+}
+
+async fn poll_fissures(client: &reqwest::Client, loaded: &Mutex<Option<Loaded>>, ctx: &egui::Context) {
+    let mut failures = 0;
+    loop {
+        let interval = wf_data::poll::backoff_interval(POLL_INTERVAL, failures, POLL_RETRY_CAP);
+        tokio::time::sleep(wf_data::poll::jitter(interval, POLL_JITTER)).await;
+        match wf_data::worldstate::fetch(client).await {
+            Ok(ws) => {
+                failures = 0;
+                if let Some(l) = lock_loaded(loaded).as_mut() {
+                    l.live.fissures = ws.fissures;
+                }
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                failures += 1;
+                tracing::warn!("worldstate refresh failed: {e:#}");
+            }
         }
     }
 }
@@ -419,7 +425,7 @@ pub(crate) fn startup_progress() -> Progress {
 }
 
 /// What the window opens with: the catalogues, plus a first read of mastery, the
-/// owned inventory and active Fissures, which [`poll`] keeps current. Prices
+/// owned inventory and active Fissures, which [`load_and_poll`] keeps current. Prices
 /// aren't included; each tab fetches its own (see [`LazyPrices`]).
 pub(crate) struct LoadedData {
     pub(crate) index: RelicIndex,
@@ -609,6 +615,37 @@ pub(crate) async fn load_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn inventory_tracks_local_changes_and_scan_notifications_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let inventory = OwnedInventory::at(wf_data::cache::Store::at(dir.path()));
+        let notify = tokio::sync::Notify::new();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let poll = poll_inventory(&inventory, inventory.revision(), &notify, |change| {
+            tx.send(change).unwrap();
+        });
+        let check = async {
+            tokio::time::sleep(INVENTORY_INTERVAL * 3).await;
+            assert!(events.try_recv().is_err());
+            inventory.update_relics(|owned| {
+                wf_relic::mark_seen(owned, "Neo T2", wf_relic::Refinement::Intact)
+            }).unwrap();
+            let deadline = INVENTORY_INTERVAL * 2;
+            let mut next = async |timeout| tokio::time::timeout(timeout, events.recv()).await.unwrap().unwrap();
+            assert_eq!(next(deadline).await, InventoryRefresh::Relics);
+            inventory.reset_relics().unwrap();
+            assert_eq!(next(deadline).await, InventoryRefresh::Relics);
+            inventory.update_parts(|_| true).unwrap();
+            assert_eq!(next(deadline).await, InventoryRefresh::All);
+            notify.notify_one();
+            assert_eq!(next(Duration::from_millis(50)).await, InventoryRefresh::Scan);
+        };
+        tokio::select! {
+            _ = poll => panic!("inventory polling stopped"),
+            _ = check => {}
+        }
+    }
 
     #[test]
     fn step_indices_match_the_step_table() {

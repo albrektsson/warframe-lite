@@ -19,10 +19,7 @@
 //! a local file or which website it asks (see [`progress`]). The list stays
 //! under the Settings tab's "Data sources" afterwards.
 //!
-//! What the player owns, their mastery and the open Fissures stay live after
-//! that: the same background task ([`poll`]) re-reads them every
-//! [`POLL_INTERVAL`] while the window is open, so they catch up with a scan
-//! made by the overlay without a restart.
+//! Inventory, mastery and open Fissures refresh independently after startup.
 
 mod cells;
 mod data;
@@ -91,10 +88,6 @@ pub fn run(open_settings: bool) -> eframe::Result<()> {
 
     let rt_handle = tokio::runtime::Handle::current();
     let loaded: Arc<Mutex<Option<Loaded>>> = Arc::new(Mutex::new(None));
-    // Hand-curated, so loaded once synchronously here (a local disk read, no
-    // network) rather than through the background `load_data`/`poll` path —
-    // this window is the only writer, so there's nothing else to catch up
-    // with (see ADR-0004).
     let wishlist = wf_relic::wishlist::load();
     // For fetches started by the tabs; `load_data` has its own.
     let client = wf_data::http_client();
@@ -108,26 +101,14 @@ pub fn run(open_settings: bool) -> eframe::Result<()> {
     // Loading runs in the background, so that the window opens at once. It has a
     // copy of the config from before any change made in the Settings tab.
     let settings_config = config.clone();
-    // Lets `BrowseApp::spawn_scan` wake `poll` immediately once a Scan
-    // Memory run lands fresh data, instead of leaving tabs stale for up to
-    // `POLL_INTERVAL` — see `PollArgs::scan_notify`'s docs.
     let scan_notify = Arc::new(tokio::sync::Notify::new());
     // The startup load's and the latest Scan Memory's step lists (see
     // `progress`): written by the background tasks, rendered by the UI.
     let load_progress = startup_progress();
     let scan_progress: SharedScanProgress = Arc::new(Mutex::new(None));
-    // The account id as the Settings tab has it, so `poll` can read a new account's
+    // The account id as the Settings tab has it, so the browser can read a new account's
     // mastery as soon as one is set.
     let (account, account_changes) = tokio::sync::watch::channel(config.account_id.clone());
-    rt_handle.spawn(load_and_poll(
-        loaded.clone(),
-        config,
-        account_changes,
-        scan_notify.clone(),
-        load_progress.clone(),
-        scan_progress.clone(),
-    ));
-
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("warframe-lite browse")
@@ -148,6 +129,15 @@ pub fn run(open_settings: bool) -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx, settings_config.ui.font_scale);
+            rt_handle.spawn(load_and_poll(
+                loaded.clone(),
+                config,
+                account_changes,
+                scan_notify.clone(),
+                load_progress.clone(),
+                scan_progress.clone(),
+                cc.egui_ctx.clone(),
+            ));
             Ok(Box::new(BrowseApp::new(
                 if open_settings { Tab::Settings } else { Tab::Now },
                 loaded,
@@ -218,9 +208,7 @@ struct BrowseApp {
     /// Whether Settings shows the overlay placement, which a running overlay
     /// then previews.
     placement_open: bool,
-    /// `None` until the background [`load_and_poll`] task finishes; its
-    /// `live` field is refreshed in place afterward by [`poll`] every
-    /// [`POLL_INTERVAL`].
+    /// Populated and kept current by [`load_and_poll`].
     loaded: Arc<Mutex<Option<Loaded>>>,
     /// The hand-curated equipment wishlist, loaded once at launch and
     /// written back to `wishlist.json` on every mark/unmark (ADR-0004). No
@@ -246,7 +234,7 @@ struct BrowseApp {
     /// retroactively affect the background loader/poller's own copy.
     config: Config,
     config_path: PathBuf,
-    /// Tells [`poll`] when `config`'s account id changes.
+    /// Tells [`load_and_poll`] when `config`'s account id changes.
     account: tokio::sync::watch::Sender<Option<String>>,
     /// Editable text buffer for the Settings section's account id field —
     /// doubles as the Settings tab's "account set?" readout (#72), same as
@@ -297,7 +285,7 @@ struct BrowseApp {
     polarity_icons: Option<PolarityIcons>,
     /// The Rivens tab's lazy, auto-retrying per-weapon Verdict fetch state
     /// (ADR-0020, mirrors `relic_prices` above) —
-    /// see [`lazy`]. Not shared with `load_and_poll`/`poll`: nothing
+    /// see [`lazy`]. Not shared with `load_and_poll`: nothing
     /// outside this tab's own render ever reads a Verdict.
     riven_verdicts: LazyVerdicts,
     /// Bound to `client`/`market_platform` above, but kept as its own
@@ -314,9 +302,7 @@ struct BrowseApp {
     /// filter, plus the header's placeholder price estimate ahead of the
     /// live Verdict resolving.
     riven_bulk_stats: Arc<Mutex<RivenBulkStatsState>>,
-    /// Signals `load_and_poll`'s background [`poll`] loop to wake immediately
-    /// after a Scan Memory run — see [`spawn_scan`](Self::spawn_scan) and
-    /// `PollArgs::scan_notify`'s docs.
+    /// Wake the inventory reader as soon as a scan finishes.
     scan_notify: Arc<tokio::sync::Notify>,
     /// The startup data load's step list (see [`load_data`]) — shown in
     /// place of a bare "Loading…" and kept on the Settings tab afterwards.

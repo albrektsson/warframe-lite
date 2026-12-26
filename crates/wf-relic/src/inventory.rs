@@ -38,6 +38,19 @@ const RIVENS_FILE: &str = "rivens.json";
 /// that must be told apart from "never scanned" (see [`OwnedParts::count`]).
 const PARTS_MEM_SCANNED_FILE: &str = "owned-prime-parts-mem-scanned.json";
 
+/// Identity of the files behind an inventory snapshot.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InventoryRevision {
+    relics: Option<(std::time::SystemTime, u64)>,
+    parts_and_rivens: [Option<(std::time::SystemTime, u64)>; 3],
+}
+
+impl InventoryRevision {
+    pub fn same_parts_and_rivens(&self, other: &Self) -> bool {
+        self.parts_and_rivens == other.parts_and_rivens
+    }
+}
+
 /// Handle onto the persisted owned inventory (see the module doc).
 #[derive(Debug, Clone)]
 pub struct OwnedInventory {
@@ -58,6 +71,15 @@ impl OwnedInventory {
     /// An inventory in a store of the caller's choosing — for tests.
     pub fn at(store: Store) -> Self {
         Self { store }
+    }
+
+    /// Compare inventory files without parsing their contents on every tick.
+    pub fn revision(&self) -> InventoryRevision {
+        let files = [PARTS_FILE, PARTS_MEM_SCANNED_FILE, RIVENS_FILE];
+        InventoryRevision {
+            relics: self.store.revision(RELICS_FILE),
+            parts_and_rivens: files.map(|name| self.store.revision(name)),
+        }
     }
 
     /// Owned relics, or `None` if none have ever been scanned.

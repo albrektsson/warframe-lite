@@ -42,7 +42,7 @@ const FRAME_CAP: u64 = 900_000;
 /// It can also be [`unknown`](Self::unknown): no account id, or no profile to
 /// read. That is not the same as having mastered nothing, so there is no
 /// `Default`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterySet {
     /// Why nothing is known, if nothing is.
     unknown_because: Option<String>,
@@ -194,6 +194,43 @@ pub async fn load(
     match load_cached(client, account_id, catalogue).await {
         Ok((set, origin)) => (set, Some(origin)),
         Err(e) => (MasterySet::unknown(format!("{e:#}")), None),
+    }
+}
+
+/// Follow account changes after the initial load. Recheck the daily cache
+/// independently of world state, cancelling obsolete lookups on a switch.
+pub async fn follow(
+    client: &reqwest::Client,
+    catalogue: &PartQuantities,
+    mut account: tokio::sync::watch::Receiver<Option<String>>,
+    mut publish: impl FnMut(Option<String>, MasterySet),
+) {
+    let mut immediate = false;
+    loop {
+        let id = account.borrow().clone();
+        tokio::select! {
+            biased;
+            changed = account.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let next = account.borrow_and_update().clone();
+                immediate = next.is_some();
+                let why = if immediate { "loading mastery" } else { "no account id is set" };
+                publish(next, MasterySet::unknown(why));
+            }
+            (set, _) = async {
+                if !immediate {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+                load(client, id.as_deref(), catalogue).await
+            }, if id.is_some() => {
+                if matches!(account.has_changed(), Ok(false)) {
+                    publish(id, set);
+                }
+                immediate = false;
+            }
+        }
     }
 }
 
@@ -415,6 +452,34 @@ mod tests {
         assert_eq!(MasterySet::unknown("").status("Bo Prime"), None);
         assert_eq!(MasterySet::of_primes_for_test(&[]).status("Bo Prime"), Some(false));
         assert_eq!(MasterySet::of_primes_for_test(&["Bo Prime"]).status("Bo Prime Handle"), Some(true));
+    }
+
+    #[tokio::test]
+    async fn changing_account_invalidates_mastery_before_loading_and_clearing_disables_it() {
+        let (tx, rx) = tokio::sync::watch::channel(Some("old".to_string()));
+        let client = wf_data::http_client();
+        let quantities = PartQuantities::empty();
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let profiles = follow(&client, &quantities, rx, |id, set| {
+            send.send((id, set.unknown_because().unwrap().to_string())).unwrap();
+        });
+        let check = async {
+            tx.send(Some("new".into())).unwrap();
+            let (id, reason) = events.recv().await.unwrap();
+            assert_eq!(id.as_deref(), Some("new"));
+            assert_eq!(reason, "loading mastery");
+            let (id, reason) = events.recv().await.unwrap();
+            assert_eq!(id.as_deref(), Some("new"));
+            assert!(reason.contains("catalogue"));
+            tx.send(None).unwrap();
+            let (id, reason) = events.recv().await.unwrap();
+            assert!(id.is_none());
+            assert_eq!(reason, "no account id is set");
+        };
+        tokio::select! {
+            _ = profiles => panic!("profile refresh stopped"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(2), check) => result.unwrap(),
+        }
     }
 
     #[tokio::test]

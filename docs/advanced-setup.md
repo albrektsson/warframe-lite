@@ -66,6 +66,14 @@ it, set it manually — find it at `warframe.com/api/user-data`:
 wf-lite set-account <id>
 ```
 
+The running overlay checks for saved account changes every second. Both the
+reward screen and relic picker use the updated mastery. The browser and
+overlay recheck the daily profile cache every minute while an account is set.
+Changing the account does not switch the locally saved inventory.
+
+Once the browser finishes loading, it checks local inventory files every
+second. New scans appear even while the Fissure service is unavailable.
+
 ## mem-scan
 
 `wf-lite mem-scan` reads Foundry/relic/equipment state straight out of the

@@ -127,6 +127,14 @@ impl Store {
         Self { dir: dir.into() }
     }
 
+    /// Detect atomic replacements even if two writes have the same timestamp.
+    pub fn revision(&self, name: &str) -> Option<(SystemTime, u64)> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = std::fs::metadata(self.dir.join(name)).ok()?;
+        Some((meta.modified().ok()?, meta.ino()))
+    }
+
     /// Persist `value` under `name` with the current timestamp.
     pub fn save<V: Serialize>(&self, name: &str, value: &V) -> Result<()> {
         let wrapped = StampedRef { value, fetched_at: now_unix() };

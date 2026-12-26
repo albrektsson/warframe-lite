@@ -16,7 +16,7 @@ use relic_grid_watch::{RelicGrid, RelicGridWatch, Scan};
 use relic_labels::{RelicJudge, RelicLabels};
 use reward_watch::{settle_rewards, RewardWatch, MIN_REWARDS};
 
-use crate::catalogues::{load_mastery, load_vaulted, mastery_with};
+use crate::catalogues::{live_mastery, load_mastery, load_vaulted, mastery_with, LiveMastery};
 use crate::relics::{print_reward_table, reward_rows};
 use crate::screen::SharedScreen;
 
@@ -621,7 +621,7 @@ pub(crate) async fn start_relic_watch(
         .ok()
         .map(Arc::new);
     let quantities = part_quantities.clone().unwrap_or_else(|| Arc::new(wf_relic::PartQuantities::empty()));
-    let mastery = Arc::new(mastery_with(config, client, &quantities).await);
+    let mastery = mastery_with(config, client, &quantities).await;
     println!(
         "  relic auto-detect: ON ({} items; {} relics; {} cached prices; {}; watching {})",
         index.len(),
@@ -631,6 +631,8 @@ pub(crate) async fn start_relic_watch(
         ee_log.display()
     );
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
+
+    let mastery = live_mastery(config, client.clone(), quantities.clone(), mastery);
 
     // Background price pre-warm (see `prewarm_new_tiers` and `run_overlay`'s
     // renderer loop): needs a relic's reward pool.
@@ -790,8 +792,8 @@ async fn relic_watch_loop(
             tokio::join!(settle_rewards(names.clone(), || rewards.read(), show), rewards.evaluate(&names));
         let evals = rewards.evaluate(&names).await;
         let rows = rewards.rows(&evals);
-        if let Some(best) = wf_relic::best_pick(&evals, &rewards.mastery) {
-            tracing::info!("reward screen captured — best pick = {}", rows[best].name);
+        if let Some(best) = rows.iter().find(|row| row.best_pick) {
+            tracing::info!("reward screen captured — best pick = {}", best.name);
         }
         screen.show_reward(seen, rows);
     }
@@ -804,7 +806,7 @@ struct RewardScanner {
     index: Arc<wf_relic::ItemIndex>,
     market: MarketClient,
     cache: Arc<wf_relic::PriceCache>,
-    mastery: Arc<wf_relic::MasterySet>,
+    mastery: LiveMastery,
     vaulted: HashMap<String, bool>,
 }
 
@@ -843,7 +845,7 @@ impl RewardScanner {
         // while the overlay runs.
         let owned_parts = wf_relic::OwnedInventory::open().parts();
         let wishlist = wf_relic::wishlist::load();
-        reward_rows(evals, &self.mastery, &owned_parts, &wishlist)
+        reward_rows(evals, &self.mastery.borrow(), &owned_parts, &wishlist)
     }
 }
 

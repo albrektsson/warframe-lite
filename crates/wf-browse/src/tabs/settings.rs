@@ -42,7 +42,7 @@ fn checkboxes_ui(ui: &mut egui::Ui, title: &str, selected: &mut HashSet<String>,
 }
 
 /// The latest Scan Memory run's step list, shared between the UI (which
-/// starts a run and renders it) and [`poll`] (which runs its last step).
+/// starts a run and renders it) and [`load_and_poll`] (which runs its last step).
 pub(crate) type SharedScanProgress = Arc<Mutex<Option<Progress>>>;
 
 /// Best-effort: open KDE's global-shortcuts settings module.
@@ -61,7 +61,7 @@ pub(crate) fn open_kde_shortcuts(status: &mut String) {
 }
 
 /// Scan Memory's steps, in order — indices into [`scan_progress_steps`]'s
-/// step list (see [`run_memory_scan`]; the last one is run by [`poll`]).
+/// step list (see [`run_memory_scan`]; the last one is run by [`load_and_poll`]).
 pub(crate) mod scan_step {
     pub const FIND_GAME: usize = 0;
     pub const READ_TOKEN: usize = 1;
@@ -92,7 +92,7 @@ pub(crate) fn scan_progress_steps() -> Progress {
             ("Decode & save rivens", "riven catalogue: local cache, else WFCD on raw.githubusercontent.com"),
             ("Decode & save owned relics", "relic names: local cache, else WFCD on raw.githubusercontent.com"),
             ("Decode & save Prime Parts", "part quantities: local cache, else WFCD on raw.githubusercontent.com"),
-            ("Refresh tabs", "re-read local files + fissures from DE's world state (api.warframe.com)"),
+            ("Refresh tabs", "re-read local inventory files"),
         ],
     )
 }
@@ -128,7 +128,7 @@ pub(crate) fn apply_scan_stage(progress: &Progress, stage: wf_mem::ScanStage) {
 /// every stage to `progress`. Returns a one-line summary, or the first
 /// error (every `wf_mem` error is passed through verbatim, e.g. the exact
 /// `sudo setcap` hint). On error the failing step is marked and the run
-/// finished; on success the last step ("Refresh tabs") is left for [`poll`].
+/// finished; on success the last step ("Refresh tabs") is left for [`load_and_poll`].
 pub(crate) async fn run_memory_scan(
     client: &reqwest::Client,
     saved_account: Option<&str>,

@@ -10,10 +10,11 @@ use wf_overlay::layer::{Cover, CoverSurface};
 use wf_overlay::render::Font;
 use wf_overlay::{RelicLabel, RelicMark};
 use wf_relic::{
-    ItemIndex, MasterySet, PartQuantities, PicksInView, PriceCache, PriceOpts, PrimePart, Refinement, RelicContext,
+    ItemIndex, PartQuantities, PicksInView, PriceCache, PriceOpts, PrimePart, Refinement, RelicContext,
     RelicIndex,
 };
 
+use crate::catalogues::LiveMastery;
 use crate::screen::SharedScreen;
 
 /// Relic prices move slowly and a page of cards is dozens of them, so a day-old
@@ -35,7 +36,7 @@ const JUDGE_AGAIN: Duration = Duration::from_secs(1);
 
 /// Judges which of the relics in the picker to run.
 pub(crate) struct RelicJudge {
-    mastery: Arc<MasterySet>,
+    mastery: LiveMastery,
     quantities: Arc<PartQuantities>,
     /// Market slugs by part.
     slugs: HashMap<PrimePart, String>,
@@ -43,7 +44,7 @@ pub(crate) struct RelicJudge {
 }
 
 impl RelicJudge {
-    pub(crate) fn new(mastery: Arc<MasterySet>, quantities: Arc<PartQuantities>, items: &ItemIndex) -> Self {
+    pub(crate) fn new(mastery: LiveMastery, quantities: Arc<PartQuantities>, items: &ItemIndex) -> Self {
         let slugs = items
             .all()
             .iter()
@@ -55,11 +56,12 @@ impl RelicJudge {
 
     fn judge(&mut self, in_view: Vec<RelicKey>, relics: &RelicIndex, prices: &PriceCache) -> &PicksInView {
         let stands = self.judged.as_ref().is_some_and(|(at, of, _)| at.elapsed() < JUDGE_AGAIN && *of == in_view);
-        if !stands {
+        if !stands || self.mastery.has_changed().unwrap_or(false) {
+            let mastery = self.mastery.borrow_and_update().clone();
             let inventory = wf_relic::OwnedInventory::open();
             let ctx = RelicContext {
                 index: relics,
-                mastery: &self.mastery,
+                mastery: &mastery,
                 quantities: &self.quantities,
                 owned_parts: &inventory.parts(),
             };
