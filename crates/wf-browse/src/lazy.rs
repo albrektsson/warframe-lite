@@ -91,6 +91,11 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
             .collect()
     }
 
+    /// Store a value that another map's fetch brought along.
+    pub fn put(&self, key: &str, value: Option<V>) {
+        self.land(key, value, FetchStatus::Ok, Instant::now());
+    }
+
     /// Fetch whichever of `needed` — `(key, market slug)` pairs — are due, on
     /// `rt`. `lookup` is only called if some are; it runs the batch, typically
     /// through [`fetch_batch`], reporting each result as it lands. Cheap enough

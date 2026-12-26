@@ -47,9 +47,8 @@ impl SellView {
         });
     }
 
-    /// The relics to list, each with its price from `price` — which may have
-    /// arrived since `picks` was ranked, so ranking by price is redone here.
-    fn rows(&self, picks: Vec<RelicPick>, price: impl Fn(&RelicPick) -> Lazy<u32>) -> Vec<(RelicPick, Lazy<u32>)> {
+    /// The relics to list, each with its price from `price`.
+    fn rows(&self, picks: Vec<RelicPick>, price: impl Fn(&RelicPick) -> SellPrice) -> Vec<(RelicPick, SellPrice)> {
         let mut rows: Vec<_> = picks
             .into_iter()
             .filter(|p| tier_matches(&self.tiers, wf_relic::tier_of(&p.display)))
@@ -58,16 +57,13 @@ impl SellView {
                 SellFilter::PureSell => p.unmastered.is_empty(),
                 SellFilter::StillHasValue => !p.unmastered.is_empty(),
             })
-            .map(|mut p| {
+            .map(|p| {
                 let price = price(&p);
-                if let Lazy::Ready(plat) = price {
-                    p.plat = plat;
-                }
                 (p, price)
             })
             .collect();
         match self.sort {
-            SellSort::Price => rows.sort_by(|(a, _), (b, _)| wf_relic::rank_order(a, b)),
+            SellSort::Price => rows.sort_by_key(|(p, price)| std::cmp::Reverse((price.rank(), p.unmastered.len()))),
             SellSort::Owned => rows.sort_by_key(|(p, _)| std::cmp::Reverse(p.count)),
             SellSort::Unmastered => rows.sort_by_key(|(p, _)| std::cmp::Reverse(p.unmastered.len())),
             SellSort::Alphabetical => rows.sort_by(|(a, _), (b, _)| a.display.cmp(&b.display)),
@@ -127,18 +123,21 @@ impl BrowseApp {
         }
 
         let rows = self.sell.rows(picks, |p| match relic_slug(&index, &p.display) {
-            Some(slug) => self.relics_plan_relic_prices.get(&slug),
-            None => Lazy::Ready(p.plat),
+            Some(slug) => {
+                SellPrice { offer: self.offers.get(&slug), ask: self.relics_plan_relic_prices.get(&slug) }
+            }
+            None => SellPrice { offer: Lazy::Ready(None), ask: Lazy::Ready(p.plat) },
         });
         if show_if_filtered_empty(ui, &rows) {
             return;
         }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("sell_grid").num_columns(8).striped(true).show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
+            egui::Grid::new("sell_grid").num_columns(9).striped(true).show(ui, |ui| {
                 ui.strong("relic");
                 ui.strong("owned");
-                ui.strong("plat");
+                ui.strong("best offer");
+                ui.strong("listed from");
                 ui.strong("unmastered");
                 ui.strong("worst-off part");
                 ui.strong("part owned");
@@ -149,7 +148,8 @@ impl BrowseApp {
                 for (p, price) in &rows {
                     ui.label(&p.display);
                     ui.label(p.count.to_string());
-                    ui.label(lazy_price_str(*price));
+                    ui.label(offer_str(price.offer));
+                    ui.label(lazy_price_str(price.ask));
                     if mastery_known {
                         ui.label(p.unmastered.len().to_string());
                     } else {
@@ -185,15 +185,18 @@ mod tests {
     }
 
     fn listed(view: &SellView) -> Vec<String> {
-        // Only Neo C3's price has arrived, after the picks were ranked.
-        let price = |p: &RelicPick| if p.display == "Neo C3" { Lazy::Ready(Some(30)) } else { Lazy::Loading };
+        // Axi A1 is listed high but nobody buys it; Lith B2's price is on its way.
+        let price = |p: &RelicPick| match p.display.as_str() {
+            "Axi A1" => SellPrice { offer: Lazy::Ready(None), ask: Lazy::Ready(Some(60)) },
+            "Neo C3" => SellPrice { offer: Lazy::Ready(Some(5)), ask: Lazy::Ready(Some(8)) },
+            _ => SellPrice { offer: Lazy::Loading, ask: Lazy::Loading },
+        };
         view.rows(picks(), price).into_iter().map(|(p, _)| p.display).collect()
     }
 
     #[test]
-    fn a_price_that_just_arrived_counts_toward_the_order() {
-        let view = SellView::default();
-        assert_eq!(listed(&view)[0], "Neo C3");
+    fn what_a_buyer_offers_ranks_above_what_sellers_ask() {
+        assert_eq!(listed(&SellView::default()), ["Neo C3", "Axi A1", "Lith B2"]);
     }
 
     #[test]

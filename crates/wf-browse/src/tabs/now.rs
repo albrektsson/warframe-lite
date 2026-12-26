@@ -11,7 +11,7 @@ use crate::*;
 const SHORT_LIST: usize = 3;
 
 /// How many of the best-ranked candidates get a fresh price. The rest are
-/// ranked by the last price known, so opening the window doesn't ask
+/// ranked by the last price known, if there is one, so opening the window doesn't ask
 /// warframe.market about everything the player owns.
 const FRESH_PRICES: usize = 6;
 
@@ -44,6 +44,8 @@ struct NowPrices<'a> {
     parts: &'a LazyPrices,
     relics: &'a LazyPrices,
     sets: &'a LazyPrices,
+    /// By market slug, unlike the others.
+    offers: &'a LazyPrices,
 }
 
 /// The fresh prices the tab's rows need, per map in [`NowPrices`].
@@ -91,7 +93,7 @@ struct Missing {
 struct SellRow {
     name: String,
     count: u32,
-    price: Lazy<u32>,
+    price: SellPrice,
 }
 
 /// What to do with one relic, part or Prime.
@@ -147,8 +149,25 @@ impl<'a> Now<'a> {
     fn known(&self, fetched: Lazy<u32>, slug: &str) -> Option<Option<u32>> {
         match fetched {
             Lazy::Ready(price) => Some(price),
-            Lazy::Loading => self.l.last_prices.get(slug).copied(),
+            Lazy::Loading => self.l.last_prices.get(slug).map(|last| last.lowest_sell),
         }
+    }
+
+    /// The best known price to sell at, to rank by. `None` if nobody is known
+    /// to buy or sell it.
+    fn sell_rank(&self, price: SellPrice, slug: &str) -> Option<SellRank> {
+        let last = self.l.last_prices.get(slug);
+        let offer = match price.offer {
+            Lazy::Ready(offer) => offer,
+            Lazy::Loading => last.and_then(|last| last.highest_buy),
+        };
+        let ask = self.known(price.ask, slug).flatten();
+        (offer.is_some() || ask.is_some()).then_some((offer, ask))
+    }
+
+    /// Whether there isn't even an old price to rank by.
+    fn never_priced(&self, price: SellPrice, slug: &str) -> bool {
+        price.offer == Lazy::Loading && !self.l.last_prices.contains_key(slug)
     }
 
     fn reward_price(&self, name: &str) -> Option<Option<u32>> {
@@ -230,24 +249,32 @@ impl<'a> Now<'a> {
             return Vec::new();
         }
         let ctx = self.ctx();
-        let mut candidates: Vec<(u32, SellRow, Option<&RelicInfo>)> = Vec::new();
+        let mut candidates: Vec<(SellRank, SellRow, Option<&RelicInfo>)> = Vec::new();
         for relic in self.l.index.all() {
             let Some(count) = self.owned_copies(&relic.display).filter(|count| *count > 0) else { continue };
             let slug = relic.slug();
-            let price = self.prices.relics.get(&slug);
-            let Some(Some(plat)) = self.known(price, &slug) else { continue };
-            if wf_relic::needed_parts(relic, &ctx).is_empty()
-                && !wf_relic::has_valuable_rare(relic, &self.reward_prices)
+            let price = SellPrice { offer: self.prices.offers.get(&slug), ask: self.prices.relics.get(&slug) };
+            if !wf_relic::needed_parts(relic, &ctx).is_empty()
+                || wf_relic::has_valuable_rare(relic, &self.reward_prices)
             {
-                candidates.push((plat, SellRow { name: relic.display.clone(), count, price }, Some(relic)));
+                continue;
+            }
+            if self.never_priced(price, &slug) {
+                wanted.relics.push((slug.clone(), slug.clone()));
+            }
+            if let Some(rank) = self.sell_rank(price, &slug) {
+                candidates.push((rank, SellRow { name: relic.display.clone(), count, price }, Some(relic)));
             }
         }
         for (part, count) in self.l.live.owned_parts.iter().filter(|(_, count)| *count > 0) {
             let label = wf_relic::reward_label(&part);
             let Some(slug) = self.slug(&part).filter(|_| ctx.mastery.is_mastered(&part.prime)) else { continue };
-            let price = self.prices.parts.get(&label);
-            if let Some(Some(plat)) = self.known(price, slug) {
-                candidates.push((plat, SellRow { name: part.to_string(), count, price }, None));
+            let price = SellPrice { offer: self.prices.offers.get(slug), ask: self.prices.parts.get(&label) };
+            if self.never_priced(price, slug) {
+                wanted.parts.push((label, slug.clone()));
+            }
+            if let Some(rank) = self.sell_rank(price, slug) {
+                candidates.push((rank, SellRow { name: part.to_string(), count, price }, None));
             }
         }
         candidates.sort_by(|(a, x, _), (b, y, _)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
@@ -328,7 +355,8 @@ impl<'a> Now<'a> {
         } else if wf_relic::has_valuable_rare(relic, &prices) {
             ("Save for a squad", format!("Nothing you need, but its rare drop is valuable. {have}"))
         } else {
-            ("Sell", format!("Nothing you need. {have} Relic price: {price}."))
+            let price = SellPrice { offer: self.prices.offers.get(&slug), ask: self.prices.relics.get(&slug) };
+            ("Sell", format!("Nothing you need. {have} {}.", sell_str(price)))
         }
     }
 
@@ -370,7 +398,11 @@ impl<'a> Now<'a> {
         };
         match self.l.mastery.set.status(&part.prime) {
             None => ("Mastery unknown", format!("{have} Price: {price}.")),
-            Some(true) if owned.unwrap_or(0) > 0 => ("Sell", format!("Already mastered. {have} Price: {price}.")),
+            Some(true) if owned.unwrap_or(0) > 0 => {
+                let offer = self.slug(part).map_or(Lazy::Ready(None), |slug| self.prices.offers.get(slug));
+                let ask = self.prices.parts.get(&wf_relic::reward_label(part));
+                ("Sell", format!("Already mastered. {have} {}.", sell_str(SellPrice { offer, ask })))
+            }
             Some(true) => ("Skip", format!("Already mastered. {have}")),
             Some(false) if owned.is_some_and(|n| Some(n) >= self.l.quantities.get(part)) => {
                 ("Keep", format!("You need it to build {}. {have}", part.prime))
@@ -409,6 +441,14 @@ impl<'a> Now<'a> {
             _ => "",
         };
         Some(format!("{}, {}{kind}, {} min left", best.mission_type, best.node, best.minutes_left()))
+    }
+}
+
+/// What a sale brings, in words.
+fn sell_str(price: SellPrice) -> String {
+    match price.offer {
+        Lazy::Ready(None) => format!("No buyer right now, listed from {}", lazy_price_str(price.ask)),
+        offer => format!("Best offer {}", offer_str(offer)),
     }
 }
 
@@ -617,6 +657,7 @@ impl BrowseApp {
             parts: &self.part_prices,
             relics: &self.relics_plan_relic_prices,
             sets: &self.relics_plan_set_prices,
+            offers: &self.offers,
         };
         let Some((rows, unknown, scanned)) = self.loaded_or_placeholder(ui, |l| {
             let now = Now::new(l, &prices, &self.wishlist);
@@ -689,7 +730,7 @@ impl BrowseApp {
             for row in &rows.sell {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(ACCENT, &row.name);
-                    ui.label(format!("listed from {}, you have {}", lazy_price_str(row.price), row.count));
+                    ui.label(format!("{}. You have {}.", sell_str(row.price), row.count));
                 });
             }
         });
@@ -810,15 +851,20 @@ mod tests {
             part_market: Arc::new(HashMap::new()),
             index: Arc::new(index),
             item_slugs: Arc::new(item_slugs(&item_index)),
-            last_prices: Arc::new(prices.iter().map(|(name, plat)| (slug(name), Some(*plat))).collect()),
+            last_prices: Arc::new(prices.iter().map(|(name, plat)| (slug(name), listed_at(*plat))).collect()),
             item_index: Arc::new(item_index),
             riven_slug_by_weapon: Arc::new(HashMap::new()),
         }
     }
 
+    /// Listed at `plat`, with no buyer.
+    fn listed_at(plat: u32) -> PriceSummary {
+        PriceSummary { lowest_sell: Some(plat), ..Default::default() }
+    }
+
     fn rows_of(view: &NowView, l: &Loaded) -> (NowRows, Wanted) {
         let none = LazyPrices::default();
-        let prices = NowPrices { rewards: &none, parts: &none, relics: &none, sets: &none };
+        let prices = NowPrices { rewards: &none, parts: &none, relics: &none, sets: &none, offers: &none };
         let mut wanted = Wanted::default();
         let rows = view.rows(&Now::new(l, &prices, &wf_relic::Wishlist::new()), &mut wanted);
         (rows, wanted)
@@ -878,6 +924,28 @@ mod tests {
     }
 
     #[test]
+    fn sell_puts_a_buyers_offer_above_a_higher_asking_price() {
+        let l = known();
+        let none = LazyPrices::default();
+        let offers = LazyPrices::of(&[("done_prime_grip", Some(3)), ("axi_s2_relic", None)]);
+        let prices = NowPrices { rewards: &none, parts: &none, relics: &none, sets: &none, offers: &offers };
+        let sell = Now::new(&l, &prices, &wf_relic::Wishlist::new()).sell(&mut Wanted::default());
+        assert_eq!(sell.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Done Prime Grip", "Axi S2"]);
+        assert_eq!(sell_str(sell[0].price), "Best offer 3p");
+        assert_eq!(sell_str(sell[1].price), "No buyer right now, listed from …");
+    }
+
+    #[test]
+    fn sell_asks_for_a_price_only_where_there_never_was_one() {
+        let mut l = known();
+        let wanted_relics = |l: &Loaded| rows_of(&NowView::default(), l).1.relics;
+        assert!(wanted_relics(&l).iter().all(|(slug, _)| slug == "axi_s2_relic"));
+        l.last_prices = Arc::new(HashMap::new());
+        assert!(wanted_relics(&l).iter().any(|(slug, _)| slug == "axi_s2_relic"));
+        assert!(rows_of(&NowView::default(), &l).0.sell.is_empty());
+    }
+
+    #[test]
     fn unknown_mastery_never_suggests_selling_or_finishing() {
         let (rows, _) = rows_of(&NowView::default(), &loaded(MasterySet::unknown("down")));
         assert!(rows.sell.is_empty() && rows.finish.is_empty());
@@ -927,7 +995,7 @@ mod tests {
         let l = known();
         let none = LazyPrices::default();
         let cheap = LazyPrices::of(&[("Done Prime Chassis Blueprint", Some(5))]);
-        let prices = NowPrices { rewards: &cheap, parts: &none, relics: &none, sets: &none };
+        let prices = NowPrices { rewards: &cheap, parts: &none, relics: &none, sets: &none, offers: &none };
         let rows = NowView::default().rows(&Now::new(&l, &prices, &wf_relic::Wishlist::new()), &mut Wanted::default());
         assert!(rows.sell.iter().any(|r| r.name == "Neo V8"), "its rare is no longer worth a squad");
     }

@@ -151,9 +151,9 @@ pub(crate) struct Loaded {
     /// Market slug of every item, by the part its name stands for; a Prime's
     /// Set is its part "Set".
     pub(crate) item_slugs: Arc<HashMap<PrimePart, String>>,
-    /// The price each market slug had when it was last looked up, however long
-    /// ago: good enough to rank by until a fresh one arrives.
-    pub(crate) last_prices: Arc<HashMap<String, Option<u32>>>,
+    /// What each market slug cost and fetched when it was last looked up,
+    /// however long ago: good enough to rank by until fresh prices arrive.
+    pub(crate) last_prices: Arc<HashMap<String, PriceSummary>>,
     /// warframe.market's riven-eligible weapon catalogue, `game_ref` (=
     /// [`DecodedRiven::weapon_unique_name`]) → market slug — for the Rivens
     /// tab's lazy Verdict fetch target set (see
@@ -276,9 +276,9 @@ pub(crate) fn item_slugs(items: &ItemIndex) -> HashMap<PrimePart, String> {
 }
 
 /// See [`Loaded::last_prices`].
-fn last_prices(items: &ItemIndex) -> HashMap<String, Option<u32>> {
+fn last_prices(items: &ItemIndex) -> HashMap<String, PriceSummary> {
     let cache = wf_relic::price_cache();
-    let price = |slug: &String| Some((slug.clone(), cache.get(slug)?.value.lowest_sell));
+    let price = |slug: &String| Some((slug.clone(), cache.get(slug)?.value));
     items.all().iter().filter_map(|item| price(&item.slug)).collect()
 }
 

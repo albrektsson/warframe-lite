@@ -16,9 +16,13 @@ struct OrdersResponse {
 
 #[derive(Debug, Deserialize)]
 struct Order {
+    /// For the whole trade of `per_trade` items.
     platinum: u32,
-    #[serde(default = "one")]
-    quantity: u32,
+    #[serde(default = "one", rename = "perTrade")]
+    per_trade: u32,
+    /// A relic's refinement, among others.
+    #[serde(default)]
+    subtype: Option<String>,
     /// "sell" or "buy".
     #[serde(rename = "type")]
     order_type: String,
@@ -37,7 +41,8 @@ fn one() -> u32 {
     1
 }
 
-/// A condensed price summary computed from the live order book.
+/// A condensed price summary computed from the live order book: platinum per
+/// item, and for a relic, per Intact one.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PriceSummary {
     /// Lowest sell price among sellers who are online or in-game.
@@ -84,31 +89,34 @@ impl MarketClient {
 }
 
 /// An order counts toward pricing only if it is visible and its owner is
-/// reachable for a trade right now.
+/// reachable for a trade right now. A refined relic is another item, with a price
+/// of its own.
 fn is_active(o: &Order) -> bool {
-    o.visible && matches!(o.user.status.as_str(), "ingame" | "online")
+    !matches!(o.subtype.as_deref(), Some("exceptional" | "flawless" | "radiant"))
+        && o.visible
+        && matches!(o.user.status.as_str(), "ingame" | "online")
 }
 
 fn summarize(orders: &[Order]) -> PriceSummary {
     let mut summary = PriceSummary::default();
     for o in orders.iter().filter(|o| is_active(o)) {
+        let per_trade = o.per_trade.max(1);
         match o.order_type.as_str() {
             "sell" => {
                 summary.active_sellers += 1;
                 summary.lowest_sell = Some(match summary.lowest_sell {
-                    Some(cur) => cur.min(o.platinum),
-                    None => o.platinum,
+                    Some(cur) => cur.min(o.platinum.div_ceil(per_trade)),
+                    None => o.platinum.div_ceil(per_trade),
                 });
             }
             "buy" => {
                 summary.highest_buy = Some(match summary.highest_buy {
-                    Some(cur) => cur.max(o.platinum),
-                    None => o.platinum,
+                    Some(cur) => cur.max(o.platinum / per_trade),
+                    None => o.platinum / per_trade,
                 });
             }
             _ => {}
         }
-        let _ = o.quantity; // reserved for future volume-aware pricing
     }
     summary
 }
@@ -120,7 +128,8 @@ mod tests {
     fn order(platinum: u32, order_type: &str, status: &str, visible: bool) -> Order {
         Order {
             platinum,
-            quantity: 1,
+            per_trade: 1,
+            subtype: None,
             order_type: order_type.to_string(),
             visible,
             user: OrderUser {
@@ -158,6 +167,18 @@ mod tests {
         assert_eq!(s.lowest_sell, Some(45));
         assert_eq!(s.highest_buy, Some(25));
         assert_eq!(s.active_sellers, 2);
+    }
+
+    #[test]
+    fn a_bundle_is_priced_per_item_and_a_refined_relic_is_left_out() {
+        let json = r#"{"data":[
+            {"platinum":120,"perTrade":6,"quantity":30,"subtype":"intact","type":"sell","visible":true,"user":{"status":"online"}},
+            {"platinum":25,"perTrade":1,"quantity":8,"subtype":"intact","type":"sell","visible":true,"user":{"status":"online"}},
+            {"platinum":60,"perTrade":6,"quantity":300,"subtype":"intact","type":"buy","visible":true,"user":{"status":"ingame"}},
+            {"platinum":80,"perTrade":1,"quantity":1,"subtype":"radiant","type":"buy","visible":true,"user":{"status":"ingame"}}
+        ]}"#;
+        let s = summarize(&serde_json::from_str::<OrdersResponse>(json).unwrap().data);
+        assert_eq!((s.lowest_sell, s.highest_buy), (Some(20), Some(10)));
     }
 
     #[test]

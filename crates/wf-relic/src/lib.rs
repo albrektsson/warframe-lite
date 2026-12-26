@@ -45,7 +45,7 @@ pub use regions::{
 pub use relic_names::{RelicIdentity, RelicNameIndex};
 pub use relics::{
     active_tier_reward_names, expected_value, farm_picks, farm_reward_names, mastery_browser,
-    mastery_plan, rank as rank_relics, rank_order, sell_picks, tier_of, vaulted_rewards, EvRefinement,
+    mastery_plan, rank as rank_relics, sell_picks, tier_of, vaulted_rewards, EvRefinement,
     FarmPick, MasteryEntry, PartsOwnedSummary, PrimePartGroup, PrimePlan, PrimeRelicSource,
     RelicContext, RelicIndex, RelicInfo, RelicPick, RelicReward,
 };
@@ -72,7 +72,7 @@ pub type PriceCache = wf_data::cache::KeyedCache<PriceSummary>;
 /// Load the shared on-disk price cache every price lookup (relic or reward)
 /// reads from and writes back to.
 pub fn price_cache() -> PriceCache {
-    PriceCache::load("prices.json")
+    PriceCache::load("prices-v2.json")
 }
 
 /// A disk-backed cache of per-Riven-type Floor/Ceiling/Verdict results,

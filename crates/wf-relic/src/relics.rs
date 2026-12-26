@@ -236,7 +236,7 @@ fn worst_off_part(
 
 /// The order picks rank in by value: highest plat first, then most unmastered
 /// rewards.
-pub fn rank_order(a: &RelicPick, b: &RelicPick) -> std::cmp::Ordering {
+fn rank_order(a: &RelicPick, b: &RelicPick) -> std::cmp::Ordering {
     b.plat
         .unwrap_or(0)
         .cmp(&a.plat.unwrap_or(0))

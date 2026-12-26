@@ -112,6 +112,37 @@ pub(crate) fn lazy_price_str(price: Lazy<u32>) -> String {
     }
 }
 
+/// A best offer and lowest asking price that order what to sell, best last.
+pub(crate) type SellRank = (Option<u32>, Option<u32>);
+
+/// What selling something brings: the best offer from a buyer who is online
+/// now, and the lowest price others ask for it. An asking price alone can be one
+/// seller's wish, so any offer ranks above none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SellPrice {
+    pub(crate) offer: Lazy<u32>,
+    pub(crate) ask: Lazy<u32>,
+}
+
+impl SellPrice {
+    /// Sorts the best price to sell at last.
+    pub(crate) fn rank(&self) -> SellRank {
+        let known = |price| match price {
+            Lazy::Ready(plat) => plat,
+            Lazy::Loading => None,
+        };
+        (known(self.offer), known(self.ask))
+    }
+}
+
+/// The best buyer's offer: `"…"` until it's known, `"no buyer"` without one.
+pub(crate) fn offer_str(offer: Lazy<u32>) -> String {
+    match offer {
+        Lazy::Ready(None) => "no buyer".to_string(),
+        offer => lazy_price_str(offer),
+    }
+}
+
 /// The price cell for `key`: its lazily fetched price if it's one of `targets`,
 /// else `"—"`, since there is nothing on the market to ask about.
 pub(crate) fn target_price_str(prices: &LazyPrices, targets: &PriceTargets, key: &str) -> String {

@@ -49,6 +49,7 @@ use tabs::{
 };
 use theme::*;
 use wf_data::config::Config;
+use wf_data::market::PriceSummary;
 use wf_data::worldstate::Fissure;
 use wf_relic::{
     DecodedRiven, DucatPick, EquipmentCategory, EvRefinement, FarmPick, ItemIndex, MasteryEntry,
@@ -371,6 +372,8 @@ struct BrowseApp {
     reward_prices: LazyPrices,
     /// The Ducats tab's prices, by [`wf_relic::reward_label`].
     part_prices: LazyPrices,
+    /// The best buyer's offer by market slug, filled by every price fetch.
+    offers: LazyPrices,
     /// Handle onto `main`'s tokio runtime, so the Relics EV tab can spawn an
     /// on-demand price fetch from inside `eframe::App::ui` (which runs
     /// synchronously on the UI thread, unlike [`load_and_poll`]/[`poll`]).
@@ -504,6 +507,7 @@ impl BrowseApp {
             relics_plan_set_prices,
             reward_prices: LazyPrices::default(),
             part_prices: LazyPrices::default(),
+            offers: LazyPrices::default(),
             rt_handle,
             client,
             market_platform,
@@ -556,13 +560,24 @@ impl BrowseApp {
     /// Every tab that shows prices calls this every frame it renders (ADR-0012).
     fn ensure_lazy_prices(&self, needed: Vec<(String, String)>, map: &LazyPrices) {
         let (client, platform) = (self.client.clone(), self.market_platform.clone());
+        let offers = self.offers.clone();
         map.ensure(&self.rt_handle, needed, |due, landing| async move {
             let market = wf_data::market::MarketClient::new(client, platform);
             let cache = wf_relic::price_cache();
-            lazy::fetch_batch(due, price_lookup(&cache, &market), |key, plat, status| {
-                landing.land(key, plat, status)
-            })
-            .await;
+            let ask = price_lookup(&cache, &market);
+            let lookup = |slug: String| {
+                let ask = ask(slug.clone());
+                let (cache, offers) = (&cache, &offers);
+                async move {
+                    let result = ask.await;
+                    // Nothing cached means the fetch failed, not that nobody buys.
+                    if let Some(price) = cache.get(&slug) {
+                        offers.put(&slug, price.value.highest_buy);
+                    }
+                    result
+                }
+            };
+            lazy::fetch_batch(due, lookup, |key, plat, status| landing.land(key, plat, status)).await;
             cache.save();
         });
     }
