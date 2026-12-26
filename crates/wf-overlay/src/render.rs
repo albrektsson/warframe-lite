@@ -191,6 +191,8 @@ pub struct RelicLabel {
     pub right: i32,
     pub top: i32,
     pub mark: Option<RelicMark>,
+    /// The Radiant relic to use up in a group that only runs those.
+    pub spare_rad: bool,
     pub vaulted: bool,
     pub plat: Option<u32>,
 }
@@ -207,6 +209,7 @@ pub fn render_relic_labels(labels: &[RelicLabel], (width, height): (u32, u32), s
                 RelicMark::Best => ("BEST".to_string(), BG, MASTERED),
                 RelicMark::SaveForSquad => ("SQUAD".to_string(), TEXT, BG),
             }),
+            label.spare_rad.then(|| ("RAD".to_string(), BG, WISHLIST)),
             label.vaulted.then(|| ("VLT".to_string(), VAULTED, BG)),
             label.plat.map(|plat| (format!("{plat}p"), PLAT, BG)),
         ];

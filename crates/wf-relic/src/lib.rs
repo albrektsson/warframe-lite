@@ -55,7 +55,7 @@ pub use riven_pricing::{
 };
 pub use run_pick::{
     has_valuable_rare, is_rare_drop, needed_parts, picks_in_view, pinned_primes, run_picks, Goal, PicksInView, RunPick,
-    RunWish, Squad,
+    RunWish, Squad, WORTH_A_RANDOM_RUN,
 };
 pub use wishlist::Wishlist;
 

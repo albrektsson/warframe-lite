@@ -144,7 +144,7 @@ impl RelicLabels {
         let plat = |slug: &str| self.prices.get(slug)?.value.lowest_sell;
         let vaulted = |slug: &str| self.items.by_slug(slug).is_some_and(|item| item.vaulted);
         let scale = cards.first().map_or(1.0, |c| c.name.h as f32 / NAME_H);
-        let mut labels: Vec<_> = cards.iter().filter_map(|card| label(card, &self.slug(card)?, mark(&card.key, &picks), vaulted, plat)).collect();
+        let mut labels: Vec<_> = cards.iter().filter_map(|card| label(card, &self.slug(card)?, &picks, vaulted, plat)).collect();
         labels.sort_by_key(|l| (l.top, l.right));
 
         let next = (!labels.is_empty()).then_some((labels, window, opacity));
@@ -218,7 +218,7 @@ fn mark(key: &RelicKey, picks: &PicksInView) -> Option<RelicMark> {
 fn label(
     card: &RelicCard,
     slug: &str,
-    mark: Option<RelicMark>,
+    picks: &PicksInView,
     vaulted: impl Fn(&str) -> bool,
     plat: impl Fn(&str) -> Option<u32>,
 ) -> Option<RelicLabel> {
@@ -230,12 +230,13 @@ fn label(
     let label = RelicLabel {
         right: from_centre(name.x, name.w, CORNER.0),
         top: from_centre(name.y, name.h, CORNER.1),
-        mark,
+        mark: mark(&card.key, picks),
+        spare_rad: picks.spare_rad.as_ref() == Some(&card.key),
         vaulted: vaulted(slug),
         plat: has_own_price(card).then(|| plat(slug)).flatten(),
     };
     let list_top = wf_relic::RelicGridRegions::default_calibration().list_top as f32 * scale;
-    ((label.mark.is_some() || label.vaulted || label.plat.is_some()) && label.top as f32 >= list_top).then_some(label)
+    ((label.mark.is_some() || label.spare_rad || label.vaulted || label.plat.is_some()) && label.top as f32 >= list_top).then_some(label)
 }
 
 /// Draw `labels`, given in window coordinates, on a canvas just covering them.
@@ -268,10 +269,10 @@ mod tests {
 
     #[test]
     fn labels_sit_in_the_cards_corner_at_any_size() {
-        let at = |name| label(&card(Refinement::Intact, name), "neo_n11_relic", None, |_| true, |_| Some(12)).unwrap();
+        let at = |name| label(&card(Refinement::Intact, name), "neo_n11_relic", &PicksInView::default(), |_| true, |_| Some(12)).unwrap();
         // Name centred on (1000, 700): the card's corner is up and to the right.
         let full = at(Rect { x: 875, y: 658, w: 250, h: 84 });
-        assert_eq!(full, RelicLabel { right: 1106, top: 503, mark: None, vaulted: true, plat: Some(12) });
+        assert_eq!(full, RelicLabel { right: 1106, top: 503, mark: None, spare_rad: false, vaulted: true, plat: Some(12) });
         let half = at(Rect { x: 437, y: 329, w: 126, h: 42 });
         assert_eq!((half.right, half.top), (553, 252));
     }
@@ -280,16 +281,29 @@ mod tests {
     fn a_refined_relic_gets_no_price_and_an_unremarkable_one_no_label() {
         let name = Rect { x: 875, y: 658, w: 250, h: 84 };
         let radiant = card(Refinement::Radiant, name);
-        let both = label(&radiant, "", None, |_| true, |_| Some(12)).unwrap();
+        let none = PicksInView::default();
+        let both = label(&radiant, "", &none, |_| true, |_| Some(12)).unwrap();
         assert_eq!((both.vaulted, both.plat), (true, None));
-        assert_eq!(label(&radiant, "", None, |_| false, |_| Some(12)), None);
-        assert_eq!(label(&card(Refinement::Intact, name), "", None, |_| false, |_| None), None);
-        assert!(label(&radiant, "", Some(RelicMark::Best), |_| false, |_| None).is_some());
+        assert_eq!(label(&radiant, "", &none, |_| false, |_| Some(12)), None);
+        assert_eq!(label(&card(Refinement::Intact, name), "", &none, |_| false, |_| None), None);
+    }
+
+    #[test]
+    fn a_relic_can_be_both_best_and_the_spare_rad() {
+        let radiant = card(Refinement::Radiant, Rect { x: 875, y: 658, w: 250, h: 84 });
+        let marks = |best: bool, spare: bool| {
+            let key = |marked: bool| marked.then(|| radiant.key.clone());
+            let picks = PicksInView { best: key(best), spare_rad: key(spare), ..Default::default() };
+            label(&radiant, "", &picks, |_| false, |_| None).map(|l| (l.mark, l.spare_rad))
+        };
+        assert_eq!(marks(true, true), Some((Some(RelicMark::Best), true)));
+        assert_eq!(marks(false, true), Some((None, true)));
+        assert_eq!(marks(true, false), Some((Some(RelicMark::Best), false)));
     }
 
     #[test]
     fn a_card_whose_corner_is_out_of_view_gets_no_label() {
-        let at = |y| label(&card(Refinement::Intact, Rect { x: 875, y, w: 250, h: 84 }), "", None, |_| true, |_| None);
+        let at = |y| label(&card(Refinement::Intact, Rect { x: 875, y, w: 250, h: 84 }), "", &PicksInView::default(), |_| true, |_| None);
         assert!(at(427).is_some(), "top row, not scrolled");
         assert!(at(380).is_none());
     }
@@ -297,7 +311,7 @@ mod tests {
     #[test]
     fn a_cover_spans_its_labels_and_nothing_more() {
         let Ok(font) = wf_overlay::load_font() else { return };
-        let at = |right, top| RelicLabel { right, top, mark: None, vaulted: true, plat: Some(12) };
+        let at = |right, top| RelicLabel { right, top, mark: None, spare_rad: false, vaulted: true, plat: Some(12) };
         let cover = cover(&[at(300, 270), at(2000, 1080)], (1920, 40), 1.0, &font);
         assert_eq!((cover.x, cover.y), (1920 + 150, 40 + 270));
         assert_eq!((cover.canvas.width, cover.canvas.height), (1850, 900));

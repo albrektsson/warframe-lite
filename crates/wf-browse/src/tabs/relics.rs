@@ -2,13 +2,9 @@
 
 use std::cmp::Reverse;
 
-use wf_relic::{Goal, OwnedEntry, OwnedRelics, Refinement, RunPick, RunWish, Squad};
+use wf_relic::{Goal, OwnedEntry, OwnedRelics, Refinement, RunPick, RunWish, Squad, WORTH_A_RANDOM_RUN};
 
 use crate::*;
-
-/// A needed part less likely than this is one to get with a squad, however many
-/// copies there are.
-const WORTH_A_RANDOM_RUN: f32 = 0.10;
 
 const RELIC_TIERS: [&str; 6] = ["Lith", "Meso", "Neo", "Axi", "Requiem", "Vanguard"];
 

@@ -15,6 +15,10 @@ pub const SAVE_FOR_SQUAD_PLAT: u32 = 40;
 /// dropping a part for one; below it, any needed part counts.
 pub const MIN_PINNED_CHANCE: f32 = 0.10;
 
+/// A needed part less likely than this is one to get with a squad, however many
+/// copies there are.
+pub const WORTH_A_RANDOM_RUN: f32 = 0.10;
+
 /// Copies to keep of a relic whose rare drop is needed: a Radiant share drops it
 /// 34% of the time, so about three runs' worth.
 pub const COPIES_FOR_SQUAD: u32 = 3;
@@ -103,12 +107,15 @@ pub fn pinned_primes(wishlist: &crate::Wishlist) -> HashSet<String> {
 pub struct PicksInView {
     /// The one to run among strangers, if any is worth more than another.
     pub best: Option<(String, Refinement)>,
+    /// The Radiant one to use up when everyone brings a different one: the least
+    /// valuable of those with nothing needed and no valuable rare drop.
+    pub spare_rad: Option<(String, Refinement)>,
     /// Better kept for a Radiant share.
     pub save_for_squad: HashSet<(String, Refinement)>,
 }
 
 /// Judge the relics `in_view` against each other: for mastery, or if none
-/// that can be run now helps with that, for platinum.
+/// that can be run now has a fair chance of helping with that, for platinum.
 pub fn picks_in_view(
     in_view: &[(String, Refinement)],
     owned: &OwnedRelics,
@@ -131,10 +138,21 @@ pub fn picks_in_view(
     };
     let key = |p: &RunPick| (p.display.clone(), p.refinement);
     let for_mastery = ranked(Goal::Mastery);
-    let best = for_mastery.iter().find(|p| !p.save_for_squad && p.needed_chance > 0.0).map(key).or_else(|| {
-        ranked(Goal::Platinum).iter().find(|p| !p.save_for_squad && p.plat.is_some_and(|plat| plat > 0.0)).map(key)
-    });
-    PicksInView { best, save_for_squad: for_mastery.iter().filter(|p| p.save_for_squad).map(key).collect() }
+    let for_plat = ranked(Goal::Platinum);
+    let best = for_mastery
+        .iter()
+        .find(|p| !p.save_for_squad && p.needed_chance >= WORTH_A_RANDOM_RUN)
+        .or_else(|| for_plat.iter().find(|p| !p.save_for_squad && p.plat.is_some_and(|plat| plat > 0.0)))
+        .map(key);
+    let is_spare_rad = |p: &&RunPick| {
+        ctx.mastery.is_known()
+            && p.refinement == Refinement::Radiant
+            && !p.save_for_squad
+            && p.needed.is_empty()
+            && p.plat.is_some()
+    };
+    let spare_rad = for_plat.iter().filter(is_spare_rad).min_by(|a, b| cmp_plat(a.plat, b.plat)).map(key);
+    PicksInView { best, spare_rad, save_for_squad: for_mastery.iter().filter(|p| p.save_for_squad).map(key).collect() }
 }
 
 fn ranked(
@@ -470,6 +488,52 @@ mod tests {
         assert_eq!(world.in_view(&["Axi S2"]).0.unwrap(), "Axi S2");
         world.prices.clear();
         assert_eq!(world.in_view(&["Axi S2"]).0, None, "nothing known to go by");
+    }
+
+    #[test]
+    fn a_slim_chance_of_a_needed_part_does_not_beat_platinum() {
+        let mut world = World::new();
+        world.own("Neo K2", Refinement::Intact, COPIES_FOR_SQUAD + 1);
+        world.prices.insert("Done Prime Grip".into(), Some(30));
+        world.index = RelicIndex::new(vec![
+            relic("Neo K2", [FILLER, FILLER, FILLER, FILLER, FILLER, "Nekros Prime Systems Blueprint"]),
+            relic("Axi S2", [FILLER, FILLER, FILLER, FILLER, "Done Prime Grip", FILLER]),
+        ]);
+        assert_eq!(world.in_view(&["Neo K2", "Axi S2"]), (Some("Axi S2".into()), vec![]));
+    }
+
+    #[test]
+    fn the_spare_rad_is_the_least_valuable_radiant_with_nothing_needed() {
+        let mut world = World::new();
+        world.index = RelicIndex::new(vec![
+            relic("Neo A1", [FILLER, FILLER, FILLER, FILLER, "Done Prime Grip", FILLER]),
+            relic("Neo B2", ["Done Prime Grip", FILLER, FILLER, FILLER, "Done Prime Grip", FILLER]),
+            relic("Neo C3", [FILLER, FILLER, FILLER, "Rhino Prime Neuroptics Blueprint", FILLER, FILLER]),
+            relic("Neo D4", [FILLER, FILLER, FILLER, FILLER, FILLER, "Done Prime Chassis Blueprint"]),
+            relic("Neo E5", [FILLER, FILLER, FILLER, FILLER, FILLER, "Done Prime Grip"]),
+        ]);
+        world.pinned.insert("Rhino Prime".into());
+        let spare = |world: &World, view: &[(&str, Refinement)]| {
+            let ctx = RelicContext {
+                index: &world.index,
+                mastery: &world.mastery,
+                quantities: &world.quantities,
+                owned_parts: &world.parts,
+            };
+            let view: Vec<_> = view.iter().map(|(code, refinement)| (code.to_string(), *refinement)).collect();
+            picks_in_view(&view, &world.owned, &world.prices, &ctx, &world.pinned).spare_rad.map(|(code, _)| code)
+        };
+        use Refinement::{Intact, Radiant};
+        let view =
+            [("Neo B2", Radiant), ("Neo A1", Radiant), ("Neo C3", Radiant), ("Neo D4", Radiant), ("Neo E5", Intact)];
+        assert_eq!(spare(&world, &view).unwrap(), "Neo A1");
+        assert_eq!(spare(&world, &view[2..]), None, "needed, valuable, and not Radiant");
+
+        world.mastery = MasterySet::unknown("no account id");
+        assert_eq!(spare(&world, &view), None, "any of them might be needed");
+        world.mastery = MasterySet::of_primes_for_test(&["Done Prime"]);
+        world.prices.clear();
+        assert_eq!(spare(&world, &view), None, "nothing known to go by");
     }
 
     #[test]
