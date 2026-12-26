@@ -144,7 +144,6 @@ impl Screen {
     }
 
     /// How opaque to draw things over the game; `None` if the overlay is hidden.
-    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
     pub(crate) fn opacity(&self) -> Option<f32> {
         self.visible.then_some(self.settings.opacity)
     }
@@ -158,7 +157,6 @@ impl Screen {
     }
 
     /// A reward screen was read at `now`.
-    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
     pub(crate) fn show_reward(&mut self, now: Instant, rows: Vec<RewardRow>) {
         self.reward = Some((now, rows));
     }
@@ -170,7 +168,6 @@ impl Screen {
     }
 
     /// Progress of a running relic scan; `None` once it ends.
-    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
     pub(crate) fn set_scan(&mut self, progress: Option<ScanProgress>) {
         self.scan = progress;
     }

@@ -37,22 +37,10 @@ click or invocation, no separate confirmation prompt):
   isolation — see `wf-tray`'s own module docs) and folds the outcome into
   its tooltip and status line.
 
-## Build-time presence vs. consent
+## Consent
 
-`mem-scan` is part of `wf-lite`'s default build
-([ADR-0016](adr/0016-mem-scan-is-default-compiled-not-opt-in.md)), so a bare
-`cargo build --release` already includes it; the `mem-scan` cargo feature
-still exists so tests/CI can build without it:
-
-```
-cargo build --release                                            # includes mem-scan (default)
-cargo build --release --no-default-features --features mem-scan  # explicit, equivalent
-cargo build --release --no-default-features                      # excludes the mem-scan CLI subcommand
-```
-
-Building the code in is not consent to run it — running `wf-lite mem-scan`
-(or clicking Scan Memory) at all **is** the explicit in-the-moment consent
-this feature assumes; it doesn't prompt separately either way.
+Running `wf-lite mem-scan` (or clicking Scan Memory) at all **is** the explicit
+in-the-moment consent this feature assumes; it doesn't prompt separately.
 
 ## `CAP_SYS_PTRACE`
 

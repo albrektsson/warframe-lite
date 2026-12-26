@@ -24,23 +24,12 @@ use wf_config::Config;
 use wf_data::{http_client, worldstate};
 use wf_data::market::MarketClient;
 
-// The real OCR/relic-grid-scan pipeline (`ocr_enabled.rs`) when the `ocr`
-// cargo feature is compiled in, or a friendly "not compiled in" stand-in
-// (`ocr_disabled.rs`) otherwise — see the root Cargo.toml's `ocr` feature
-// and README.md. Both expose the same `pub(crate)` surface, so dispatch
-// below and `run_overlay` never need their own `#[cfg]` branches.
-#[cfg(feature = "ocr")]
-#[path = "ocr_enabled.rs"]
-mod ocr;
-#[cfg(not(feature = "ocr"))]
-#[path = "ocr_disabled.rs"]
-mod ocr;
 mod account;
 mod catalogues;
 mod demo;
 mod game_log;
-#[cfg(feature = "mem-scan")]
 mod mem_scan;
+mod ocr;
 mod overlay;
 mod relics;
 mod screen;
@@ -115,7 +104,6 @@ async fn main() -> Result<()> {
         Some("inventory-grid-file") => return ocr::inventory_grid_file().await,
         Some("relic-scan") => return ocr::relic_scan(&config).await,
         Some("reward-png") => return demo::reward_png(&config).await,
-        #[cfg(feature = "mem-scan")]
         Some("mem-scan") => return mem_scan::mem_scan_cmd(&config).await,
         _ => {}
     }
@@ -192,12 +180,10 @@ DIAGNOSTICS
     relic-guide-png       Render the relic-guide panel to a PNG (offscreen)
 
 Config: ~/.config/warframe-lite/config.toml   Docs: README.md
+
+MEMORY SCAN (running it is your live confirmation, see ADR-0013)
+    mem-scan              Read Foundry + Riven state from the live game via memory-reading
 "
-    );
-    #[cfg(feature = "mem-scan")]
-    print!(
-        "\nPHASE 4 (default-compiled; running it is your live confirmation, see ADR-0013)\n    \
-         mem-scan               Read Foundry + Riven state from the live game via memory-reading\n"
     );
 }
 

@@ -4,10 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "wf-browse"
-path = "src/main.rs"
-
 [dependencies]
 wf-config.workspace = true
 wf-data.workspace = true
@@ -20,7 +16,6 @@ wf-mem.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 tokio.workspace = true
 # glow backend keeps the GUI pure-Rust with no
 # system GTK/Qt dev dependency; winit/glutin dlopen libxkbcommon / libGL /

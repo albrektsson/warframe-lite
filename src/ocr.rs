@@ -1,10 +1,4 @@
-//! Real implementation of `wf-lite`'s OCR-dependent commands and the live
-//! overlay's reward-picker auto-detection, compiled in when the `ocr` cargo
-//! feature is on (see the root `Cargo.toml`'s `ocr` feature and README.md).
-//! This module and [`crate`]'s `ocr_disabled.rs` (picked via `#[cfg]`/
-//! `#[path]` in `main.rs`) expose the same public surface — the disabled
-//! variant is a friendly "not compiled in" stand-in — so callers (dispatch
-//! in `main`, `run_overlay`) never need to know which one they got.
+//! `wf-lite`'s OCR commands, and the live overlay's relic auto-detection.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -561,9 +555,7 @@ pub(crate) struct PrewarmCtx {
 
 /// Bring up relic auto-detection (reward-screen watch + owned-relic/
 /// Prime-Part grid scans) if OCR, an EE.log, and the item catalogue are all
-/// available — the OCR-feature counterpart of `run_overlay`'s "Relic
-/// auto-detection" block, extracted here so the `ocr`-feature-off build
-/// (`ocr_disabled.rs`'s stub of the same name) can stand in for it wholesale.
+/// available.
 /// Returns the shared pricing context the renderer loop uses for
 /// fissure-start price pre-warming, or `None` if any prerequisite is missing
 /// (auto-detect stays off; the rest of the overlay runs normally).

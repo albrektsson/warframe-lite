@@ -12,7 +12,6 @@ pub mod owned_rivens;
 pub mod part_market;
 pub mod part_quantities;
 pub mod prime_part;
-#[cfg(feature = "grid-scan")]
 pub mod regions;
 pub mod relic_names;
 pub mod relics;
@@ -40,7 +39,6 @@ pub use owned_rivens::OwnedRivens;
 pub use part_market::{resolve as part_market_info, PartMarketInfo};
 pub use part_quantities::{EquipmentCategory, PartQuantities, CATEGORY_ORDER};
 pub use prime_part::{inventory_prime_part, prime_part, reward_label, PrimePart};
-#[cfg(feature = "grid-scan")]
 pub use regions::{
     InventoryGridRegions, InventorySlot, Rect, RelicGridRegions, RelicSlot, RewardRegions,
 };

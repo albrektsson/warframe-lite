@@ -119,9 +119,7 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
     }
 
     // Relic auto-detection: needs tesseract, an EE.log, and the item catalogue.
-    // Delegates to the `ocr` module — the real implementation when the `ocr`
-    // feature is compiled in, a friendly "OFF" stub otherwise (see its
-    // module docs). Built before the renderer loop below so the renderer can
+    // Built before the renderer loop below so the renderer can
     // wire up background fissure-start price pre-warming (`prewarm_ctx`)
     // from the same catalogues/cache/market that block already loads.
     let prewarm_ctx: Option<ocr::PrewarmCtx> =

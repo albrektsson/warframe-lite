@@ -4,11 +4,8 @@
 //! the test asserts a healthy fraction of known relics still resolve.
 //!
 //! It drives the real `wf-lite relic-grid-file` command rather than reaching
-//! into the binary's internals, and **self-skips** when the environment can't
-//! run OCR — the binary was built with `--no-default-features` (dropping the
-//! `ocr` feature, on by default since ADR-0017), or there's no cached relic
-//! catalogue (a fresh CI box has neither) — so the suite stays green there.
-//! Run it locally with a default `cargo test` and a populated
+//! into the binary's internals, and **self-skips** when there is no cached relic
+//! catalogue, as on a fresh CI box. Run it locally with a populated
 //! `~/.cache/warframe-lite/`.
 
 use std::path::PathBuf;
@@ -31,18 +28,6 @@ Neo N13 24, Neo D2 21, Neo I2 20, Neo T3 20, Neo C2 18, Neo K5 15, Neo C7 14,
 Neo S14 14, Neo E2 12, Neo G3 12, Neo L2 12, Neo C3 11, Neo N14 11, Neo Z6 11,
 Neo B7 10, Neo C6 10, Neo N15 10, Neo S17 10, Neo A11 9, Neo A16 9, Neo B6 9";
 
-/// Whether this test binary was compiled with OCR (the `ocr` feature, on by
-/// default per ADR-0017) at all — without it, `relic-grid-file` is the
-/// `ocr_disabled.rs` stand-in (see `src/main.rs`'s `mod ocr;`) and can't
-/// produce a real scan result. Pre-#71 this checked for a `tesseract` CLI
-/// binary on `PATH`; ADR-0008 switched `wf-ocr` to in-process FFI linking
-/// against `libtesseract`/`libleptonica`, so there's no CLI invocation (or
-/// `WF_TESSERACT` override) to probe anymore — whether OCR exists in this
-/// build is a compile-time fact.
-fn ocr_available() -> bool {
-    cfg!(feature = "ocr")
-}
-
 /// The scanner reads the relic catalogue from the disk cache; without it the
 /// command would need the network, which a CI box doesn't have.
 fn catalogue_cached() -> bool {
@@ -56,8 +41,8 @@ fn fixture(name: &str) -> PathBuf {
 /// Scan `image` with `wf-lite relic-grid-file`. One frame may leave a few of
 /// the `expected` cards unread, but must not get any wrong.
 fn assert_reads(image: &str, flags: &[&str], expected: &str) {
-    if !ocr_available() || !catalogue_cached() {
-        eprintln!("skipping: OCR not compiled in (built with --no-default-features) or cached catalogue unavailable");
+    if !catalogue_cached() {
+        eprintln!("skipping: no cached relic catalogue");
         return;
     }
     let out = Command::new(env!("CARGO_BIN_EXE_wf-lite"))

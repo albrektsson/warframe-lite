@@ -9,14 +9,8 @@
 //! exception (delete-only, user-initiated, see ADR-0010), for entries the
 //! scanner itself can never observe as depleted.
 //!
-//! [`run`] is the entry point both the standalone `wf-browse` binary (kept
-//! for dev/embedding) and the merged `wf-lite` binary call — `wf-lite`'s
-//! `browse` subcommand runs this in-process rather than spawning a separate
-//! browse process (see ticket #69).
-//!
-//! It does not initialize a `tracing` subscriber itself — the process that
-//! owns `main` does that once, since a second `tracing_subscriber::fmt()
-//! ...init()` call in the same process would panic.
+//! [`run`] is what `wf-lite`'s `browse` subcommand calls. `wf-lite` sets up
+//! `tracing`; this crate only logs to it.
 //!
 //! The relic catalogue, mastery, and Sell/Farm-tab prices are loaded once, but
 //! never block the window from opening: [`run`] shows it immediately and
@@ -89,41 +83,13 @@ fn config_modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Open the browse window and run its event loop until closed.
+/// Open the browse window and run its event loop until closed. Must be called
+/// from within a tokio runtime, which its background loading runs on.
 pub fn run() -> eframe::Result<()> {
     let config_path = Config::default_path().unwrap_or_else(|_| PathBuf::from("config.toml"));
     let config = Config::load(&config_path).unwrap_or_default();
 
-    // Reuse the caller's tokio runtime when there already is one — the
-    // shipped `wf-lite browse`/`settings` path: `main`'s `#[tokio::main]`
-    // runtime is already driving this call via `block_on` (see
-    // `run_browse`'s docs in `src/main.rs`) — rather than nesting a second
-    // owned `Runtime` inside it. A nested `Runtime` dropped while still
-    // inside an outer runtime's async context panics ("Cannot drop a
-    // runtime in a context where blocking is not allowed") the instant this
-    // function returns and a local `Runtime` would go out of scope — which
-    // used to happen on every window close. The standalone `wf-browse`
-    // binary (a plain, non-async `fn main`, kept for `cargo run -p
-    // wf-browse`) has no outer runtime to borrow, so it falls back to
-    // owning one here. `_owned_rt` is never dropped before `run_native`
-    // returns, so the background loader/poller spawned below — and any
-    // on-demand price fetch the Relics EV tab spawns via `rt_handle` — keep
-    // running for as long as the window stays open; its later drop is safe
-    // in that fallback case since that path is never itself inside an
-    // async context.
-    let _owned_rt;
-    let rt_handle = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            _owned_rt = None;
-            handle
-        }
-        Err(_) => {
-            let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
-            let handle = rt.handle().clone();
-            _owned_rt = Some(rt);
-            handle
-        }
-    };
+    let rt_handle = tokio::runtime::Handle::current();
     let loaded: Arc<Mutex<Option<Loaded>>> = Arc::new(Mutex::new(None));
     // Hand-curated, so loaded once synchronously here (a local disk read, no
     // network) rather than through the background `load_data`/`poll` path —

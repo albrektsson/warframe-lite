@@ -24,8 +24,7 @@
 //! found yet in memory) skips it, so retrying while waiting for the game to
 //! finish loading isn't penalized.
 //!
-//! Only linked into `wf-lite` behind its `mem-scan` cargo feature (see the
-//! workspace `Cargo.toml`); invoking the `mem-scan` subcommand at all **is**
+//! Invoking `wf-lite`'s `mem-scan` subcommand at all **is**
 //! the explicit in-the-moment consent this crate's design assumes — it never
 //! prompts for confirmation itself.
 

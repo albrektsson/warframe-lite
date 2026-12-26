@@ -4,16 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "wf-tray"
-path = "src/main.rs"
-
 [dependencies]
 wf-capture.workspace = true
 wf-config.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 # "signal" (SIGTERM/SIGINT handling, see `run`'s cleanup task) on top of the
 # workspace-wide feature set.
 tokio = { workspace = true, features = ["signal"] }

@@ -55,7 +55,6 @@ pub(crate) async fn detect_account_cmd(config: &Config, config_path: &std::path:
         format!("{} candidate id(s) in EE.log but none verified as {name}", scan.candidates.len())
     };
 
-    #[cfg(feature = "mem-scan")]
     let log_outcome = {
         println!("  {log_outcome} — reading it from the running game's memory instead");
         let mem_outcome = match wf_mem::scan_account_id() {

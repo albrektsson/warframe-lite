@@ -4084,7 +4084,6 @@ dependencies = [
  "reqwest",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "wf-cache",
  "wf-config",
  "wf-data",
@@ -4223,7 +4222,6 @@ dependencies = [
  "libc",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "wf-capture",
  "wf-config",
 ]

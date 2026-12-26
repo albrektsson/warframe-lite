@@ -27,7 +27,7 @@ A single Cargo workspace of focused crates:
 - **wf-overlay** — a dependency-light canvas/renderer and the `wlr-layer-shell`
   display.
 - **wf-tray** — an optional system-tray companion (`ksni`, pure-Rust DBus
-  StatusNotifierItem; separate binary) that waits for the game and supervises the
+  StatusNotifierItem) that waits for the game and supervises the
   overlay, with a menu for the app's modes.
 - **warframe-lite** (root bin `wf-lite`) — orchestration + subcommands.
 

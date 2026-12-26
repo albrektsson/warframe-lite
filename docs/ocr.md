@@ -1,10 +1,6 @@
 # OCR / relic-grid scanning
 
-The relic OCR features are part of `wf-lite`'s **default build** (the `ocr`
-cargo feature — see
-[ADR-0017](adr/0017-ocr-is-default-compiled-not-opt-in.md); it reverses
-#71's old opt-in pattern, since the automatic reward picker is the app's
-main point). They cover:
+The relic OCR features cover:
 
 - The overlay's automatic reward picker (the 2–4 rewards ranked by plat
   price, mastery emblems) and owned-relic/Prime-Part grid scanning (the Void
@@ -18,22 +14,13 @@ main point). They cover:
 - The `ocr`, `ocr-file`, `relic-file`, `relic-scan`, `relic-grid-file`, and
   `inventory-grid-file` CLI commands.
 
-Building with `--no-default-features` (or `--no-default-features --features
-mem-scan`) drops the `ocr` feature instead — those commands then print a
-short message pointing at a rebuild instead of failing to compile or
-erroring confusingly, and the overlay (`wf-lite overlay`/`wf-lite tray`)
-still runs normally — fissures, the control socket, and manual reward
-evaluation (`wf-lite relic`) all work, just without automatic reward/relic
-detection.
-
 ## Building
 
 ```
 cargo build --release
 ```
 
-Needs, at build time (unless you drop OCR via `--no-default-features
---features mem-scan`):
+Needs, at build time:
 
 - `tesseract-devel`/`libtesseract-dev`-style headers
 - `leptonica-devel`/`libleptonica-dev`-style headers
@@ -46,11 +33,6 @@ shells out to a `tesseract` CLI. The built binary needs those two shared
 libraries present at *runtime*, not the CLI on `PATH`.
 
 ## Runtime libraries
-
-Only needed if your binary was built with the `ocr` feature (the default) —
-skip this if you built with `--no-default-features --features mem-scan`;
-the reward picker and OCR commands just tell you so instead of failing
-confusingly.
 
 | Distro | Command |
 |---|---|

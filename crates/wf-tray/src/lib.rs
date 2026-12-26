@@ -8,20 +8,14 @@
 //! detects the account id, and quits — a single control point for the app's
 //! modes.
 //!
-//! [`run`] is the entry point both the standalone `wf-tray` binary (kept for
-//! dev/embedding) and the merged `wf-lite` binary call — `wf-lite`'s bare
-//! invocation and its `tray` subcommand both run this in-process, on the
-//! same tokio runtime, rather than spawning a separate tray process (see
-//! ticket #69). It supervises the overlay (and the settings/browse windows
+//! [`run`] is what `wf-lite` calls for its `tray` subcommand and when it is
+//! given none. It supervises the overlay (and the settings/browse windows
 //! opened from its menu) as separate *child processes* rather than embedding
 //! them, so a GUI crash can't take the tray or the overlay down with it, and
 //! the overlay can be started/stopped independently as the game
 //! appears/disappears.
 //!
-//! It does not initialize a `tracing` subscriber itself — the process that
-//! owns `main` (the standalone `wf-tray` binary, or `wf-lite`) does that
-//! once, since a second `tracing_subscriber::fmt()...init()` call in the
-//! same process would panic.
+//! `wf-lite` sets up `tracing`; this crate only logs to it.
 
 use std::path::PathBuf;
 use std::process::Child;
@@ -426,25 +420,8 @@ impl ksni::Tray for WfTray {
 }
 
 /// The binary to re-exec for a subcommand (`overlay`, `browse`,
-/// `detect-account`, `mem-scan`): this process's own executable.
-///
-/// Before the single-binary merge (#69) this looked for a sibling `wf-lite`
-/// next to `wf-tray`, falling back to `PATH` — necessary because the tray
-/// and the overlay/GUI subcommands lived in separate installed binaries. Now
-/// that `wf-tray`'s tray logic is reachable *from* `wf-lite` itself (the
-/// merged binary's `tray` subcommand, and its default bare invocation, both
-/// call [`run`] in-process), the binary that understands those subcommands is simply whichever executable is currently running — hence
-/// `current_exe()` rather than a name lookup. This is a self-re-exec, not a
-/// sibling-binary spawn.
-///
-/// Falls back to bare `wf-lite` (`PATH`) if `current_exe()` fails, matching
-/// the old behavior's last resort.
-///
-/// Note: the standalone `wf-tray` binary (kept for dev/embedding, see the
-/// crate docs) doesn't itself parse subcommands, so this only fully works
-/// when `run` is running inside `wf-lite` — the merged, distributed binary.
-/// Standalone `wf-tray` is for tray UI development, not full end-to-end
-/// supervision; use `wf-lite tray` (or a bare `wf-lite`) for that.
+/// `detect-account`, `mem-scan`): this process's own executable, or `wf-lite`
+/// on `PATH` if that can't be determined.
 fn self_binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wf-lite"))
 }
@@ -549,13 +526,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
-    /// #69: the overlay supervisor (and the Settings…/Browse…/Detect account
-    /// id menu items) must re-exec *this running process's own binary*, not
-    /// look up a same-named sibling binary next to it or on `PATH` — that
-    /// sibling-lookup was the pre-merge behavior when `wf-tray` and
-    /// `wf-lite` were separate installed binaries. Asserting `self_binary()`
-    /// equals `current_exe()` pins the self-re-exec behavior even though a
-    /// live-game overlay spawn can't be exercised in a unit test.
+    /// The tray must start the `wf-lite` it is part of, not another one on `PATH`.
     #[test]
     fn self_binary_is_current_exe_not_a_sibling_lookup() {
         assert_eq!(self_binary(), std::env::current_exe().unwrap());
