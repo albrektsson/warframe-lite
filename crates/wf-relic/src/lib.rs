@@ -21,6 +21,7 @@ pub mod riven_catalogue;
 pub mod riven_decode;
 pub mod riven_pricing;
 pub mod riven_weapon_slugs;
+pub mod run_pick;
 mod wfcd;
 pub mod wishlist;
 
@@ -57,6 +58,7 @@ pub use riven_pricing::{
     evaluate as evaluate_riven_price, ListingInput, RivenTypeVerdict, Verdict as RivenVerdict,
     MIN_LISTINGS as RIVEN_MIN_LISTINGS, WORTHLESS_THRESHOLD_PLAT,
 };
+pub use run_pick::{run_picks, Goal, RunPick, RunWish, Squad};
 pub use wishlist::Wishlist;
 
 use std::collections::HashMap;

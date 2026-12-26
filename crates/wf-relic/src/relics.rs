@@ -349,7 +349,7 @@ fn is_prime_reward(item_name: &str) -> bool {
 /// filter behind [`RelicInfo::unmastered`] and [`mastery_plan`], which both
 /// need it (the former collapsed to built-prime names, the latter kept at
 /// per-reward granularity to also resolve each one's [`PrimePart`]).
-fn unmastered_rewards<'a>(
+pub(crate) fn unmastered_rewards<'a>(
     relic: &'a RelicInfo,
     mastery: &'a MasterySet,
 ) -> impl Iterator<Item = &'a RelicReward> {

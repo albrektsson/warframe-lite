@@ -1,0 +1,487 @@
+//! Which owned relic to run next, for mastery or for platinum, alone among
+//! strangers or in a squad that all bring the same Radiant relic.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+use crate::owned::{OwnedEntry, OwnedRelics, Refinement};
+use crate::prime_part::{prime_part, PrimePart};
+use crate::relics::{tier_of, unmastered_rewards, RelicContext, RelicInfo, RelicReward};
+
+/// A rare drop worth this much is worth waiting for a squad.
+pub const SAVE_FOR_SQUAD_PLAT: u32 = 40;
+
+/// Pinned Primes only decide the pick when a relic has at least this chance of
+/// dropping a part for one; below it, any needed part counts.
+pub const MIN_PINNED_CHANCE: f32 = 0.10;
+
+/// Players, and so reward rolls to choose from, in a Radiant share.
+const SQUAD_SIZE: i32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Goal {
+    Mastery,
+    Platinum,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Squad {
+    /// Strangers with relics of their own: only the player's own roll counts.
+    Random,
+    /// A Radiant share: four rolls of the same Radiant relic, best one kept.
+    RadiantShare,
+}
+
+/// What the player wants from the run.
+#[derive(Debug, Clone, Copy)]
+pub struct RunWish<'a> {
+    /// The Fissure's tier, e.g. "Neo"; `None` for any.
+    pub tier: Option<&'a str>,
+    pub goal: Goal,
+    pub squad: Squad,
+    /// Built primes to work towards first, e.g. "Nekros Prime".
+    pub pinned: &'a HashSet<String>,
+}
+
+/// One relic the player could run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunPick {
+    /// Relic label, e.g. "Neo R1".
+    pub display: String,
+    /// The refinement to run it at.
+    pub refinement: Refinement,
+    /// Copies owned, or `None` if it has only been Seen. With `refine_first`,
+    /// the copies that could be refined.
+    pub count: Option<u32>,
+    /// None are Radiant yet, but the squad needs one that is.
+    pub refine_first: bool,
+    /// The parts this pick was ranked by: still needed, and for a pinned Prime
+    /// when `for_pinned`.
+    pub needed: Vec<PrimePart>,
+    pub for_pinned: bool,
+    /// Chance, 0 to 1, that the run offers at least one of `needed`.
+    pub needed_chance: f32,
+    /// Average platinum of the run's most valuable reward. `None` while a
+    /// reward's price is still unknown.
+    pub plat: Option<f32>,
+    /// Better kept for a Radiant share than run among strangers.
+    pub save_for_squad: bool,
+}
+
+/// Every owned relic that fits `wish`, best first, with those to save for a
+/// squad after all others.
+///
+/// `prices` maps a reward's item name to its price: `None` is a reward nobody
+/// sells, a missing entry one whose price isn't known yet. While mastery is
+/// unknown no part counts as needed, so everything is ranked by platinum.
+pub fn run_picks(
+    owned: &OwnedRelics,
+    prices: &HashMap<String, Option<u32>>,
+    ctx: &RelicContext,
+    wish: RunWish,
+) -> Vec<RunPick> {
+    if wish.goal == Goal::Mastery && !wish.pinned.is_empty() {
+        let picks = ranked(owned, prices, ctx, wish, true);
+        if picks.iter().any(|p| !p.save_for_squad && p.needed_chance >= MIN_PINNED_CHANCE) {
+            return picks;
+        }
+    }
+    ranked(owned, prices, ctx, wish, false)
+}
+
+fn ranked(
+    owned: &OwnedRelics,
+    prices: &HashMap<String, Option<u32>>,
+    ctx: &RelicContext,
+    wish: RunWish,
+    for_pinned: bool,
+) -> Vec<RunPick> {
+    let mut picks = Vec::new();
+    for relic in ctx.index.all() {
+        if wish.tier.is_some_and(|tier| tier != tier_of(&relic.display)) {
+            continue;
+        }
+        let Some(entries) = owned.get(&relic.display) else { continue };
+        let needed: Vec<&RelicReward> = needed_rewards(relic, ctx)
+            .into_iter()
+            .filter(|r| !for_pinned || wish.pinned.contains(&prime_part(&r.item_name).prime))
+            .collect();
+        for (refinement, count, refine_first) in ways_to_run(entries, wish.squad) {
+            let rolls = match wish.squad {
+                Squad::Random => 1,
+                Squad::RadiantShare => SQUAD_SIZE,
+            };
+            picks.push(RunPick {
+                display: relic.display.clone(),
+                refinement,
+                count,
+                refine_first,
+                needed: needed.iter().map(|r| prime_part(&r.item_name)).collect(),
+                for_pinned,
+                needed_chance: chance_of_any(relic, &needed, refinement, rolls),
+                plat: best_of(relic, prices, refinement, rolls),
+                save_for_squad: wish.squad == Squad::Random && is_worth_saving(relic, prices, &needed, refinement),
+            });
+        }
+    }
+    picks.sort_by(|a, b| {
+        let by_chance = b.needed_chance.total_cmp(&a.needed_chance);
+        let by_plat = cmp_plat(b.plat, a.plat);
+        a.save_for_squad
+            .cmp(&b.save_for_squad)
+            .then(match wish.goal {
+                Goal::Mastery => by_chance.then(by_plat),
+                Goal::Platinum => by_plat.then(by_chance),
+            })
+            .then_with(|| a.display.cmp(&b.display))
+            .then_with(|| (a.refinement as u8).cmp(&(b.refinement as u8)))
+    });
+    picks
+}
+
+/// Unknown sorts below every known value.
+fn cmp_plat(a: Option<f32>, b: Option<f32>) -> Ordering {
+    a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
+}
+
+/// The refinements the owned copies can be run at: `(refinement, count,
+/// refine_first)`.
+fn ways_to_run(entries: &HashMap<Refinement, OwnedEntry>, squad: Squad) -> Vec<(Refinement, Option<u32>, bool)> {
+    let held: Vec<(Refinement, Option<u32>)> = entries
+        .iter()
+        .map(|(refinement, entry)| (*refinement, entry.count.as_ref().map(|c| c.value), entry.seen))
+        .filter(|(_, count, seen)| count.map_or(*seen, |n| n > 0))
+        .map(|(refinement, count, _)| (refinement, count))
+        .collect();
+    match squad {
+        Squad::Random => held.into_iter().map(|(refinement, count)| (refinement, count, false)).collect(),
+        Squad::RadiantShare => {
+            if let Some((_, count)) = held.iter().find(|(refinement, _)| *refinement == Refinement::Radiant) {
+                return vec![(Refinement::Radiant, *count, false)];
+            }
+            if held.is_empty() {
+                return Vec::new();
+            }
+            let count: u32 = held.iter().filter_map(|(_, count)| *count).sum();
+            vec![(Refinement::Radiant, (count > 0).then_some(count), true)]
+        }
+    }
+}
+
+/// Rewards for a Prime still to be mastered, less the parts the player already
+/// has enough of. A part with an unknown count is still needed.
+fn needed_rewards<'a>(relic: &'a RelicInfo, ctx: &'a RelicContext) -> Vec<&'a RelicReward> {
+    if !ctx.mastery.is_known() {
+        return Vec::new();
+    }
+    unmastered_rewards(relic, ctx.mastery)
+        .filter(|r| {
+            let part = prime_part(&r.item_name);
+            match (ctx.owned_parts.count(&part), ctx.quantities.get(&part)) {
+                (Some(owned), Some(quantity)) => owned < quantity,
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+/// A reward's drop chance in percent. The tables carry Intact and Radiant; the
+/// two between are the game's fixed chances for the reward's rarity, which its
+/// Intact chance gives away.
+fn chance(reward: &RelicReward, refinement: Refinement) -> f32 {
+    let (exceptional, flawless) = match reward.intact_chance {
+        c if c > 18.0 => (23.33, 20.0),
+        c if c > 6.0 => (13.0, 17.0),
+        _ => (4.0, 6.0),
+    };
+    match refinement {
+        Refinement::Intact => reward.intact_chance,
+        Refinement::Exceptional => exceptional,
+        Refinement::Flawless => flawless,
+        Refinement::Radiant => reward.radiant_chance,
+    }
+}
+
+fn is_rare(reward: &RelicReward) -> bool {
+    reward.intact_chance <= 6.0
+}
+
+/// The chance that at least one of `rolls` lands on one of `wanted`.
+fn chance_of_any(relic: &RelicInfo, wanted: &[&RelicReward], refinement: Refinement, rolls: i32) -> f32 {
+    let total: f32 = relic.rewards.iter().map(|r| chance(r, refinement)).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let one_roll = wanted.iter().map(|r| chance(r, refinement)).sum::<f32>() / total;
+    1.0 - (1.0 - one_roll.min(1.0)).powi(rolls)
+}
+
+fn price_of(reward: &RelicReward, prices: &HashMap<String, Option<u32>>) -> Option<u32> {
+    if crate::untradable_label(&reward.item_name).is_some() {
+        return Some(0);
+    }
+    prices.get(&reward.item_name).map(|price| price.unwrap_or(0))
+}
+
+/// The average value of the most valuable of `rolls` rewards.
+fn best_of(
+    relic: &RelicInfo,
+    prices: &HashMap<String, Option<u32>>,
+    refinement: Refinement,
+    rolls: i32,
+) -> Option<f32> {
+    let mut rewards: Vec<(u32, f32)> =
+        relic.rewards.iter().map(|r| Some((price_of(r, prices)?, chance(r, refinement)))).collect::<Option<_>>()?;
+    rewards.sort_by_key(|(price, _)| *price);
+    let total: f32 = rewards.iter().map(|(_, chance)| chance).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let (mut value, mut at_most) = (0.0, 0.0_f32);
+    for (price, chance) in rewards {
+        let below = at_most;
+        at_most += chance / total;
+        value += price as f32 * (at_most.powi(rolls) - below.powi(rolls));
+    }
+    Some(value)
+}
+
+/// Whether running this copy among strangers wastes it: its rare drop is
+/// valuable, or it is already Radiant and its rare drop is needed.
+fn is_worth_saving(
+    relic: &RelicInfo,
+    prices: &HashMap<String, Option<u32>>,
+    needed: &[&RelicReward],
+    refinement: Refinement,
+) -> bool {
+    let valuable = |r: &RelicReward| price_of(r, prices).is_some_and(|price| price >= SAVE_FOR_SQUAD_PLAT);
+    relic.rewards.iter().any(|r| is_rare(r) && valuable(r))
+        || (refinement == Refinement::Radiant && needed.iter().any(|r| is_rare(r)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owned::{apply_confirmed_count, mark_seen, Source};
+    use crate::{MasterySet, OwnedParts, OwnedPrimeParts, PartQuantities, RelicIndex};
+
+    /// Three common rewards, two uncommon and one rare, in that order.
+    fn relic(display: &str, rewards: [&str; 6]) -> RelicInfo {
+        let (tier, code) = display.split_once(' ').unwrap();
+        let chances = [(25.33, 16.67), (25.33, 16.67), (25.33, 16.67), (11.0, 20.0), (11.0, 20.0), (2.0, 10.0)];
+        RelicInfo {
+            tier: tier.into(),
+            code: code.into(),
+            display: display.into(),
+            rewards: rewards
+                .iter()
+                .zip(chances)
+                .map(|(name, (intact_chance, radiant_chance))| RelicReward {
+                    item_name: name.to_string(),
+                    rarity: String::new(),
+                    intact_chance,
+                    radiant_chance,
+                })
+                .collect(),
+        }
+    }
+
+    const FILLER: &str = "Forma Blueprint";
+
+    struct World {
+        index: RelicIndex,
+        mastery: MasterySet,
+        quantities: PartQuantities,
+        parts: OwnedParts,
+        owned: OwnedRelics,
+        prices: HashMap<String, Option<u32>>,
+        pinned: HashSet<String>,
+    }
+
+    impl World {
+        /// R1 has a needed uncommon and rare, K2 only a needed rare, and V8
+        /// nothing needed but a rare worth 95p. "Done Prime" is mastered.
+        fn new() -> Self {
+            let index = RelicIndex::new(vec![
+                relic("Neo R1", [FILLER, FILLER, "Done Prime Grip", "Rhino Prime Neuroptics Blueprint", "Done Prime Grip", "Nova Prime Systems Blueprint"]),
+                relic("Neo K2", [FILLER, FILLER, "Done Prime Grip", "Done Prime Grip", "Done Prime Grip", "Nekros Prime Systems Blueprint"]),
+                relic("Neo V8", [FILLER, FILLER, FILLER, "Done Prime Grip", "Done Prime Grip", "Done Prime Chassis Blueprint"]),
+                relic("Axi S2", [FILLER, FILLER, FILLER, FILLER, FILLER, "Done Prime Grip"]),
+            ]);
+            let part = |prime: &str, part: &str| (prime.to_string(), part.to_string(), 1);
+            let mut world = Self {
+                index,
+                mastery: MasterySet::of_primes_for_test(&["Done Prime"]),
+                quantities: PartQuantities::from_entries_for_test(vec![
+                    part("Rhino Prime", "Neuroptics"),
+                    part("Nova Prime", "Systems"),
+                    part("Nekros Prime", "Systems"),
+                ]),
+                parts: OwnedParts::new(OwnedPrimeParts::default(), false),
+                owned: OwnedRelics::default(),
+                prices: [
+                    ("Done Prime Grip", 2),
+                    ("Rhino Prime Neuroptics Blueprint", 14),
+                    ("Nova Prime Systems Blueprint", 22),
+                    ("Nekros Prime Systems Blueprint", 35),
+                    ("Done Prime Chassis Blueprint", 95),
+                ]
+                .map(|(name, plat)| (name.to_string(), Some(plat)))
+                .into(),
+                pinned: HashSet::new(),
+            };
+            world.own("Neo R1", Refinement::Intact, 5);
+            world.own("Neo K2", Refinement::Intact, 3);
+            world.own("Neo V8", Refinement::Radiant, 4);
+            world.own("Axi S2", Refinement::Intact, 9);
+            world
+        }
+
+        fn own(&mut self, code: &str, refinement: Refinement, n: u32) {
+            apply_confirmed_count(&mut self.owned, code, refinement, n, Source::MemScan);
+        }
+
+        fn picks(&self, tier: Option<&str>, goal: Goal, squad: Squad) -> Vec<RunPick> {
+            let ctx = RelicContext {
+                index: &self.index,
+                mastery: &self.mastery,
+                quantities: &self.quantities,
+                owned_parts: &self.parts,
+            };
+            run_picks(&self.owned, &self.prices, &ctx, RunWish { tier, goal, squad, pinned: &self.pinned })
+        }
+
+        fn neo(&self, goal: Goal, squad: Squad) -> Vec<RunPick> {
+            self.picks(Some("Neo"), goal, squad)
+        }
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.002
+    }
+
+    #[test]
+    fn mastery_among_strangers_goes_by_the_chance_of_a_needed_part() {
+        let picks = World::new().neo(Goal::Mastery, Squad::Random);
+        assert_eq!(picks[0].display, "Neo R1");
+        assert!(near(picks[0].needed_chance, 0.13), "{}", picks[0].needed_chance);
+        assert_eq!(picks[0].needed.len(), 2);
+        assert_eq!(picks[0].count, Some(5));
+    }
+
+    #[test]
+    fn only_the_fissures_tier_is_listed() {
+        let world = World::new();
+        assert!(world.neo(Goal::Mastery, Squad::Random).iter().all(|p| p.display.starts_with("Neo")));
+        assert_eq!(world.picks(None, Goal::Mastery, Squad::Random).len(), 4);
+    }
+
+    #[test]
+    fn a_radiant_share_takes_a_rare_from_10_to_34_percent() {
+        let picks = World::new().neo(Goal::Mastery, Squad::RadiantShare);
+        let k2 = picks.iter().find(|p| p.display == "Neo K2").unwrap();
+        assert!(near(k2.needed_chance, 0.344), "{}", k2.needed_chance);
+        assert!(near(picks[0].needed_chance, 0.76), "{}", picks[0].needed_chance);
+    }
+
+    #[test]
+    fn platinum_in_a_radiant_share_goes_to_the_most_valuable_rare() {
+        let picks = World::new().neo(Goal::Platinum, Squad::RadiantShare);
+        assert_eq!(picks[0].display, "Neo V8");
+        // 95p if any of four rolls is the rare, else 2p unless all are Forma.
+        let expected = 95.0 * 0.3439 + 2.0 * (0.9_f32.powi(4) - 0.5_f32.powi(4));
+        assert!((picks[0].plat.unwrap() - expected).abs() < 0.05, "{:?}", picks[0].plat);
+    }
+
+    #[test]
+    fn one_roll_is_worth_the_plain_expected_value() {
+        let world = World::new();
+        let v8 = world.neo(Goal::Platinum, Squad::Random).into_iter().find(|p| p.display == "Neo V8").unwrap();
+        assert!((v8.plat.unwrap() - (95.0 * 0.10 + 2.0 * 0.40)).abs() < 0.01, "{:?}", v8.plat);
+    }
+
+    #[test]
+    fn a_relic_with_a_valuable_rare_is_saved_for_a_squad() {
+        let picks = World::new().neo(Goal::Platinum, Squad::Random);
+        let last = picks.last().unwrap();
+        assert_eq!((last.display.as_str(), last.save_for_squad), ("Neo V8", true));
+        assert!(!picks[0].save_for_squad);
+        assert!(World::new().neo(Goal::Platinum, Squad::RadiantShare).iter().all(|p| !p.save_for_squad));
+    }
+
+    #[test]
+    fn a_radiant_copy_is_saved_when_its_rare_is_needed_but_an_intact_one_is_not() {
+        let mut world = World::new();
+        world.own("Neo R1", Refinement::Radiant, 2);
+        let picks = world.neo(Goal::Mastery, Squad::Random);
+        let saved = |r| picks.iter().find(|p| p.display == "Neo R1" && p.refinement == r).unwrap().save_for_squad;
+        assert!(saved(Refinement::Radiant));
+        assert!(!saved(Refinement::Intact));
+        assert_eq!(picks[0].refinement, Refinement::Intact);
+    }
+
+    #[test]
+    fn a_share_uses_radiant_copies_or_says_to_refine_one() {
+        let mut world = World::new();
+        world.own("Neo R1", Refinement::Radiant, 2);
+        let picks = world.neo(Goal::Mastery, Squad::RadiantShare);
+        let find = |code: &str| picks.iter().find(|p| p.display == code).unwrap();
+        assert_eq!((find("Neo R1").count, find("Neo R1").refine_first), (Some(2), false));
+        assert_eq!((find("Neo K2").count, find("Neo K2").refine_first), (Some(3), true));
+        assert!(picks.iter().all(|p| p.refinement == Refinement::Radiant));
+    }
+
+    #[test]
+    fn a_pinned_prime_decides_only_with_a_fair_chance() {
+        let mut world = World::new();
+        world.pinned.insert("Nekros Prime".into());
+
+        let alone = world.neo(Goal::Mastery, Squad::Random);
+        assert_eq!((alone[0].display.as_str(), alone[0].for_pinned), ("Neo R1", false));
+
+        let share = world.neo(Goal::Mastery, Squad::RadiantShare);
+        assert_eq!((share[0].display.as_str(), share[0].for_pinned), ("Neo K2", true));
+    }
+
+    #[test]
+    fn a_part_already_owned_is_not_needed() {
+        let mut world = World::new();
+        let mut parts = OwnedPrimeParts::default();
+        let neuroptics = PrimePart { prime: "Rhino Prime".into(), part: "Neuroptics".into() };
+        crate::owned_parts::apply_count(&mut parts, &neuroptics, 1, Source::MemScan);
+        world.parts = OwnedParts::new(parts, true);
+        let picks = world.neo(Goal::Mastery, Squad::Random);
+        let r1 = picks.iter().find(|p| p.display == "Neo R1").unwrap();
+        assert_eq!(r1.needed, [PrimePart { prime: "Nova Prime".into(), part: "Systems".into() }]);
+    }
+
+    #[test]
+    fn unknown_mastery_makes_nothing_needed() {
+        let mut world = World::new();
+        world.mastery = MasterySet::unknown("no account id");
+        let picks = world.neo(Goal::Mastery, Squad::Random);
+        assert!(picks.iter().all(|p| p.needed.is_empty() && p.needed_chance == 0.0));
+    }
+
+    #[test]
+    fn an_unknown_price_is_not_zero_and_ranks_last() {
+        let mut world = World::new();
+        world.prices.remove("Nekros Prime Systems Blueprint");
+        let picks = world.neo(Goal::Platinum, Squad::RadiantShare);
+        assert_eq!((picks.last().unwrap().display.as_str(), picks.last().unwrap().plat), ("Neo K2", None));
+
+        world.prices.insert("Nekros Prime Systems Blueprint".into(), None);
+        let picks = world.neo(Goal::Platinum, Squad::RadiantShare);
+        assert!(picks.iter().all(|p| p.plat.is_some()));
+    }
+
+    #[test]
+    fn a_relic_only_seen_is_listed_without_a_count() {
+        let mut world = World::new();
+        world.owned.clear();
+        mark_seen(&mut world.owned, "Neo K2", Refinement::Flawless);
+        let picks = world.neo(Goal::Mastery, Squad::Random);
+        assert_eq!((picks.len(), picks[0].count), (1, None));
+        assert!(near(picks[0].needed_chance, 0.06), "{}", picks[0].needed_chance);
+    }
+}
