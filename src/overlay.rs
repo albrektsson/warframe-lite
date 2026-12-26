@@ -125,10 +125,8 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
     let prewarm_ctx: Option<ocr::PrewarmCtx> =
         ocr::start_relic_watch(&config, &client, screen.clone()).await;
 
-    // Renderer: rebuild the frame each second (ETAs tick, reward panel expires,
-    // visibility may have toggled) and push it to the layer surface. Also
-    // drives fissure-start price pre-warming off this same worldstate refresh
-    // (see `prewarm_ctx`) rather than polling the world state a second time.
+    // World state: also drives fissure-start price pre-warming off this same
+    // refresh (see `prewarm_ctx`) rather than polling it a second time.
     {
         let client = client.clone();
         let screen = screen.clone();
@@ -174,6 +172,18 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
                     }
                     last_fetch = tokio::time::Instant::now();
                 }
+            }
+        });
+    }
+
+    // Renderer: rebuild the frame each second (ETAs tick, reward panel expires,
+    // visibility may have toggled), or at once for a reward, and push it to the
+    // layer surface. On its own, so a slow download never holds up a reward.
+    {
+        let screen = screen.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = tokio::time::timeout(Duration::from_secs(1), screen.urgent()).await;
                 let frame = screen.lock().render(std::time::Instant::now(), &font, size);
                 if tx.send(frame).is_err() {
                     break; // overlay closed

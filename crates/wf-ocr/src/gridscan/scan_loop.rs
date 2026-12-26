@@ -35,7 +35,7 @@ impl Default for ScanCadence {
         Self {
             idle: Duration::from_secs(12),
             cooldown: Duration::from_millis(100),
-            idle_poll: Duration::from_millis(400),
+            idle_poll: Duration::from_millis(100),
         }
     }
 }

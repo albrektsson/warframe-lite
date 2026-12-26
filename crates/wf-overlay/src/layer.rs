@@ -98,6 +98,9 @@ impl Placement {
     }
 }
 
+/// How often [`run`] checks for a new frame to draw.
+const REDRAW_CHECK: Duration = Duration::from_millis(50);
+
 /// Run the overlay until the compositor closes it or the process exits.
 ///
 /// `initial` is drawn immediately; every [`Canvas`] received on `rx` thereafter
@@ -125,7 +128,7 @@ pub fn run(
     // Redraw timer: drain pending frames/placement updates and repaint/reposition.
     event_loop
         .handle()
-        .insert_source(Timer::from_duration(Duration::from_millis(250)), move |_, _, state| {
+        .insert_source(Timer::from_duration(REDRAW_CHECK), move |_, _, state| {
             if let Some(canvas) = rx.try_iter().last() {
                 state.canvas = canvas;
                 if state.configured {
@@ -135,7 +138,7 @@ pub fn run(
             if let Some((placement, window)) = placement_rx.try_iter().last() {
                 state.apply_placement(placement, window);
             }
-            TimeoutAction::ToDuration(Duration::from_millis(250))
+            TimeoutAction::ToDuration(REDRAW_CHECK)
         })
         .map_err(|e| anyhow::anyhow!("inserting timer: {e}"))?;
 

@@ -216,6 +216,27 @@ pub async fn evaluate_cached(
     evals
 }
 
+/// Like [`evaluate_cached`], but with whatever prices are in `cache`, however
+/// old, so there is nothing to wait for.
+pub fn evaluate_known(
+    names: &[String],
+    index: &ItemIndex,
+    cache: &PriceCache,
+    vaulted: &HashMap<String, bool>,
+) -> Vec<RewardEval> {
+    names
+        .iter()
+        .map(|name| {
+            let resolution = resolve(name, index);
+            let price = match &resolution {
+                Resolution::Matched { slug, .. } => cache.get(slug).map(|price| price.value),
+                _ => None,
+            };
+            build_eval(name.clone(), resolution, price, vaulted)
+        })
+        .collect()
+}
+
 /// From the OCR of the candidate slots, pick the ones that are real rewards.
 ///
 /// Each slot text is fuzzy-matched; slots that resolve are kept in left-to-right

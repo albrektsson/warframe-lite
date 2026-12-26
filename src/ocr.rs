@@ -14,7 +14,7 @@ mod scan_session;
 
 use relic_grid_watch::{RelicGrid, RelicGridWatch, Scan};
 use relic_labels::RelicLabels;
-use reward_watch::{read_rewards, RewardWatch, MIN_REWARDS};
+use reward_watch::{settle_rewards, RewardWatch, MIN_REWARDS};
 
 use crate::catalogues::{load_mastery, load_vaulted, mastery_with};
 use crate::relics::{print_reward_table, reward_rows};
@@ -201,6 +201,13 @@ type RelicView = wf_ocr::gridscan::CardsInView<(String, wf_relic::Refinement)>;
 /// How often to read the same cards before there's nothing more to learn: past
 /// the most frames that any count needs to agree on.
 const ENOUGH_READS: u32 = 12;
+
+/// How often to read them before the log confirms that the picker is open: once
+/// more in case of a miss. The rest of the reads can then still count.
+const GUESS_READS: u32 = 2;
+
+/// Fewer relics than this aren't taken for the picker on a guess.
+const GUESS_MIN_CARDS: usize = 4;
 
 /// How much longer to keep scanning while relics are in view.
 const STILL_OPEN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -516,20 +523,30 @@ type RelicDeadline = Arc<Mutex<Option<std::time::Instant>>>;
 struct RelicScanControl {
     deadline: RelicDeadline,
     /// The grid to expect on screen, read for every frame.
-    grid: Arc<Mutex<RelicGrid>>,
+    grid: Arc<Mutex<ExpectedGrid>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ExpectedGrid {
+    grid: RelicGrid,
+    /// The log said that it's open, rather than that it should be by now.
+    confirmed: bool,
 }
 
 impl RelicScanControl {
     fn apply(&self, scan: Scan) {
         tracing::debug!("relic scan: {scan:?}");
-        let deadline = match scan {
-            Scan::Until(until, grid) => {
-                // Before the deadline, so a scan never starts with the old one.
-                *self.grid.lock().unwrap() = grid;
-                Some(until)
+        let (deadline, grid) = match scan {
+            Scan::Until(until, grid) => (Some(until), Some(ExpectedGrid { grid, confirmed: true })),
+            Scan::ExpectPicker(until) => {
+                (Some(until), Some(ExpectedGrid { grid: RelicGrid::Picker, confirmed: false }))
             }
-            Scan::Stop => None,
+            Scan::Stop => (None, None),
         };
+        // Before the deadline, so a scan never starts with the old one.
+        if let Some(grid) = grid {
+            *self.grid.lock().unwrap() = grid;
+        }
         *self.deadline.lock().unwrap() = deadline;
     }
 }
@@ -716,26 +733,30 @@ async fn relic_watch_loop(
     use std::time::{Duration, Instant};
     use crate::ee_log::Event;
 
-    // Also bounds how quickly a RelicInventoryOpen line arms relic_scan_loop's
-    // deadline — kept short so opening the Relics screen registers almost
-    // immediately. Cheap now that a reward-screen scan attempt (when active) is
-    // a single in-process OCR pass rather than a CLI subprocess (ADR-0008).
-    const POLL_INTERVAL: Duration = Duration::from_millis(500);
+    // Bounds how quickly a line in the log or an expected screen is acted on.
+    // Cheap when the log hasn't grown; `watch` paces the looks at the screen.
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
     let mut tailer = crate::ee_log::LogTailer::from_end(&ee_log);
     let mut watch = RewardWatch::default();
     let mut relic_grid = RelicGridWatch::default();
+    let mut clock = crate::ee_log::LogClock::default();
 
     loop {
         tokio::time::sleep(POLL_INTERVAL).await;
 
         for line in tailer.poll().unwrap_or_default() {
-            let Some(event) = crate::ee_log::event_from_line(&line) else { continue };
-            if let (Some(control), Some(scan)) = (&relic_scan, relic_grid.event(&event, Instant::now())) {
+            let Some(line) = crate::ee_log::parse_line(&line) else { continue };
+            let written = clock.written(line.secs, Instant::now());
+            let Some(event) = crate::ee_log::classify(&line) else { continue };
+            if let (Some(control), Some(scan)) = (&relic_scan, relic_grid.event(&event, written)) {
                 control.apply(scan);
             }
+            if event == Event::RelicRoundOver {
+                watch.round_over(written);
+            }
             match event {
-                Event::RelicCrack | Event::RelicRewardScreen => {
+                Event::RelicCrack | Event::RelicRewardScreen | Event::RelicRewardsIn | Event::RelicRoundOver => {
                     if watch.relic_activity(Instant::now()) {
                         tracing::info!("relic activity — watching for the reward screen");
                     }
@@ -749,15 +770,29 @@ async fn relic_watch_loop(
             }
         }
 
+        if let (Some(control), Some(scan)) = (&relic_scan, relic_grid.due(Instant::now())) {
+            control.apply(scan);
+        }
+
         if !watch.should_look(Instant::now()) {
             continue;
         }
-        let Some(names) = read_rewards(|| rewards.read()).await else {
+        watch.looked(Instant::now());
+        let Some(names) = rewards.read().await.filter(|names| names.len() >= MIN_REWARDS) else {
             continue; // screen not up yet (or already gone) — keep polling
         };
-        let rows = rewards.evaluate(&names).await;
-        screen.lock().show_reward(Instant::now(), rows);
-        watch.shown(Instant::now());
+        let seen = Instant::now();
+        watch.shown(seen);
+        // Prices not known yet are fetched meanwhile, and show up as they come.
+        let show = |names: &[String]| screen.show_reward(seen, rewards.rows(&rewards.evaluate_known(names)));
+        let (names, _) =
+            tokio::join!(settle_rewards(names.clone(), || rewards.read(), show), rewards.evaluate(&names));
+        let evals = rewards.evaluate(&names).await;
+        let rows = rewards.rows(&evals);
+        if let Some(best) = wf_relic::best_pick(&evals, &rewards.mastery) {
+            tracing::info!("reward screen captured — best pick = {}", rows[best].name);
+        }
+        screen.show_reward(seen, rows);
     }
 }
 
@@ -775,9 +810,9 @@ struct RewardScanner {
 impl RewardScanner {
     /// The reward names on screen right now, or `None` if it can't be captured.
     async fn read(&self) -> Option<Vec<String>> {
-        let (ocr, regions) = (self.ocr.clone(), self.regions.clone());
-        match tokio::task::spawn_blocking(move || capture_and_ocr(&ocr, &regions)).await {
-            Ok(Ok(slots)) => Some(wf_relic::select_rewards(&slots, &self.index)),
+        let (ocr, regions, index) = (self.ocr.clone(), self.regions.clone(), self.index.clone());
+        match tokio::task::spawn_blocking(move || capture_rewards(&ocr, &regions, &index)).await {
+            Ok(Ok(names)) => Some(names),
             Ok(Err(e)) => {
                 tracing::warn!("reward capture failed: {e:#}");
                 None
@@ -789,21 +824,25 @@ impl RewardScanner {
         }
     }
 
-    /// Price and rank `names`.
-    async fn evaluate(&self, names: &[String]) -> Vec<wf_overlay::RewardRow> {
+    /// Price `names`, fetching what isn't known or is too old.
+    async fn evaluate(&self, names: &[String]) -> Vec<wf_relic::RewardEval> {
         let opts = wf_relic::PriceOpts::default();
-        let evals =
-            wf_relic::evaluate_cached(names, &self.index, &self.market, &self.cache, opts, &self.vaulted).await;
+        wf_relic::evaluate_cached(names, &self.index, &self.market, &self.cache, opts, &self.vaulted).await
+    }
+
+    /// Price `names` with what is known now.
+    fn evaluate_known(&self, names: &[String]) -> Vec<wf_relic::RewardEval> {
+        wf_relic::evaluate_known(names, &self.index, &self.cache, &self.vaulted)
+    }
+
+    /// Rank `evals`.
+    fn rows(&self, evals: &[wf_relic::RewardEval]) -> Vec<wf_overlay::RewardRow> {
         // Both re-read fresh each time: the Inventory/Sell scanner, a memory
         // scan or `wf-browse`'s wishlist checkboxes (ADR-0004) can change them
         // while the overlay runs.
         let owned_parts = wf_relic::OwnedInventory::open().parts();
         let wishlist = wf_relic::wishlist::load();
-        let rows = reward_rows(&evals, &self.mastery, &owned_parts, &wishlist);
-        if let Some(best) = wf_relic::best_pick(&evals, &self.mastery) {
-            tracing::info!("reward screen captured — best pick = {}", rows[best].name);
-        }
-        rows
+        reward_rows(evals, &self.mastery, &owned_parts, &wishlist)
     }
 }
 
@@ -837,20 +876,29 @@ struct RelicScanBody {
     // lives on disk, where a mem-scan can rewrite it while the overlay runs.
     inventory: wf_relic::OwnedInventory,
     session: RelicSession,
+    /// Whether this scan's start was announced: not while it's only a guess.
+    announced: bool,
 }
 
-impl wf_ocr::gridscan::ScanLoopBody for RelicScanBody {
-    fn activate(&mut self) {
-        self.session = RelicSession::new();
+impl RelicScanBody {
+    fn announce(&mut self, grid: RelicGrid) {
+        self.announced = true;
         self.last_news = std::time::Instant::now();
         // Show scanning has started before the first capture even completes,
         // rather than nothing until a relic clears its trust bar.
         self.screen.lock().set_scan(Some(wf_overlay::ScanProgress::default()));
         tracing::info!(
             "relic grid opened ({:?}) — scanning as you scroll ({} relics known from before)",
-            *self.control.grid.lock().unwrap(),
+            grid,
             self.inventory.relics().map_or(0, |s| s.value.len())
         );
+    }
+}
+
+impl wf_ocr::gridscan::ScanLoopBody for RelicScanBody {
+    fn activate(&mut self) {
+        self.session = RelicSession::new();
+        self.announced = false;
     }
 
     fn deactivate(&mut self) {
@@ -860,7 +908,10 @@ impl wf_ocr::gridscan::ScanLoopBody for RelicScanBody {
     }
 
     async fn tick(&mut self) -> bool {
-        let grid = *self.control.grid.lock().unwrap();
+        let ExpectedGrid { grid, confirmed } = *self.control.grid.lock().unwrap();
+        if confirmed && !self.announced {
+            self.announce(grid);
+        }
 
         // First, and quickly: are the labels still on the right cards?
         let view = self.view.take();
@@ -892,7 +943,8 @@ impl wf_ocr::gridscan::ScanLoopBody for RelicScanBody {
         if self.last_news.elapsed() > wf_ocr::gridscan::ScanCadence::default().idle {
             self.screen.lock().set_scan(None);
         }
-        if view.as_ref().is_some_and(|v| v.reads() >= ENOUGH_READS) {
+        let enough = if confirmed { ENOUGH_READS } else { GUESS_READS };
+        if view.as_ref().is_some_and(|v| v.reads() >= enough) {
             self.view = view;
             return true;
         }
@@ -905,6 +957,7 @@ impl wf_ocr::gridscan::ScanLoopBody for RelicScanBody {
             tracing::debug!("relic scan: read {} cards in {:?}", cards.len(), t0.elapsed());
             let view = match view {
                 Some(mut view) => view.read_again(&cap.image, cards).then_some(view),
+                None if !confirmed && cards.len() < GUESS_MIN_CARDS => None,
                 None => RelicView::new(&cap.image, cards),
             };
             (found, view)
@@ -914,6 +967,10 @@ impl wf_ocr::gridscan::ScanLoopBody for RelicScanBody {
             return false;
         };
         self.view = view;
+        // Only a screen the log vouches for says what the player owns.
+        if !confirmed {
+            return self.view.is_some();
+        }
 
         let mut owned_len = 0;
         let changed = self
@@ -971,6 +1028,7 @@ async fn relic_scan_loop(
         screen,
         inventory,
         session: RelicSession::new(),
+        announced: false,
     };
     wf_ocr::gridscan::run_scan_loop(control.deadline, wf_ocr::gridscan::ScanCadence::default(), body).await;
 }
@@ -1058,20 +1116,41 @@ fn ocr_regions(
     ocr: &wf_ocr::Ocr,
     regions: &wf_relic::RewardRegions,
 ) -> Vec<String> {
-    regions
-        .candidate_slots(image.width(), image.height())
-        .iter()
-        .map(|r| {
-            let crop = image::imageops::crop_imm(image, r.x, r.y, r.w, r.h).to_image();
-            ocr.recognize(&crop, wf_ocr::Preprocess::default(), wf_ocr::PageMode::Block)
-                .unwrap_or_default()
-                .replace('\n', " ")
-        })
-        .collect()
+    ocr_slots(image, ocr, &regions.candidate_slots(image.width(), image.height()))
 }
 
-/// Blocking: capture the Warframe window and OCR all candidate reward slots.
-fn capture_and_ocr(ocr: &wf_ocr::Ocr, regions: &wf_relic::RewardRegions) -> Result<Vec<String>> {
-    let cap = crate::capture::capture_warframe(None)?;
-    Ok(ocr_regions(&cap.image, ocr, regions))
+fn ocr_slots(image: &image::RgbaImage, ocr: &wf_ocr::Ocr, slots: &[wf_relic::Rect]) -> Vec<String> {
+    let read = |r: &wf_relic::Rect| {
+        let crop = image::imageops::crop_imm(image, r.x, r.y, r.w, r.h).to_image();
+        ocr.recognize(&crop, wf_ocr::Preprocess::default(), wf_ocr::PageMode::Block)
+            .unwrap_or_default()
+            .replace('\n', " ")
+    };
+    std::thread::scope(|scope| {
+        let reads: Vec<_> = slots.iter().map(|slot| scope.spawn(move || read(slot))).collect();
+        reads.into_iter().map(|r| r.join().unwrap_or_default()).collect()
+    })
+}
+
+/// The candidate slots around the middle. Whether there are 2, 3 or 4 rewards,
+/// at least one of them is in these.
+const MIDDLE: std::ops::Range<usize> = 2..5;
+
+/// Blocking: capture the Warframe window and read the rewards on it. This runs
+/// over and over during a mission, so it reads the rest of the screen only if
+/// there is a reward in the middle.
+fn capture_rewards(
+    ocr: &wf_ocr::Ocr,
+    regions: &wf_relic::RewardRegions,
+    index: &wf_relic::ItemIndex,
+) -> Result<Vec<String>> {
+    let image = crate::capture::capture_warframe(None)?.image;
+    let slots = regions.candidate_slots(image.width(), image.height());
+    let middle = ocr_slots(&image, ocr, &slots[MIDDLE]);
+    if wf_relic::select_rewards(&middle, index).is_empty() {
+        return Ok(Vec::new());
+    }
+    let outer = ocr_slots(&image, ocr, &[&slots[..MIDDLE.start], &slots[MIDDLE.end..]].concat());
+    let (left, right) = outer.split_at(MIDDLE.start);
+    Ok(wf_relic::select_rewards(&[left, &middle, right].concat(), index))
 }

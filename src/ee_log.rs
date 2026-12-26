@@ -12,9 +12,11 @@
 //! while the game runs.
 
 mod account;
+mod clock;
 mod tail;
 
 pub use account::scan_account;
+pub use clock::LogClock;
 pub use tail::LogTailer;
 
 /// A parsed log line (borrows from the source string).
@@ -66,6 +68,15 @@ pub enum Event {
     /// Confirmed marker: `ProjectionRewardChoice.lua` emits "Relic rewards
     /// initialized" / "Got rewards" exactly when the screen appears.
     RelicRewardScreen,
+
+    /// The rewards to choose from are on that screen, which starts its 15s
+    /// countdown. Unlike [`Event::RelicRewardScreen`], this is never logged
+    /// for a round without rewards.
+    RelicRewardsIn,
+
+    /// A round of a fissure mission is over. 5s later comes the reward screen
+    /// or, for a player who had no relic in, the relic picker.
+    RelicRoundOver,
 
     /// A relic was cracked (crack-aftermath dialog). The reward screen follows
     /// within ~a minute — used to open a polling window, since the player can
@@ -129,14 +140,18 @@ pub enum Event {
     LevelConnected,
 }
 
-/// Substrings that mark the reward **selection screen appearing**. Confirmed
-/// against a live fissure: `ProjectionRewardChoice.lua` logs these when the
+/// Substring that marks the reward **selection screen appearing**. Confirmed
+/// against a live fissure: `ProjectionRewardChoice.lua` logs this when the
 /// four-choice screen shows. Deliberately excludes the "Selection countdown
 /// done" / "shut down" lines, which mean the screen has closed.
-pub const RELIC_REWARD_MARKERS: &[&str] = &[
-    "ProjectionRewardChoice.lua: Relic rewards initialized",
-    "ProjectionRewardChoice.lua: Got rewards",
-];
+pub const RELIC_REWARD_MARKER: &str = "ProjectionRewardChoice.lua: Relic rewards initialized";
+
+/// Substring that marks the rewards arriving on that screen. See
+/// [`Event::RelicRewardsIn`].
+pub const RELIC_REWARDS_IN_MARKER: &str = "ProjectionRewardChoice.lua: Got rewards";
+
+/// Substring that marks the end of a round. See [`Event::RelicRoundOver`].
+pub const RELIC_ROUND_OVER_MARKER: &str = "VoidProjections: OpenVoidProjectionRewardScreenRMI";
 
 /// Substrings that mark a relic **crack** (reward screen imminent).
 pub const RELIC_CRACK_MARKERS: &[&str] = &["DVRCAftermath"];
@@ -179,8 +194,14 @@ pub fn classify(line: &LogLine<'_>) -> Option<Event> {
     // Relic markers appear on several subsystems (HudRedux/Transmission on
     // Script, GetQueuedTransmission on Game), so check them before subsystem-
     // specific rules and regardless of subsystem.
-    if RELIC_REWARD_MARKERS.iter().any(|m| line.message.contains(m)) {
+    if line.message.contains(RELIC_REWARD_MARKER) {
         return Some(Event::RelicRewardScreen);
+    }
+    if line.message.contains(RELIC_REWARDS_IN_MARKER) {
+        return Some(Event::RelicRewardsIn);
+    }
+    if line.message.contains(RELIC_ROUND_OVER_MARKER) {
+        return Some(Event::RelicRoundOver);
     }
     if RELIC_CRACK_MARKERS.iter().any(|m| line.message.contains(m)) {
         return Some(Event::RelicCrack);
@@ -263,13 +284,14 @@ mod tests {
     }
 
     #[test]
-    fn detects_relic_reward_marker() {
+    fn detects_relic_reward_markers() {
         // Real lines from a live fissure: the selection screen appearing.
-        for line in [
-            "6990.602 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized",
-            "6990.924 Script [Info]: ProjectionRewardChoice.lua: Got rewards",
+        for (line, event) in [
+            ("2132.421 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI", Event::RelicRoundOver),
+            ("6990.602 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized", Event::RelicRewardScreen),
+            ("6990.924 Script [Info]: ProjectionRewardChoice.lua: Got rewards", Event::RelicRewardsIn),
         ] {
-            assert_eq!(event_from_line(line), Some(Event::RelicRewardScreen));
+            assert_eq!(event_from_line(line), Some(event));
         }
     }
 

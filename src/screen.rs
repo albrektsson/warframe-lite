@@ -156,9 +156,9 @@ impl Screen {
         self.settings = settings;
     }
 
-    /// A reward screen was read at `now`.
-    pub(crate) fn show_reward(&mut self, now: Instant, rows: Vec<RewardRow>) {
-        self.reward = Some((now, rows));
+    /// A reward screen first seen at `seen` says `rows`.
+    pub(crate) fn show_reward(&mut self, seen: Instant, rows: Vec<RewardRow>) {
+        self.reward = Some((seen, rows));
     }
 
     /// The reward screen's rows, while they're still current.
@@ -235,17 +235,28 @@ impl Screen {
 
 /// The one [`Screen`], shared by the overlay's tasks.
 #[derive(Clone)]
-pub(crate) struct SharedScreen(Arc<Mutex<Screen>>);
+pub(crate) struct SharedScreen(Arc<(Mutex<Screen>, tokio::sync::Notify)>);
 
 impl SharedScreen {
     pub(crate) fn new(screen: Screen) -> Self {
-        Self(Arc::new(Mutex::new(screen)))
+        Self(Arc::new((Mutex::new(screen), tokio::sync::Notify::new())))
+    }
+
+    /// [`Screen::show_reward`], drawn at once.
+    pub(crate) fn show_reward(&self, seen: Instant, rows: Vec<RewardRow>) {
+        self.lock().show_reward(seen, rows);
+        self.0.1.notify_one();
+    }
+
+    /// Wait for something that can't wait for the next regular redraw.
+    pub(crate) async fn urgent(&self) {
+        self.0.1.notified().await;
     }
 
     /// Held only for one update or one render. A panic elsewhere doesn't take
     /// the overlay down: every update leaves the screen consistent.
     pub(crate) fn lock(&self) -> MutexGuard<'_, Screen> {
-        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.0.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
