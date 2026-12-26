@@ -158,7 +158,9 @@ impl Screen {
 
     /// A reward screen first seen at `seen` says `rows`.
     pub(crate) fn show_reward(&mut self, seen: Instant, rows: Vec<RewardRow>) {
-        self.reward = Some((seen, rows));
+        if self.reward.as_ref().is_none_or(|(current, _)| seen >= *current) {
+            self.reward = Some((seen, rows));
+        }
     }
 
     /// The reward screen's rows, while they're still current.
@@ -307,6 +309,17 @@ mod tests {
         assert_eq!(s.panel(t), Panel::Reward(&[row("real")]));
         s.set_visible(false);
         assert_eq!(s.panel(t), Panel::Blank);
+    }
+
+    #[test]
+    fn late_prices_can_update_only_the_current_screen() {
+        let mut s = screen();
+        let t = Instant::now();
+        s.show_reward(t, vec![row("old")]);
+        s.show_reward(t + secs(1), vec![row("new")]);
+        s.show_reward(t + secs(1), vec![row("updated")]);
+        s.show_reward(t, vec![row("late")]);
+        assert_eq!(s.reward(t + secs(2)), Some([row("updated")].as_slice()));
     }
 
     #[test]

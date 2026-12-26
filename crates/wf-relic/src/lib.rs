@@ -224,17 +224,22 @@ pub fn evaluate_known(
     cache: &PriceCache,
     vaulted: &HashMap<String, bool>,
 ) -> Vec<RewardEval> {
-    names
-        .iter()
-        .map(|name| {
-            let resolution = resolve(name, index);
-            let price = match &resolution {
-                Resolution::Matched { slug, .. } => cache.get(slug).map(|price| price.value),
-                _ => None,
-            };
-            build_eval(name.clone(), resolution, price, vaulted)
-        })
-        .collect()
+    names.iter().map(|name| evaluate_known_reward(name, index, cache, vaulted)).collect()
+}
+
+/// Resolve one card with its last known price, without waiting for a refresh.
+pub fn evaluate_known_reward(
+    name: &str,
+    index: &ItemIndex,
+    cache: &PriceCache,
+    vaulted: &HashMap<String, bool>,
+) -> RewardEval {
+    let resolution = resolve(name, index);
+    let price = match &resolution {
+        Resolution::Matched { slug, .. } => cache.get(slug).map(|price| price.value),
+        _ => None,
+    };
+    build_eval(name.to_string(), resolution, price, vaulted)
 }
 
 /// From the OCR of the candidate slots, pick the ones that are real rewards.

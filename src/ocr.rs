@@ -14,7 +14,7 @@ mod scan_session;
 
 use relic_grid_watch::{RelicGrid, RelicGridWatch, Scan};
 use relic_labels::{RelicJudge, RelicLabels};
-use reward_watch::{settle_rewards, RewardWatch, MIN_REWARDS};
+use reward_watch::{price_rewards, settle_rewards, PriceUpdate, RewardWatch, MIN_REWARDS};
 
 use crate::catalogues::{live_mastery, load_mastery, load_vaulted, mastery_with, LiveMastery};
 use crate::relics::{print_reward_table, reward_rows};
@@ -741,6 +741,7 @@ async fn relic_watch_loop(
     const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
     let mut tailer = crate::ee_log::LogTailer::from_end(&ee_log);
+    let rewards = Arc::new(rewards);
     let mut watch = RewardWatch::default();
     let mut relic_grid = RelicGridWatch::default();
     let mut clock = crate::ee_log::LogClock::default();
@@ -786,16 +787,10 @@ async fn relic_watch_loop(
         };
         let seen = Instant::now();
         watch.shown(seen);
-        // Prices not known yet are fetched meanwhile, and show up as they come.
-        let show = |names: &[String]| screen.show_reward(seen, rewards.rows(&rewards.evaluate_known(names)));
-        let (names, _) =
-            tokio::join!(settle_rewards(names.clone(), || rewards.read(), show), rewards.evaluate(&names));
-        let evals = rewards.evaluate(&names).await;
-        let rows = rewards.rows(&evals);
-        if let Some(best) = rows.iter().find(|row| row.best_pick) {
-            tracing::info!("reward screen captured — best pick = {}", best.name);
-        }
-        screen.show_reward(seen, rows);
+        let (rewards, screen) = (rewards.clone(), screen.clone());
+        tokio::spawn(async move {
+            rewards.present(names, seen, screen).await;
+        });
     }
 }
 
@@ -827,25 +822,49 @@ impl RewardScanner {
         }
     }
 
-    /// Price `names`, fetching what isn't known or is too old.
-    async fn evaluate(&self, names: &[String]) -> Vec<wf_relic::RewardEval> {
-        let opts = wf_relic::PriceOpts::default();
-        wf_relic::evaluate_cached(names, &self.index, &self.market, &self.cache, opts, &self.vaulted).await
-    }
-
-    /// Price `names` with what is known now.
-    fn evaluate_known(&self, names: &[String]) -> Vec<wf_relic::RewardEval> {
-        wf_relic::evaluate_known(names, &self.index, &self.cache, &self.vaulted)
-    }
-
-    /// Rank `evals`.
-    fn rows(&self, evals: &[wf_relic::RewardEval]) -> Vec<wf_overlay::RewardRow> {
-        // Both re-read fresh each time: the Inventory/Sell scanner, a memory
-        // scan or `wf-browse`'s wishlist checkboxes (ADR-0004) can change them
-        // while the overlay runs.
-        let owned_parts = wf_relic::OwnedInventory::open().parts();
+    async fn present(&self, names: Vec<String>, seen: std::time::Instant, screen: SharedScreen) {
+        let owned = wf_relic::OwnedInventory::open().parts();
         let wishlist = wf_relic::wishlist::load();
-        reward_rows(evals, &self.mastery.borrow(), &owned_parts, &wishlist)
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let settle = settle_rewards(names, || self.read(), move |names| {
+            let _ = tx.send(names);
+        });
+        let mut best = None;
+        let price = price_rewards(
+            rx,
+            |name| wf_relic::evaluate_known_reward(name, &self.index, &self.cache, &self.vaulted),
+            |slug| self.price_request(slug),
+            |evals| {
+                let rows = reward_rows(evals, &self.mastery.borrow(), &owned, &wishlist);
+                best = rows.iter().find(|row| row.best_pick).map(|row| row.name.clone());
+                screen.show_reward(seen, rows);
+            },
+        );
+        let ((), changed) = tokio::join!(settle, price);
+        if let Some(best) = best {
+            tracing::info!("reward screen captured — best pick = {best}");
+        }
+        if changed {
+            let cache = self.cache.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || cache.save()).await {
+                tracing::warn!("reward cache save task failed: {e}");
+            }
+        }
+    }
+
+    fn price_request(
+        &self,
+        slug: String,
+    ) -> Option<impl std::future::Future<Output = Option<PriceUpdate>>> {
+        let opts = wf_relic::PriceOpts::default();
+        if self.cache.get(&slug).is_some_and(|price| price.age() < opts.fresh_ttl) {
+            return None;
+        }
+        let (cache, market) = (self.cache.clone(), self.market.clone());
+        Some(async move {
+            let (plat, status) = wf_relic::cached_plat_status(&cache, &market, &slug, opts).await;
+            (status == wf_relic::FetchStatus::Ok).then_some(PriceUpdate { slug, plat })
+        })
     }
 }
 

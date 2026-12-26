@@ -74,30 +74,90 @@ impl RewardWatch {
     }
 }
 
-/// Read a reward screen a few more times with `read`, after a first look
-/// resolved `best`. Returns whichever reward names were the most.
-///
-/// The reward cards fan in with a brief entrance animation, so the first look
-/// can catch the screen mid-render with a card's text not yet legible (see the
-/// "only detected 3 of 4 parts" report). `show` gets the best names so far at
-/// once and after every read, so the player doesn't wait for the last one.
+/// Show the first read immediately. Only a larger set of cards supersedes
+/// it while the entrance animation finishes.
 pub(crate) async fn settle_rewards<F>(
-    mut best: Vec<String>,
+    first: Vec<String>,
     mut read: impl FnMut() -> F,
-    mut show: impl FnMut(&[String]),
-) -> Vec<String>
-where
+    mut show: impl FnMut(Vec<String>),
+) where
     F: std::future::Future<Output = Option<Vec<String>>>,
 {
-    show(&best);
+    let mut count = first.len();
+    show(first);
     for _ in 0..SETTLE_READS {
-        tokio::time::sleep(SETTLE_GAP).await;
-        if let Some(names) = read().await.filter(|names| names.len() > best.len()) {
-            best = names;
+        if count >= 4 {
+            break;
         }
-        show(&best);
+        tokio::time::sleep(SETTLE_GAP).await;
+        if let Some(names) = read().await.filter(|names| names.len() > count) {
+            count = names.len();
+            show(names);
+        }
     }
-    best
+}
+
+pub(super) struct PriceUpdate {
+    pub slug: String,
+    pub plat: Option<u32>,
+}
+
+/// Price each market item once per screen, even if multiple slots offer it.
+/// Returns whether any lookup fetched a new price.
+pub(crate) async fn price_rewards<F>(
+    mut cards: tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
+    mut resolve: impl FnMut(&str) -> wf_relic::RewardEval,
+    mut fetch: impl FnMut(String) -> Option<F>,
+    mut show: impl FnMut(&[wf_relic::RewardEval]),
+) -> bool
+where
+    F: std::future::Future<Output = Option<PriceUpdate>> + Send + 'static,
+{
+    let mut resolved = std::collections::HashMap::<String, wf_relic::RewardEval>::new();
+    let mut asked = std::collections::HashSet::new();
+    let mut pending = tokio::task::JoinSet::new();
+    let mut names = Vec::new();
+    let mut changed = false;
+    loop {
+        tokio::select! {
+            Some(next) = cards.recv() => {
+                names = next;
+                for name in &names {
+                    let row = resolved.entry(name.clone()).or_insert_with_key(|name| resolve(name));
+                    let Some(slug) = &row.slug else { continue };
+                    if asked.insert(slug.clone()) {
+                        if let Some(request) = fetch(slug.clone()) {
+                            pending.spawn(request);
+                        }
+                    }
+                }
+            }
+            Some(result) = pending.join_next(), if !pending.is_empty() => {
+                let update = match result {
+                    Ok(Some(update)) => update,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!("reward price task failed: {e}");
+                        continue;
+                    }
+                };
+                changed = true;
+                let mut redraw = false;
+                for row in resolved.values_mut() {
+                    if row.slug.as_ref() == Some(&update.slug) && row.plat != update.plat {
+                        row.plat = update.plat;
+                        redraw = true;
+                    }
+                }
+                if !redraw {
+                    continue;
+                }
+            }
+            else => return changed,
+        }
+        let rows: Vec<_> = names.iter().map(|name| resolved[name].clone()).collect();
+        show(&rows);
+    }
 }
 
 #[cfg(test)]
@@ -159,13 +219,86 @@ mod tests {
         let names = |n: usize| ["a", "b", "c", "d"][..n].iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (start, mut shown) = (tokio::time::Instant::now(), Vec::new());
         let mut reads = [None, Some(names(4)), Some(names(2))].into_iter();
-        let best = settle_rewards(
+        settle_rewards(
             names(3),
             || std::future::ready(reads.next().flatten()),
             |names| shown.push((start.elapsed(), names.len())),
         )
         .await;
-        assert_eq!(best, names(4));
-        assert_eq!(shown[..4], [(0, 3), (1, 3), (2, 4), (3, 4)].map(|(gaps, n)| (SETTLE_GAP * gaps, n)));
+        assert_eq!(shown, [(Duration::ZERO, 3), (SETTLE_GAP * 2, 4)]);
+        assert_eq!(reads.len(), 1);
+    }
+
+    fn card(name: &str) -> wf_relic::RewardEval {
+        wf_relic::RewardEval {
+            ocr: name.into(),
+            matched_name: Some(name.into()),
+            slug: (name != "forma").then(|| name.to_lowercase()),
+            score: 1.0,
+            ducats: None,
+            plat: Some(5),
+            vaulted: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_cards_are_priced_while_the_first_request_is_still_pending() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut requests = Vec::new();
+        let mut resolved = Vec::new();
+        let mut shown = Vec::new();
+        let start = tokio::time::Instant::now();
+        let settle = settle_rewards(
+            vec!["A".into(), "a".into()],
+            || std::future::ready(Some(vec!["b".into(), "A".into(), "a".into(), "forma".into()])),
+            move |names| tx.send(names).unwrap(),
+        );
+        let prices = price_rewards(
+            rx,
+            |name| {
+                resolved.push(name.to_string());
+                card(name)
+            },
+            |slug| {
+                requests.push(slug.clone());
+                Some(async move {
+                    if slug == "a" {
+                        tokio::time::sleep(SECOND).await;
+                    }
+                    let plat = Some(if slug == "a" { 20 } else { 10 });
+                    Some(PriceUpdate { slug, plat })
+                })
+            },
+            |rows| shown.push((start.elapsed(), rows.iter().map(|r| r.plat.unwrap()).collect::<Vec<_>>())),
+        );
+        let ((), changed) = tokio::join!(settle, prices);
+        assert!(changed);
+        assert_eq!(requests, ["a", "b"]);
+        assert_eq!(resolved, ["A", "a", "b", "forma"]);
+        assert_eq!(shown, [
+            (Duration::ZERO, vec![5, 5]),
+            (SETTLE_GAP, vec![5, 5, 5, 5]),
+            (SETTLE_GAP, vec![10, 5, 5, 5]),
+            (SECOND, vec![10, 20, 20, 5]),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn fresh_prices_and_failed_requests_need_no_save_or_repeat_draw() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(vec!["fresh".into(), "stale".into()]).unwrap();
+        drop(tx);
+        let mut shown = 0;
+        let changed = price_rewards(
+            rx,
+            card,
+            |slug| (slug == "stale").then_some(std::future::ready(None)),
+            |rows| {
+                shown += 1;
+                assert_eq!(rows[1].plat, Some(5));
+            },
+        ).await;
+        assert!(!changed);
+        assert_eq!(shown, 1);
     }
 }
