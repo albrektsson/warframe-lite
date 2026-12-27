@@ -1,4 +1,5 @@
 //! Per-copy recommendations. See docs/specs/riven-advisor.md.
+use crate::riven_build::{priority, tier_score, Build};
 use crate::{
     riven_pricing::MIN_LISTINGS, DecodedRiven, DecodedStat, RivenBulkStats, RivenCatalogue,
     RivenListings,
@@ -8,6 +9,13 @@ use std::{collections::HashMap, sync::LazyLock};
 use wf_data::{config::RivenSettings, riven_market::RivenAuction};
 
 #[derive(Debug, Deserialize)]
+pub struct Handling {
+    pub trigger: String,
+    pub projectile: bool,
+    pub single_shot: bool,
+    pub slow_reload: bool,
+}
+#[derive(Debug, Deserialize)]
 pub struct Profile {
     pub name: String,
     pub mode: String,
@@ -15,6 +23,8 @@ pub struct Profile {
     pub multiplier: f64,
     pub status: f64,
     pub usage: Option<f64>,
+    #[serde(default)]
+    pub handling: Option<Handling>,
 }
 impl Profile {
     pub fn title(&self) -> String {
@@ -210,8 +220,11 @@ fn delta(s: &DecodedStat) -> f64 {
     }
 }
 pub fn display(s: &DecodedStat, scale: f64) -> String {
+    format!("{} {}", display_value(s, scale), label(&s.tag))
+}
+pub fn display_value(s: &DecodedStat, scale: f64) -> String {
     let v = delta(s) * scale;
-    let value = match s.tag.as_str() {
+    match s.tag.as_str() {
         "WeaponPunctureDepthMod" | "WeaponMeleeRangeIncMod" => format!("{v:+.2} m"),
         "ComboDurationMod" => format!("{v:+.2} s"),
         "WeaponMeleeComboInitialBonusMod" => format!("{v:+.2}"),
@@ -219,8 +232,7 @@ pub fn display(s: &DecodedStat, scale: f64) -> String {
         _ if s.is_multiplier => format!("{:.2}×", 1. + v),
         _ if s.is_non_percentage => format!("{v:+.2}"),
         _ => format!("{v:+.1}%"),
-    };
-    format!("{value} {}", label(&s.tag))
+    }
 }
 fn signature(rolled: bool, stats: impl Iterator<Item = (Option<usize>, bool)>) -> Option<u64> {
     let mut key = u64::from(rolled) << 63;
@@ -241,22 +253,72 @@ pub(crate) fn auction_signature(a: &RivenAuction) -> Option<u64> {
             .map(|a| (STATS.iter().position(|s| s.2 == a.url_name), a.positive)),
     )
 }
-fn similar(r: &DecodedRiven, list: &RivenListings) -> Option<(u32, usize)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Estimate {
+    pub median: u32,
+    pub low: u32,
+    pub high: u32,
+    pub count: usize,
+    pub exact: bool,
+}
+impl Estimate {
+    pub fn confidence(self) -> &'static str {
+        if !self.exact || self.count < 5 || self.high > self.low.saturating_mul(2) {
+            "Low"
+        } else if self.count >= 10 && self.high <= self.low.saturating_add(self.low / 2) {
+            "Higher"
+        } else {
+            "Moderate"
+        }
+    }
+}
+fn estimate(r: &DecodedRiven, list: &RivenListings) -> Option<Estimate> {
     let key = signature(
         r.rerolls > 0,
         r.stats.iter().map(|s| (index(&s.tag), s.is_buff())),
     )?;
-    let mut prices: Vec<_> = list
-        .rolls
-        .iter()
-        .filter_map(|&(k, p)| (k == key).then_some(p))
-        .collect();
-    let n = prices.len();
-    if n < MIN_LISTINGS {
-        return None;
+    let mut exact = Vec::new();
+    let mut close = Vec::new();
+    let codes = (key as u32).to_le_bytes();
+    for &(candidate, price) in &list.rolls {
+        if price == 0 || key >> 63 != candidate >> 63 {
+            continue;
+        }
+        if candidate == key {
+            exact.push(price);
+            continue;
+        }
+        let other = (candidate as u32).to_le_bytes();
+        let same_shape = codes
+            .iter()
+            .zip(other)
+            .all(|(&a, b)| (a == 0) == (b == 0) && (a == b || (a < 128 && b < 128)));
+        if same_shape
+            && codes
+                .iter()
+                .filter(|&&c| c > 0 && c < 128 && other.contains(&c))
+                .count()
+                >= 2
+        {
+            close.push(price);
+        }
     }
-    prices.sort_unstable();
-    Some((prices[n / 2].midpoint(prices[(n - 1) / 2]), n))
+    let matched = exact.len() >= 3;
+    if !matched {
+        exact.append(&mut close);
+        if exact.len() < MIN_LISTINGS {
+            return None;
+        }
+    }
+    exact.sort_unstable();
+    let n = exact.len();
+    Some(Estimate {
+        median: exact[n / 2].midpoint(exact[(n - 1) / 2]),
+        low: exact[n / 4],
+        high: exact[n - 1 - n / 4],
+        count: n,
+        exact: matched,
+    })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -280,19 +342,24 @@ impl Action {
     }
 }
 pub struct Advice {
+    pub build: Option<Build>,
+    pub tier: Option<String>,
+    pub priority: Option<u8>,
+    pub estimate: Option<Estimate>,
     pub profile: Option<&'static Profile>,
     pub roll: Option<u8>,
     pub action: Action,
     pub why: &'static str,
     pub sold: Option<u32>,
     pub popularity: Option<u32>,
-    pub similar: Option<(u32, usize)>,
+
     pub conflict: bool,
     pub factors: Vec<String>,
 }
 fn score(
     r: &DecodedRiven,
     p: &Profile,
+    build: Build,
     cat: &RivenCatalogue,
     factors: &mut Vec<String>,
 ) -> Option<u8> {
@@ -321,12 +388,18 @@ fn score(
             "WeaponStunChanceMod" => 30. + 48. * (p.status / 35.).min(1.),
             _ => base as f64,
         };
+        let weight = build.weight(tag, weight, r, p);
         let quality = crate::riven_decode::relative_strength(r, s, cat, buffs, curses);
         let bonus = quality.unwrap_or_default() * 0.5;
         let change = if s.is_buff() {
             (weight + bonus) / buffs as f64
         } else {
             match tag {
+                "WeaponCritChanceMod" if build == Build::Attrition => 8.,
+                "WeaponCritDamageMod" if build == Build::Attrition => 0.,
+                "WeaponMeleeFinisherDamageMod" if matches!(build, Build::Combo | Build::Heavy) => {
+                    2.
+                }
                 "WeaponZoomFovMod" => 4.,
                 "WeaponFireIterationsMod"
                 | "WeaponCritDamageMod"
@@ -334,6 +407,7 @@ fn score(
                 | "WeaponStunChanceMod"
                 | "WeaponDamageAmountMod"
                 | "WeaponMeleeRangeIncMod" => -42. - bonus,
+                "WeaponReloadSpeedMod" if weight >= 70. => -22. - bonus,
                 "WeaponReloadSpeedMod" => -10. - bonus,
                 _ => -weight * 0.32 - bonus,
             }
@@ -344,7 +418,8 @@ fn score(
             .unwrap_or_default();
         factors.push(format!("{name} {change:+.1}{detail}"));
     }
-    if crit_buffs == 2 && p.critical() >= 0.5 {
+    if !matches!(build, Build::Attrition | Build::Status) && crit_buffs == 2 && p.critical() >= 0.5
+    {
         points += 6.;
         factors.push("Critical chance and damage synergy +6".into());
     }
@@ -365,16 +440,24 @@ pub fn advise(
         .and_then(|key| options.iter().find(|p| p.title() == *key))
         .or(best);
     let mut factors = Vec::new();
-    let roll = profile.and_then(|p| score(r, p, cat, &mut factors));
+    let build = profile.map(|p| Build::select(r, p, settings.builds.get(&r.weapon_name)));
+    let tier = profile
+        .and_then(|p| settings.tiers.get(&p.name.to_lowercase()))
+        .or_else(|| settings.tiers.get(&r.weapon_name.to_lowercase()))
+        .cloned();
+    let rank = tier.as_deref().and_then(tier_score);
+    let roll = profile
+        .zip(build)
+        .and_then(|(p, b)| score(r, p, b, cat, &mut factors));
     let sold = bulk.and_then(|b| b.median_plat(r.mod_category, &r.weapon_name, r.rerolls > 0));
     let popularity = bulk.and_then(|b| b.popularity(r.mod_category, &r.weapon_name, r.rerolls > 0));
-    let similar = listed.and_then(|l| similar(r, l));
+    let estimate = roll.and_then(|_| listed.and_then(|l| estimate(r, l)));
     let keep = settings.keep_plat.clamp(1, 100);
     let conflict = listed.is_some_and(|l| {
         l.floor.is_some_and(|f| {
             l.ceiling.is_some_and(|c| c > f.saturating_mul(10))
                 || f < keep
-                    && [sold, l.median, similar.map(|s| s.0), l.ceiling]
+                    && [sold, l.median, estimate.map(|s| s.median), l.ceiling]
                         .into_iter()
                         .flatten()
                         .any(|v| v >= keep)
@@ -394,6 +477,10 @@ pub fn advise(
         (Some(90..), Some(75..)) => (Excellent, "Strong roll and strong weapon potential."),
         (Some(65..), _) => (Keep, "The bonuses work well on this setup."),
         (None, _) | (_, None) => (Review, "Missing weapon data or unsupported stats."),
+        _ if rank.is_some_and(|t| t >= 85) => (
+            Reroll,
+            "High imported tier and a weak roll. Check the build before spending Kuva.",
+        ),
         (_, Some(75..)) => (
             Reroll,
             "Strong setup with room to improve this roll. Check trade data first.",
@@ -403,7 +490,9 @@ pub fn advise(
             "Historical sales meet your target. Check comparable offers.",
         ),
         (Some(0..=34), _)
-            if settings.show_dissolve
+            if rank.is_none_or(|t| t < 45)
+                && estimate.is_none_or(|e| e.high < keep)
+                && settings.show_dissolve
                 && weak_market
                 && best.is_some_and(|p| p.potential() < 40) =>
         {
@@ -421,7 +510,10 @@ pub fn advise(
         why,
         sold,
         popularity,
-        similar,
+        estimate,
+        build,
+        tier,
+        priority: priority(action, roll, potential, rank),
         conflict,
         factors,
     }
@@ -519,15 +611,18 @@ mod tests {
         let auction:RivenAuction=serde_json::from_str(r#"{"is_direct_sell":true,"owner":{"status":"online"},"item":{"re_rolls":2,"attributes":[{"url_name":"multishot","positive":true,"value":95},{"url_name":"critical_damage","positive":true,"value":75}]}}"#).unwrap();
         let key = auction_signature(&auction).unwrap();
         let mut list = crate::evaluate_riven_price(&[], time::OffsetDateTime::UNIX_EPOCH);
-        list.rolls = vec![(key, 50); 4];
-        assert_eq!(similar(&r, &list), None);
-        list.rolls.push((key, 300));
-        assert_eq!(similar(&r, &list), Some((50, 5)));
+        list.rolls = vec![(key, 50); 2];
+        assert_eq!(estimate(&r, &list), None);
+        list.rolls.extend([(key, 50), (key, 50), (key, 300)]);
+        assert_eq!(
+            estimate(&r, &list).map(|e| (e.median, e.count)),
+            Some((50, 5))
+        );
         r.rerolls = 0;
-        assert_eq!(similar(&r, &list), None);
+        assert_eq!(estimate(&r, &list), None);
         r.rerolls = 2;
         r.stats[1].is_positive = false;
-        assert_eq!(similar(&r, &list), None);
+        assert_eq!(estimate(&r, &list), None);
     }
     #[test]
     fn weak_roll_actions_and_incomplete_data() {
@@ -540,6 +635,7 @@ mod tests {
         r.mod_category = Pistol;
         let bulk = RivenBulkStats::from_entries_for_test(vec![(Pistol, "Acrid".into(), true, 8)]);
         let mut market = RivenListings {
+            history: vec![],
             floor: Some(6),
             median: Some(8),
             ceiling: Some(10),
@@ -562,5 +658,106 @@ mod tests {
         market.sample = 10;
         r.stats[0].tag = "Unknown".into();
         assert_eq!(action(&r, &prefs, &market), Action::Review);
+    }
+
+    #[test]
+    fn modular_stats_and_saved_choices() {
+        let mut r = strun();
+        let mut prefs = RivenSettings::default();
+        let cat = RivenCatalogue::empty();
+        for chamber in [
+            "Catchmoon",
+            "Gaze",
+            "Rattleguts",
+            "Tombfinger",
+            "Sporelacer",
+            "Vermisplicer",
+        ] {
+            r.weapon_name = chamber.into();
+            r.mod_category = crate::RivenModCategory::Kitgun;
+            let setups = profiles(chamber);
+            assert_eq!(setups.len(), 12);
+            assert!(advise(&r, &cat, &prefs, None, None).roll.is_some());
+        }
+        r.weapon_name = "Catchmoon".into();
+        prefs.setups.insert(
+            r.weapon_name.clone(),
+            "Catchmoon · Secondary · Splat / Killstream".into(),
+        );
+        let profile = advise(&r, &cat, &prefs, None, None).profile.unwrap();
+        assert_eq!(
+            (profile.crit, profile.multiplier, profile.status),
+            (35., 2.3, 13.)
+        );
+        r.weapon_name = "Sepfahn".into();
+        r.mod_category = crate::RivenModCategory::Zaw;
+        prefs
+            .setups
+            .insert(r.weapon_name.clone(), "Sepfahn · Vargeet II Jai".into());
+        let advice = advise(&r, &cat, &prefs, None, None);
+        assert_eq!(advice.build, Some(Build::Combo));
+        assert_eq!(advice.profile.unwrap().crit, 34.);
+    }
+    #[test]
+    fn attrition_changes_critical_chance_penalty_only_when_selected() {
+        let mut r = strun();
+        r.weapon_name = "Felarx".into();
+        r.stats = vec![
+            stat("WeaponFireIterationsMod", 10.),
+            stat("WeaponDamageAmountMod", 10.),
+            stat("WeaponCritChanceMod", -5.),
+        ];
+        let cat = RivenCatalogue::empty();
+        let mut prefs = RivenSettings::default();
+        let normal = advise(&r, &cat, &prefs, None, None);
+        prefs
+            .builds
+            .insert(r.weapon_name.clone(), Build::Attrition.label().into());
+        let attrition = advise(&r, &cat, &prefs, None, None);
+        assert!(attrition.roll > normal.roll);
+        assert_eq!(attrition.roll, Some(100));
+        assert_eq!(attrition.priority, None);
+    }
+    #[test]
+    fn tier_import_validates_and_prioritizes_without_changing_roll() {
+        use crate::riven_build::parse_tiers;
+        assert!(parse_tiers("foo,Z").is_err());
+        assert!(parse_tiers("Strun,B\nstrun,A").is_err());
+        let mut prefs = RivenSettings::default();
+        let mut r = strun();
+        r.stats = vec![stat("WeaponZoomFovMod", 2.), stat("WeaponAmmoMaxMod", 4.)];
+        prefs
+            .setups
+            .insert("Strun".into(), "Strun Prime · Normal Attack".into());
+        let cat = RivenCatalogue::empty();
+        let before = advise(&r, &cat, &prefs, None, None);
+        assert_eq!(before.action, Action::Review);
+        prefs.tiers = parse_tiers("Weapon,Tier\nStrun,D\nStrun Prime\ts").unwrap();
+        let after = advise(&r, &cat, &prefs, None, None);
+        assert_eq!(after.tier.as_deref(), Some("S"));
+        assert_eq!(after.roll, before.roll);
+        assert_eq!(after.action, Action::Reroll);
+        assert!(after.priority.is_some());
+    }
+    #[test]
+    fn comparable_asks_respect_penalties_and_prefer_exact_matches() {
+        let mut r = strun();
+        let key = |r: &DecodedRiven| {
+            signature(true, r.stats.iter().map(|s| (index(&s.tag), s.is_buff()))).unwrap()
+        };
+        let exact = key(&r);
+        r.stats[1] = stat("WeaponDamageAmountMod", 2.);
+        let close = key(&r);
+        r.stats[3] = stat("WeaponZoomFovMod", -2.);
+        let other = key(&r);
+        let mut l = crate::evaluate_riven_price(&[], time::OffsetDateTime::UNIX_EPOCH);
+        l.rolls = vec![(other, 1); 20];
+        assert_eq!(estimate(&strun(), &l), None);
+        l.rolls.extend([(close, 75); 5]);
+        let e = estimate(&strun(), &l).unwrap();
+        assert_eq!((e.median, e.exact, e.confidence()), (75, false, "Low"));
+        l.rolls.extend([(exact, 125); 10]);
+        let e = estimate(&strun(), &l).unwrap();
+        assert_eq!((e.median, e.count, e.confidence()), (125, 10, "Higher"));
     }
 }

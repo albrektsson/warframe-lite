@@ -26,6 +26,8 @@ pub struct ListingInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RivenListings {
     #[serde(default)]
+    pub history: Vec<(u64, u32)>,
+    #[serde(default)]
     pub median: Option<u32>,
     #[serde(default)]
     pub sample: usize,
@@ -34,6 +36,24 @@ pub struct RivenListings {
     pub floor: Option<u32>,
     pub ceiling: Option<u32>,
     pub ceiling_low_confidence: bool,
+}
+
+impl RivenListings {
+    pub(crate) fn record(&mut self, previous: Option<wf_data::cache::Stamped<Self>>, now: u64) {
+        if let Some(old) = previous {
+            self.history = old.value.history;
+            if self.history.is_empty() && !old.value.ceiling_low_confidence {
+                if let Some(v) = old.value.median {
+                    self.history.push((old.fetched_at, v));
+                }
+            }
+        }
+        if let Some(v) = self.median.filter(|_| !self.ceiling_low_confidence) {
+            self.history.retain(|(t, _)| t / 86400 < now / 86400);
+            self.history.push((now, v));
+        }
+        self.history.drain(..self.history.len().saturating_sub(30));
+    }
 }
 
 pub fn evaluate(listings: &[ListingInput], now: OffsetDateTime) -> RivenListings {
@@ -48,6 +68,7 @@ pub fn evaluate(listings: &[ListingInput], now: OffsetDateTime) -> RivenListings
         median: percentile(&prices, 50.0).map(|p| p.round() as u32),
         sample: prices.len(),
         rolls: Vec::new(),
+        history: Vec::new(),
         floor: floor.map(|f| f.round() as u32),
         ceiling: ceiling.map(|c| c.round() as u32),
         ceiling_low_confidence: low_confidence,
@@ -264,5 +285,24 @@ mod tests {
     #[test]
     fn percentile_of_empty_is_none() {
         assert_eq!(percentile(&[], 50.0), None);
+    }
+
+    #[test]
+    fn history_keeps_last_good_snapshot_per_day_and_bounds_size() {
+        use wf_data::cache::Stamped;
+        let mut previous = None;
+        for day in 1..=32 {
+            for price in [10, 20] {
+                let fetched_at = day * 86400 + u64::from(price);
+                let mut value = evaluate(&[direct_sell(price, 1); 5], now());
+                value.record(previous, fetched_at);
+                previous = Some(Stamped { value, fetched_at });
+            }
+        }
+        let mut thin = evaluate(&[direct_sell(5, 1)], now());
+        thin.record(previous, 33 * 86400);
+        assert_eq!(thin.history.len(), 30);
+        assert_eq!(thin.history[0], (3 * 86400 + 20, 20));
+        assert_eq!(thin.history[29], (32 * 86400 + 20, 20));
     }
 }

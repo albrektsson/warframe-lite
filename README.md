@@ -88,6 +88,7 @@ public player profiles.
 [Setup and configuration](docs/advanced-setup.md) ·
 [Commands](docs/commands.md) ·
 [Memory scan](docs/mem-scan.md) ·
+[Riven advisor](docs/specs/riven-advisor.md) ·
 [Screen reading](docs/ocr.md) ·
 [Design](docs/PLAN.md) ·
 [Contributing](AGENT.md)

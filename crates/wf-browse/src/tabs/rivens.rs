@@ -3,6 +3,7 @@
 use crate::*;
 use wf_data::config::RivenSettings;
 use wf_relic::riven_advisor::{self as advisor, Action, Advice};
+use wf_relic::riven_build::{parse_tiers, tier_score, Build};
 
 /// Includes queueing for up to eight weapons in conservative mode.
 const RIVEN_VERDICT_FETCH_TIMEOUT: Duration = Duration::from_secs(150);
@@ -128,6 +129,8 @@ pub(crate) fn group_owned_rivens(owned: &OwnedRivens) -> Vec<RivenGroup> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum RivenSort {
+    Tier,
+    Kuva,
     Roll,
     Potential,
     Price,
@@ -165,6 +168,8 @@ pub(crate) fn riven_verdict_targets<'a>(
 }
 
 pub(crate) struct RivensView {
+    tier_input: String,
+    import_status: String,
     search: String,
     category: Option<wf_relic::RivenModCategory>,
     action: Option<Action>,
@@ -174,6 +179,8 @@ pub(crate) struct RivensView {
 impl Default for RivensView {
     fn default() -> Self {
         Self {
+            tier_input: String::new(),
+            import_status: String::new(),
             search: String::new(),
             category: None,
             action: None,
@@ -187,6 +194,7 @@ struct Row<'a> {
     index: usize,
     advice: Advice,
     listed: Lazy<Arc<RivenListings>>,
+    current: bool,
 }
 impl Row<'_> {
     fn listing(&self) -> Option<&RivenListings> {
@@ -196,10 +204,16 @@ impl Row<'_> {
         }
     }
     fn price(&self) -> Option<u32> {
-        self.advice.sold.or_else(|| self.listing()?.median)
+        self.advice
+            .estimate
+            .map(|e| e.median)
+            .or(self.advice.sold)
+            .or_else(|| self.listing()?.median)
     }
     fn headline(&self) -> String {
-        if let Some(v) = self.advice.sold {
+        if let Some(e) = self.advice.estimate {
+            format!("{}ask ~{}p", if self.current { "" } else { "Cached " }, e.median)
+        } else if let Some(v) = self.advice.sold {
             format!("Sales {v}p")
         } else if let Some(v) = self.price() {
             format!("Market {v}p")
@@ -238,6 +252,21 @@ impl Row<'_> {
                     settings.setups.remove(&r.weapon_name);
                 }
             }
+            if let Some(h) = &profile.handling {
+                let mut traits = vec![if h.projectile { "Projectile" } else { "Non-projectile" }];
+                if !h.trigger.is_empty() {
+                    traits.push(&h.trigger);
+                }
+                if !profile.mode.starts_with("Incarnon") {
+                    if h.single_shot {
+                        traits.push("Single round");
+                    }
+                    if h.slow_reload {
+                        traits.push("Slow reload");
+                    }
+                }
+                ui.weak(traits.join(" · "));
+            }
             let usage = profile
                 .usage
                 .map(|v| format!(" · 2025 variant usage {v:.3}%"))
@@ -249,6 +278,55 @@ impl Row<'_> {
                 profile.multiplier,
                 profile.status
             ));
+        }
+        if let Some(b) = a.build {
+            let mut chosen = settings.builds.get(&r.weapon_name).cloned();
+            let old = chosen.clone();
+            egui::ComboBox::from_id_salt(("build", &r.weapon_unique_name, self.index))
+                .selected_text(if old.is_some() {
+                    b.label().to_string()
+                } else {
+                    format!("Auto · {}", b.label())
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, None, "Auto");
+                    for option in Build::options(r) {
+                        ui.selectable_value(&mut chosen, Some(option.label().to_owned()), option.label());
+                    }
+                });
+            if chosen != old {
+                changed = true;
+                if let Some(choice) = chosen {
+                    settings.builds.insert(r.weapon_name.clone(), choice);
+                } else {
+                    settings.builds.remove(&r.weapon_name);
+                }
+            }
+            ui.label(format!(
+                "Aim for {} · Possible negative — {}",
+                b.targets(r),
+                b.negative(r)
+            ));
+            if let Some(v) = a.priority {
+                ui.strong(format!(
+                    "Kuva priority {v}/100 · {}",
+                    if v >= 75 {
+                        "High"
+                    } else if v >= 55 {
+                        "Medium"
+                    } else {
+                        "Low"
+                    }
+                ));
+                if r.rerolls == 0 {
+                    ui.weak("Check unrolled offers before spending Kuva.");
+                }
+            } else if a.roll.is_some() {
+                ui.weak("No Kuva investment recommended for this setup.");
+            }
+        }
+        if let Some(tier) = &a.tier {
+            ui.label(format!("Imported community tier {tier}"));
         }
         ui.horizontal_wrapped(|ui| {
             if let Some(polarity) = &r.polarity {
@@ -311,10 +389,31 @@ impl Row<'_> {
                 "Listings unavailable."
             });
         }
-        if let Some((price, n)) = a.similar {
-            ui.label(format!(
-                "{n} similar asks · median {price}p · same stats, signs and reroll status, ignoring magnitudes"
-            ));
+        if let Some(l) = self.listing() {
+            if !self.current {
+                ui.weak("Cached prices may be stale.");
+            }
+            if let Some(e) = a.estimate {
+                let kind = if e.exact {
+                    "same bonuses and penalties"
+                } else {
+                    "two shared bonuses and matching penalties"
+                };
+                ui.strong(format!(
+                    "Estimated ask {}p · middle range {}–{}p · {} confidence",
+                    e.median,
+                    e.low,
+                    e.high,
+                    e.confidence()
+                ));
+                ui.label(format!(
+                    "{} offers with {kind} and matching reroll status. Ignores rank and stat magnitudes.",
+                    e.count
+                ));
+            } else {
+                ui.weak("Too few comparable offers for a roll estimate.");
+            }
+            history_ui(ui, l);
         }
         if a.conflict {
             ui.colored_label(
@@ -326,6 +425,108 @@ impl Row<'_> {
         changed
     }
 }
+fn comparison(
+    ui: &mut egui::Ui,
+    row: &Row<'_>,
+    settings: &RivenSettings,
+    cat: &wf_relic::RivenCatalogue,
+    bulk: Option<&wf_relic::RivenBulkStats>,
+) {
+    let copies = &row.group.rivens;
+    if copies.len() < 2 {
+        return;
+    }
+    ui.collapsing(format!("Compare all {} copies", copies.len()), |ui| {
+        let scores: Vec<_> = copies
+            .iter()
+            .map(|r| advisor::advise(r, cat, settings, bulk, row.listing()))
+            .collect();
+        let top = scores.iter().filter_map(|a| a.roll).max();
+        let mut tags = std::collections::BTreeSet::new();
+        for r in copies {
+            for s in &r.stats {
+                tags.insert(s.tag.as_str());
+            }
+        }
+        ui.weak("Estimated rank 8 values · top roll highlighted for this setup");
+        egui::ScrollArea::horizontal()
+            .id_salt(("compare", row.index))
+            .show(ui, |ui| {
+                egui::Grid::new(("copies", row.index)).striped(true).show(ui, |ui| {
+                    ui.strong("Copy");
+                    for (i, r) in copies.iter().enumerate() {
+                        ui.strong(format!("#{} · Rank {} · {} rerolls", i + 1, r.rank, r.rerolls));
+                    }
+                    ui.end_row();
+                    ui.label("Roll");
+                    for a in &scores {
+                        if let Some(score) = a.roll {
+                            let color = if Some(score) == top {
+                                MASTERED_COLOR
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            ui.colored_label(color, format!("{score}/100 · {}", advisor::grade(a.roll)));
+                        } else {
+                            ui.weak("Unknown");
+                        }
+                    }
+                    ui.end_row();
+                    ui.label("Ask estimate");
+                    for a in &scores {
+                        ui.label(
+                            a.estimate
+                                .map_or_else(|| "—".to_string(), |e| format!("{}p · {}", e.median, e.confidence())),
+                        );
+                    }
+                    ui.end_row();
+                    for tag in tags {
+                        ui.label(advisor::label(tag));
+                        for r in copies {
+                            if let Some(s) = r.stats.iter().find(|s| s.tag == tag) {
+                                ui.colored_label(
+                                    stat_color(s),
+                                    advisor::display_value(s, 9. / (r.rank.clamp(0, 8) + 1) as f64),
+                                );
+                            } else {
+                                ui.weak("—");
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+    });
+}
+fn history_ui(ui: &mut egui::Ui, l: &RivenListings) {
+    let (Some(&(start, first)), Some(&(end, last))) = (l.history.first(), l.history.last()) else {
+        ui.weak("History starts with the next refresh containing at least five prices.");
+        return;
+    };
+    let days = (end / 86400).saturating_sub(start / 86400);
+    let change = i64::from(last) - i64::from(first);
+    let title = if l.history.len() == 1 {
+        format!("Listing history · first median {last}p")
+    } else {
+        format!("Listing history · {first}p → {last}p ({change:+}p across {days} days)")
+    };
+    ui.collapsing(title, |ui| {
+        ui.weak("One median per observed UTC day · up to 30 observations");
+        let max = l.history.iter().map(|(_, v)| *v).max().unwrap_or(1).max(1);
+        for &(at, v) in l.history.iter().rev() {
+            let age = Duration::from_secs(wf_data::cache::now_unix().saturating_sub(at));
+            ui.horizontal(|ui| {
+                ui.label(wf_data::cache::format_age(age));
+                ui.add(
+                    egui::ProgressBar::new(v as f32 / max as f32)
+                        .desired_width(200.)
+                        .text(format!("{v}p")),
+                );
+            });
+        }
+    });
+}
+
 impl RivensView {
     fn controls(&mut self, ui: &mut egui::Ui, prefs: &mut RivenSettings) -> bool {
         search_ui(ui, &mut self.search, "Filter by weapon or stat");
@@ -356,6 +557,8 @@ impl RivensView {
                 &mut self.sort,
                 &[
                     (RivenSort::Roll, "Roll"),
+                    (RivenSort::Kuva, "Kuva"),
+                    (RivenSort::Tier, "Community tier"),
                     (RivenSort::Potential, "Potential"),
                     (RivenSort::Price, "Price"),
                     (RivenSort::Name, "A to Z"),
@@ -366,7 +569,44 @@ impl RivensView {
         ui.collapsing("Advisor settings", |ui| {
             ui.label("Potential estimates crit and status scaling. Auto includes Incarnon forms.");
             ui.label("Expand a copy to choose a setup for its family.");
-            ui.label("Price uses matching sales first, then the weapon listing median.");
+            ui.label("Price prefers comparable asks, then matching sales, then the listing median.");
+            ui.label("Kuva priority combines room for improvement with potential and optional community tiers.");
+            ui.collapsing(format!("Community tiers · {} saved", prefs.tiers.len()), |ui| {
+                ui.label("Paste one weapon and tier per line, separated by a comma or tab.");
+                ui.weak("An exact variant overrides its family. S and A can promote weak rolls to Reroll.");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.tier_input)
+                        .hint_text("Strun,S\nStrun Prime,A")
+                        .desired_rows(4),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Merge tiers").clicked() {
+                        match parse_tiers(&self.tier_input) {
+                            Ok(tiers) => {
+                                self.import_status = format!("Saved {} tiers.", tiers.len());
+                                prefs.tiers.extend(tiers);
+                                self.tier_input.clear();
+                                changed = true;
+                            }
+                            Err(e) => self.import_status = e,
+                        }
+                    }
+                    if ui.button("Load saved into editor").clicked() {
+                        self.tier_input = prefs
+                            .tiers
+                            .iter()
+                            .map(|(name, tier)| format!("{name},{tier}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                    }
+                    if ui.button("Clear saved tiers").clicked() {
+                        prefs.tiers.clear();
+                        self.import_status = "Saved tiers cleared.".into();
+                        changed = true;
+                    }
+                });
+                ui.label(&self.import_status);
+            });
             ui.label("Use All to load listings for visible weapons.");
             changed |= ui
                 .add(egui::Slider::new(&mut prefs.keep_plat, 1..=100).text("Low price threshold (p)"))
@@ -392,7 +632,7 @@ impl RivensView {
         groups: &'a [RivenGroup],
         settings: &RivenSettings,
         bulk: Option<&wf_relic::RivenBulkStats>,
-        lookup: impl Fn(&RivenGroup) -> (Lazy<Arc<RivenListings>>, bool),
+        lookup: impl Fn(&RivenGroup) -> (Lazy<Arc<RivenListings>>, bool, bool),
     ) -> Vec<Row<'a>> {
         let words = words_of(&self.search);
         let mut rows = Vec::new();
@@ -400,7 +640,7 @@ impl RivensView {
             if self.category.is_some_and(|c| c != group.mod_category) {
                 continue;
             }
-            let (listed, fresh) = lookup(group);
+            let (listed, current, fresh) = lookup(group);
             for (index, r) in group.rivens.iter().enumerate() {
                 if !words.is_empty() {
                     let names = r
@@ -423,7 +663,7 @@ impl RivensView {
                         _ => None,
                     },
                 );
-                if advice.action == Action::Dissolve && !fresh {
+                if advice.action == Action::Dissolve && !(current && fresh) {
                     advice.action = Action::Review;
                     advice.why = "Wait for current market data before deciding.";
                 }
@@ -433,12 +673,15 @@ impl RivensView {
                         index,
                         advice,
                         listed: listed.clone(),
+                        current,
                     });
                 }
             }
         }
         use std::cmp::Reverse;
         match self.sort {
+            RivenSort::Kuva => rows.sort_by_key(|r| Reverse(r.advice.priority)),
+            RivenSort::Tier => rows.sort_by_key(|r| Reverse(r.advice.tier.as_deref().and_then(tier_score))),
             RivenSort::Roll => rows.sort_by_key(|r| Reverse(r.advice.roll)),
             RivenSort::Potential => rows.sort_by_key(|r| Reverse(r.advice.profile.map(|p| p.potential()))),
             RivenSort::Price => rows.sort_by_key(|r| Reverse(r.price())),
@@ -541,9 +784,9 @@ impl BrowseApp {
             .rows(&groups, &self.config.riven_advisor, sold.as_deref(), |group| {
                 if slugs.contains_key(&group.weapon_unique_name) {
                     let key = &group.weapon_unique_name;
-                    (self.riven_verdicts.get(key), fresh && self.riven_verdicts.is_fresh(key))
+                    (self.riven_verdicts.get(key), self.riven_verdicts.is_fresh(key), fresh)
                 } else {
-                    (Lazy::Ready(None), false)
+                    (Lazy::Ready(None), false, false)
                 }
             });
         if rows.is_empty() {
@@ -576,6 +819,12 @@ impl BrowseApp {
                     ui.weak(riven_mod_category_label(group.mod_category));
                     summary_and_right(ui, &format!("{setup} · {summary}"), |ui| {
                         ui.strong(a.action.label());
+                        if let Some(t) = &a.tier {
+                            ui.label(format!("Tier {t}"));
+                        }
+                        if let Some(v) = a.priority {
+                            ui.label(format!("Kuva {v}"));
+                        }
                         ui.label(format!(
                             "Roll {} · Potential {}",
                             advisor::grade(a.roll),
@@ -591,7 +840,16 @@ impl BrowseApp {
                     &title,
                     head,
                     |ui| {
-                        changed |= row.details(ui, icons, &mut self.config.riven_advisor);
+                        ui.push_id((&group.weapon_unique_name, row.index), |ui| {
+                            changed |= row.details(ui, icons, &mut self.config.riven_advisor);
+                            comparison(
+                                ui,
+                                &row,
+                                &self.config.riven_advisor,
+                                self.rivens.catalogue.get_or_init(wf_relic::RivenCatalogue::local),
+                                sold.as_deref(),
+                            );
+                        });
                     },
                 ) {
                     on_screen.insert(group.weapon_unique_name.as_str());
@@ -665,11 +923,58 @@ mod tests {
             ..Default::default()
         };
         let prefs = RivenSettings::default();
-        let rows = view.rows(&groups, &prefs, Some(&bulk), |_| (Lazy::Loading, false));
+        let rows = view.rows(&groups, &prefs, Some(&bulk), |_| (Lazy::Loading, false, false));
         assert_eq!(rows[0].index, 1);
         assert_eq!(rows[0].price(), Some(80));
         assert_eq!(rows[1].price(), None);
         view.search = "multishot".into();
-        assert_eq!(view.rows(&groups, &prefs, None, |_| (Lazy::Loading, false)).len(), 1);
+        assert_eq!(
+            view.rows(&groups, &prefs, None, |_| (Lazy::Loading, false, false))
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn expanded_comparison_and_history_render_offline() {
+        let mut group = test_group("catchmoon", "Catchmoon");
+        group.rivens[0].stats = vec!["WeaponCritDamageMod", "WeaponFireIterationsMod"]
+            .into_iter()
+            .map(|tag| wf_relic::DecodedStat {
+                tag: tag.into(),
+                value: 10.,
+                is_multiplier: false,
+                is_non_percentage: false,
+                is_positive: true,
+            })
+            .collect();
+        group.rivens.push(group.rivens[0].clone());
+        group.rivens[1].rank = 8;
+        let groups = [group];
+        let mut prefs = RivenSettings::default();
+        let view = RivensView::default();
+        let listing = RivenListings {
+            median: Some(80),
+            floor: Some(25),
+            ceiling: Some(100),
+            sample: 10,
+            rolls: vec![],
+            history: vec![(86400, 50), (172800, 80)],
+            ceiling_low_confidence: false,
+        };
+        let rows = view.rows(&groups, &prefs, None, |_| {
+            (Lazy::Ready(Some(Arc::new(listing.clone()))), true, true)
+        });
+        assert_eq!(rows.len(), 2);
+        let ctx = egui::Context::default();
+        let icons = PolarityIcons::load(&ctx);
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.ctx().memory_mut(|m| m.set_everything_is_visible(true));
+                rows[0].details(ui, &icons, &mut prefs);
+                comparison(ui, &rows[0], &prefs, view.catalogue.get().unwrap(), None);
+            });
+            output.textures_delta.clear();
+        }
     }
 }

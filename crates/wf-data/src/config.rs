@@ -26,12 +26,21 @@ pub struct RivenSettings {
     pub keep_plat: u32,
     pub sell_plat: u32,
     pub show_dissolve: bool,
+    pub tiers: std::collections::BTreeMap<String, String>,
+    pub builds: std::collections::HashMap<String, String>,
     pub setups: std::collections::HashMap<String, String>,
 }
 
 impl Default for RivenSettings {
     fn default() -> Self {
-        Self { keep_plat: 15, sell_plat: 100, show_dissolve: false, setups: Default::default() }
+        Self {
+            keep_plat: 15,
+            sell_plat: 100,
+            show_dissolve: false,
+            tiers: Default::default(),
+            builds: Default::default(),
+            setups: Default::default(),
+        }
     }
 }
 
@@ -326,7 +335,11 @@ mod tests {
         let mut cfg: Config = toml::from_str("").unwrap();
         assert!(!cfg.riven_advisor.show_dissolve);
         cfg.riven_advisor.setups.insert("Strun".into(), "Strun Prime · Incarnon Form".into());
+        cfg.riven_advisor.builds.insert("Strun".into(), "Hybrid".into());
+        cfg.riven_advisor.tiers.insert("strun prime".into(), "S".into());
         let saved: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.riven_advisor.tiers, cfg.riven_advisor.tiers);
+        assert_eq!(saved.riven_advisor.builds, cfg.riven_advisor.builds);
         assert_eq!(saved.riven_advisor.setups, cfg.riven_advisor.setups);
     }
 

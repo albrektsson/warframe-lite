@@ -15,6 +15,7 @@ pub mod regions;
 pub mod relic_names;
 pub mod relics;
 pub mod riven_advisor;
+pub mod riven_build;
 pub mod riven_bulk_stats;
 pub mod riven_catalogue;
 pub mod riven_decode;
@@ -533,6 +534,7 @@ pub async fn cached_riven_verdict_status(
             .collect();
         let now = time::OffsetDateTime::now_utc();
         let mut result = evaluate_riven_price(&listings, now);
+        result.record(cache.get(weapon_url_name), wf_data::cache::now_unix());
         result.rolls = listings.iter().zip(&auctions).filter_map(|(listing, auction)| {
             if !listing.is_direct_sell || !riven_pricing::is_recent(listing, now) { return None; }
             let signature = riven_advisor::auction_signature(auction)?;
