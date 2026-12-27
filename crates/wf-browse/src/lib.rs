@@ -82,7 +82,7 @@ fn config_modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
 /// Open the browse window, on its Settings tab if `open_settings`, and run its
 /// event loop until closed. Must be called from within a tokio runtime, which its
 /// background loading runs on.
-pub fn run(open_settings: bool) -> eframe::Result<()> {
+pub fn run(open_settings: bool, activation: tokio::net::UnixDatagram) -> eframe::Result<()> {
     let config_path = Config::default_path().unwrap_or_else(|_| PathBuf::from("config.toml"));
     let config = Config::load(&config_path).unwrap_or_default();
     config.recommendations.apply();
@@ -126,6 +126,7 @@ pub fn run(open_settings: bool) -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx, settings_config.ui.font_scale);
+            rt_handle.spawn(watch_activation(activation, cc.egui_ctx.clone()));
             rt_handle.spawn(load_and_poll(
                 loaded.clone(),
                 config,
@@ -443,6 +444,37 @@ impl BrowseApp {
     }
 }
 
+fn activation_id() -> egui::Id {
+    egui::Id::unique("window-activation")
+}
+
+fn activated_tab(ctx: &egui::Context, current: Tab) -> Tab {
+    match ctx.data_mut(|data| data.remove_temp::<bool>(activation_id())) {
+        Some(true) => Tab::Settings,
+        Some(false) if current == Tab::Settings => Tab::Now,
+        _ => current,
+    }
+}
+
+async fn watch_activation(socket: tokio::net::UnixDatagram, ctx: egui::Context) {
+    let mut buf = [0; 2];
+    loop {
+        match socket.recv(&mut buf).await {
+            Ok(1) if buf[0] <= 1 => {
+                ctx.data_mut(|data| data.insert_temp(activation_id(), buf[0] == 1));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!("window activation failed: {e}");
+                break;
+            }
+        }
+    }
+}
+
 impl eframe::App for BrowseApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Without any input, repaint often enough to show what the background
@@ -461,6 +493,7 @@ impl eframe::App for BrowseApp {
                 .is_some_and(|p| !p.snapshot().is_finished());
         ui.ctx().request_repaint_after(if still_loading { LOADING_REPAINT } else { POLL_INTERVAL });
 
+        self.tab = activated_tab(ui.ctx(), self.tab);
         self.sync_demo_mode(ui.ctx());
         self.sync_external_config();
         self.account.send_if_modified(|current| {
@@ -503,6 +536,28 @@ impl eframe::App for BrowseApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repeated_window_launches_select_settings_or_keep_the_current_browse_tab() {
+        let ctx = egui::Context::default();
+        let (sender, receiver) = tokio::net::UnixDatagram::pair().unwrap();
+        let task = tokio::spawn(watch_activation(receiver, ctx.clone()));
+        for (command, current, expected) in [
+            (1, Tab::Relics, Tab::Settings),
+            (0, Tab::Settings, Tab::Now),
+            (0, Tab::Parts, Tab::Parts),
+        ] {
+            sender.send(&[command]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while ctx.data(|d| d.get_temp::<bool>(activation_id())).is_none() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            assert_eq!(activated_tab(&ctx, current), expected);
+            assert_eq!(activated_tab(&ctx, Tab::Primes), Tab::Primes);
+        }
+        task.abort();
+    }
 
     /// One relic that drops a mastered and an unmastered Prime's part, both
     /// owned, plus one riven.

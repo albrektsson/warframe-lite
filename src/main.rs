@@ -242,5 +242,9 @@ fn capture_window(out: Option<String>) -> Result<()> {
 /// the window closes — fine, since this is the last thing `main` does
 /// before returning; nothing else needs that thread meanwhile.
 fn run_browse(open_settings: bool) -> Result<()> {
-    wf_browse::run(open_settings).map_err(|e| anyhow::anyhow!("browse window failed: {e}"))
+    let Some((_instance, socket)) = wf_data::config::control::claim_browser(open_settings)? else {
+        return Ok(());
+    };
+    let activation = tokio::net::UnixDatagram::from_std(socket)?;
+    wf_browse::run(open_settings, activation).map_err(|e| anyhow::anyhow!("browse window failed: {e}"))
 }

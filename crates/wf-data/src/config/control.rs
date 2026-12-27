@@ -1,4 +1,5 @@
-//! The running overlay, as seen by every other process: there is at most one per
+//! The tray, browser and overlay each have a per-user instance lock.
+//! There is at most one overlay per
 //! user ([`claim`]), and anyone can ask whether it is up ([`overlay_running`])
 //! or tell it something ([`send`] a [`Command`]).
 //!
@@ -12,7 +13,7 @@
 
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -92,10 +93,59 @@ pub const DEMO_RENEW: std::time::Duration = std::time::Duration::from_secs(1);
 const SOCKET: &str = "warframe-lite-overlay.sock";
 const LOCK: &str = "warframe-lite-overlay.lock";
 
-/// Where the socket and lock live: the per-user runtime dir when available,
-/// falling back to the temp dir.
-fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+const TRAY_LOCK: &str = "warframe-lite-tray.lock";
+const BROWSER_LOCK: &str = "warframe-lite-browse.lock";
+const BROWSER_SOCKET: &str = "warframe-lite-browse.sock";
+
+fn runtime_dir() -> Result<PathBuf> {
+    match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() && dir.is_dir() => Ok(dir),
+        _ => crate::cache::cache_dir(),
+    }
+}
+
+fn try_claim(path: &Path) -> Result<Option<File>> {
+    let lock = File::options().create(true).truncate(false).write(true).open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
+/// Keep this handle until the tray exits. The kernel releases it even on a crash.
+pub fn claim_tray() -> Result<Option<File>> {
+    try_claim(&runtime_dir()?.join(TRAY_LOCK))
+}
+
+/// Both window launchers share a lock. A second launch queues the desired tab.
+pub fn claim_browser(settings: bool) -> Result<Option<(File, UnixDatagram)>> {
+    browser_in(&runtime_dir()?, settings)
+}
+
+fn browser_in(dir: &Path, settings: bool) -> Result<Option<(File, UnixDatagram)>> {
+    let path = dir.join(BROWSER_SOCKET);
+    let startup = File::options().create(true).truncate(false).write(true)
+        .open(dir.join("warframe-lite-browse.start"))?;
+    // Serialize binding with activation, including two simultaneous first launches.
+    startup.lock()?;
+    if let Some(lock) = try_claim(&dir.join(BROWSER_LOCK))? {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let socket = UnixDatagram::bind(&path)
+            .with_context(|| format!("binding {}", path.display()))?;
+        socket.set_nonblocking(true)?;
+        return Ok(Some((lock, socket)));
+    }
+    let sender = UnixDatagram::unbound()?;
+    sender.set_nonblocking(true)?;
+    sender.send_to(&[u8::from(settings)], &path)
+        .context("activating the running browse window")?;
+    Ok(None)
 }
 
 /// Proof of being this user's one overlay, for as long as it is held.
@@ -119,20 +169,15 @@ pub enum ClaimError {
 /// Become this user's overlay. Commands sent from here on wait until
 /// [`Claim::listener`] accepts them.
 pub fn claim() -> Result<Claim, ClaimError> {
-    claim_in(&runtime_dir())
+    claim_in(&runtime_dir().map_err(ClaimError::Unavailable)?)
 }
 
 fn claim_in(dir: &Path) -> Result<Claim, ClaimError> {
     let unavailable = |e: std::io::Error, path: &Path| {
         ClaimError::Unavailable(anyhow::Error::new(e).context(format!("opening {}", path.display())))
     };
-    let lock_path = dir.join(LOCK);
-    let lock = File::create(&lock_path).map_err(|e| unavailable(e, &lock_path))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Err(ClaimError::AlreadyRunning),
-        Err(TryLockError::Error(e)) => return Err(unavailable(e, &lock_path)),
-    }
+    let lock = try_claim(&dir.join(LOCK)).map_err(ClaimError::Unavailable)?
+        .ok_or(ClaimError::AlreadyRunning)?;
     // Holding the lock means any socket file left here is a dead overlay's.
     let socket = dir.join(SOCKET);
     let _ = std::fs::remove_file(&socket);
@@ -143,12 +188,12 @@ fn claim_in(dir: &Path) -> Result<Claim, ClaimError> {
 /// Whether an overlay is up, whoever started it. The overlay sees this as a
 /// connection that says nothing.
 pub fn overlay_running() -> bool {
-    UnixStream::connect(runtime_dir().join(SOCKET)).is_ok()
+    runtime_dir().is_ok_and(|dir| UnixStream::connect(dir.join(SOCKET)).is_ok())
 }
 
 /// Send `command` to the running overlay.
 pub fn send(command: &Command) -> Result<()> {
-    send_in(&runtime_dir(), command)
+    send_in(&runtime_dir()?, command)
 }
 
 fn send_in(dir: &Path, command: &Command) -> Result<()> {
@@ -291,6 +336,35 @@ mod tests {
         let live = LiveOverlaySettings::from(&cfg);
         assert_eq!(live.anchor, cfg.anchor);
         assert_eq!(live.opacity, 0.5);
+    }
+
+    #[test]
+    fn concurrent_launches_share_one_window_and_leave_the_tray_and_overlay_independent() {
+        let dir = std::env::temp_dir().join(format!("wf-launch-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tray = try_claim(&dir.join(TRAY_LOCK)).unwrap().unwrap();
+        assert!(try_claim(&dir.join(TRAY_LOCK)).unwrap().is_none());
+        let _overlay = claim_in(&dir).unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        let mut windows = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..4).map(|_| scope.spawn(|| {
+                barrier.wait();
+                browser_in(&dir, true).unwrap()
+            })).collect();
+            starts.into_iter().filter_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(windows.len(), 1);
+        let (guard, socket) = windows.pop().unwrap();
+        assert!(browser_in(&dir, false).unwrap().is_none());
+        for expected in [1, 1, 1, 0] {
+            let mut buf = [0; 2];
+            assert_eq!(socket.recv(&mut buf).unwrap(), 1);
+            assert_eq!(buf[0], expected);
+        }
+        drop((guard, socket, tray));
+        assert!(browser_in(&dir, false).unwrap().is_some());
+        assert!(try_claim(&dir.join(TRAY_LOCK)).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

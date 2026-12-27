@@ -2,6 +2,15 @@
 
 Everything is one binary, `wf-lite`. `wf-lite help` prints this list too.
 
+The tray, overlay and browser each run once per user in the same runtime
+directory. Repeating `wf-lite` or `wf-lite tray` exits successfully if the
+tray is already running. `wf-lite settings` selects Settings in the existing
+browser. `wf-lite browse` keeps the current browsing tab or returns from
+Settings to Now. The desktop controls whether the window receives focus.
+
+Locks release automatically on exit or crash. Overlay shortcuts and one-off
+commands still work while the app is running.
+
 ```
 wf-lite                    # start the tray (same as `wf-lite tray`)
 wf-lite status             # live Void Fissures

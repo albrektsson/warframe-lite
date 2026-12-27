@@ -28,8 +28,11 @@ packaging/install.sh
 ```
 
 Start `wf-lite` from your application menu or a terminal. It sits in the tray and
-shows the overlay when the game starts. To update, pull and run the script again;
-`--uninstall` removes it.
+shows the overlay when the game starts. Launching it again keeps the existing
+tray. Browse and Settings share one window, so reopening either asks the
+desktop to bring that window forward.
+
+To update, pull and run the script again. Use `--uninstall` to remove it.
 
 ## How it reads your inventory
 

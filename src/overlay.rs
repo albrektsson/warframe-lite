@@ -46,13 +46,12 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
     use std::sync::mpsc;
 
     let claim = match control::claim() {
-        Ok(claim) => Some(claim),
+        Ok(claim) => claim,
         Err(ClaimError::AlreadyRunning) => {
             anyhow::bail!("an overlay is already running (wf-lite show|hide|toggle controls it)")
         }
         Err(ClaimError::Unavailable(e)) => {
-            tracing::warn!("overlay control socket unavailable ({e:#}); toggle disabled");
-            None
+            return Err(e.context("cannot establish exclusive overlay control"));
         }
     };
 
@@ -124,9 +123,7 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
 
     // Control socket: lets a KDE global shortcut or a running settings tab act
     // on this overlay without a restart.
-    if let Some(claim) = claim {
-        spawn_control_listener(claim, screen.clone(), placement_tx.clone(), config.clone(), client.clone())?;
-    }
+    spawn_control_listener(claim, screen.clone(), placement_tx.clone(), config.clone(), client.clone())?;
 
     // World state: also drives fissure-start price pre-warming off this same
     // refresh (see `prewarm_ctx`) rather than polling it a second time.

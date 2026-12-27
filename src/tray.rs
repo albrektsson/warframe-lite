@@ -91,6 +91,10 @@ fn app_icon() -> Vec<ksni::Icon> {
 /// shut down (e.g. the DBus host disappears) or the process exits via the
 /// menu's Quit item.
 pub async fn run() -> anyhow::Result<()> {
+    let Some(_instance) = control::claim_tray()? else {
+        tracing::info!("warframe-lite tray is already running");
+        return Ok(());
+    };
     let tray = WfTray {
         auto_start: true,
         game: GamePresence::default(),
