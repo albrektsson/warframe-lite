@@ -20,6 +20,21 @@ pub const WARFRAME_APPID: &str = "230410";
 const EE_LOG_REL: &str =
     "pfx/drive_c/users/steamuser/AppData/Local/Warframe/EE.log";
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RivenSettings {
+    pub keep_plat: u32,
+    pub sell_plat: u32,
+    pub show_dissolve: bool,
+    pub setups: std::collections::HashMap<String, String>,
+}
+
+impl Default for RivenSettings {
+    fn default() -> Self {
+        Self { keep_plat: 15, sell_plat: 100, show_dissolve: false, setups: Default::default() }
+    }
+}
+
 /// Top-level configuration, persisted as TOML.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +45,7 @@ pub struct Config {
     pub market_platform: String,
     pub market_mode: crate::market_queue::Mode,
     pub recommendations: Recommendations,
+    pub riven_advisor: RivenSettings,
     /// How often to refresh the live Fissure list, in seconds.
     pub fissure_refresh_secs: u64,
     /// Warframe account id (24-hex) for mastery lookup via the public profile
@@ -105,6 +121,7 @@ impl Default for Config {
             market_platform: "pc".to_string(),
             market_mode: crate::market_queue::Mode::default(),
             recommendations: Recommendations::default(),
+            riven_advisor: RivenSettings::default(),
             fissure_refresh_secs: 60,
             account_id: None,
             overlay: OverlayConfig::default(),
@@ -302,6 +319,15 @@ mod tests {
                 PathBuf::from("/mnt/games/SteamLibrary"),
             ]
         );
+    }
+
+    #[test]
+    fn advisor_defaults_and_setup_roundtrip() {
+        let mut cfg: Config = toml::from_str("").unwrap();
+        assert!(!cfg.riven_advisor.show_dissolve);
+        cfg.riven_advisor.setups.insert("Strun".into(), "Strun Prime · Incarnon Form".into());
+        let saved: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.riven_advisor.setups, cfg.riven_advisor.setups);
     }
 
     #[test]

@@ -47,7 +47,7 @@ use wf_data::market::PriceSummary;
 use wf_data::worldstate::Fissure;
 use wf_relic::{
     DecodedRiven, EquipmentCategory, ItemIndex, MasteryEntry, MasterySet, OwnedInventory, OwnedParts, OwnedRivens,
-    PartMarketInfo, PartQuantities, PrimePart, RelicIndex, RelicInfo, RivenTypeVerdict, RivenVerdict, CATEGORY_ORDER,
+    PartMarketInfo, PartQuantities, PrimePart, RelicIndex, RelicInfo, RivenListings, CATEGORY_ORDER,
 };
 
 /// Repaint cadence while [`BrowseApp::loaded`] is still `None`, so the
@@ -159,9 +159,9 @@ pub fn run(open_settings: bool, activation: tokio::net::UnixDatagram) -> eframe:
 /// them.
 type LazyPrices = LazyMap<u32>;
 
-/// Lazily fetched Riven Verdicts by `weapon_unique_name` (ADR-0020). Only the
+/// Lazily fetched Riven listings by `weapon_unique_name` (ADR-0020). Only the
 /// Rivens tab reads them.
-type LazyVerdicts = LazyMap<RivenTypeVerdict>;
+type LazyVerdicts = LazyMap<Arc<RivenListings>>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Tab {
@@ -281,7 +281,7 @@ struct BrowseApp {
     /// first render of [`Self::rivens_tab`] — `None` until then, since
     /// loading needs an `egui::Context` that isn't available in [`Self::new`].
     polarity_icons: Option<PolarityIcons>,
-    /// The Rivens tab's lazy, auto-retrying per-weapon Verdict fetch state
+    /// The Rivens tab's lazy, auto-retrying per-weapon listing fetch state
     /// (ADR-0020, mirrors `relic_prices` above) —
     /// see [`lazy`]. Not shared with `load_and_poll`: nothing
     /// outside this tab's own render ever reads a Verdict.

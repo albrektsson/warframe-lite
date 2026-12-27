@@ -1,16 +1,4 @@
-//! Floor price / Ceiling price / Verdict for one Riven type, computed from a
-//! live warframe.market auction-listing snapshot — per
-//! `docs/specs/riven-browse-tab.md` §3, settled across issues #98/#102/#103.
-//! No historical/completed-sale data exists for rivens anywhere in the API
-//! (`docs/research/warframe-market-riven-pricing-api.md` §6), so this is
-//! necessarily built entirely from the current live snapshot's depth and
-//! outlier-trimmed percentiles, not a trend.
-//!
-//! Pure functions over [`ListingInput`] — a slim, crate-local mirror of
-//! [`wf_data::riven_market::RivenAuction`]'s three price-relevant fields
-//! (all already `pub` there) — rather than the full auction type, so this
-//! module stays independently testable without reaching into
-//! `wf-data`-internal fields.
+//! Listing statistics for the per-copy advisor.
 
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
@@ -18,15 +6,8 @@ use time::{Duration, OffsetDateTime};
 /// Recency window for the listing filter (§3.1) — a placeholder, not
 /// calibrated against real distribution data (spec §3.4's closing note).
 pub const RECENCY_WINDOW_DAYS: i64 = 30;
-/// Minimum price-bearing listings (post-filter, post-extraction) before
-/// Floor is trusted enough to drive a Verdict, and before Ceiling is shown
-/// at full confidence (§3.3) — a placeholder.
+/// Minimum sample for comparable offers and normal confidence.
 pub const MIN_LISTINGS: usize = 5;
-/// A Riven type's Floor below this absolute plat value reads as "not worth
-/// real plat" (§3.4) — a placeholder, deliberately not scaled to the
-/// weapon's own Ceiling/Median (a ratio approach was tried and rejected;
-/// see the spec's rationale).
-pub const WORTHLESS_THRESHOLD_PLAT: u32 = 15;
 
 /// The three fields [`evaluate`] needs off one listing — a slim mirror of
 /// [`wf_data::riven_market::RivenAuction`]'s public price fields. Owner
@@ -42,38 +23,20 @@ pub struct ListingInput {
     pub updated: Option<OffsetDateTime>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Verdict {
-    LikelyKeep,
-    LikelyDissolve,
-    /// Too few real listings to trust Floor for a keep/dissolve call —
-    /// abstain rather than guess (§3.4).
-    InsufficientData,
-}
-
-/// The computed Floor/Ceiling/Verdict for one Riven type — a group-level
-/// fact (CONTEXT.md's Verdict entry), not per owned copy.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct RivenTypeVerdict {
-    /// `None` only when there are zero price-bearing listings at all (no
-    /// percentile is definable). Otherwise always populated — even when the
-    /// price-bearing set is below [`MIN_LISTINGS`], Floor still displays its
-    /// caveated computed number; only the *Verdict* abstains (§3.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RivenListings {
+    #[serde(default)]
+    pub median: Option<u32>,
+    #[serde(default)]
+    pub sample: usize,
+    #[serde(default)]
+    pub rolls: Vec<(u64, u32)>,
     pub floor: Option<u32>,
-    /// Same "always computed when any signal exists" rule as `floor`.
     pub ceiling: Option<u32>,
-    /// Below [`MIN_LISTINGS`], Ceiling is still shown but flagged
-    /// low-confidence (§3.3) — unlike Floor, it's never hard-gated, since
-    /// it's informational upside, not the load-bearing number the Verdict
-    /// depends on.
     pub ceiling_low_confidence: bool,
-    pub verdict: Verdict,
 }
 
-/// Compute the Floor/Ceiling/Verdict for one Riven type from its listing
-/// snapshot, as of `now` (passed explicitly rather than read internally, so
-/// this stays a pure, deterministically-testable function).
-pub fn evaluate(listings: &[ListingInput], now: OffsetDateTime) -> RivenTypeVerdict {
+pub fn evaluate(listings: &[ListingInput], now: OffsetDateTime) -> RivenListings {
     let mut prices = price_signals(listings, now);
     prices.sort_by(|a, b| a.partial_cmp(b).expect("prices are never NaN"));
 
@@ -81,18 +44,13 @@ pub fn evaluate(listings: &[ListingInput], now: OffsetDateTime) -> RivenTypeVerd
     let ceiling = percentile(&prices, 90.0);
     let low_confidence = prices.len() < MIN_LISTINGS;
 
-    let verdict = match floor {
-        _ if low_confidence => Verdict::InsufficientData,
-        Some(f) if f < WORTHLESS_THRESHOLD_PLAT as f64 => Verdict::LikelyDissolve,
-        Some(_) => Verdict::LikelyKeep,
-        None => Verdict::InsufficientData,
-    };
-
-    RivenTypeVerdict {
+    RivenListings {
+        median: percentile(&prices, 50.0).map(|p| p.round() as u32),
+        sample: prices.len(),
+        rolls: Vec::new(),
         floor: floor.map(|f| f.round() as u32),
         ceiling: ceiling.map(|c| c.round() as u32),
         ceiling_low_confidence: low_confidence,
-        verdict,
     }
 }
 
@@ -110,7 +68,7 @@ fn price_signals(listings: &[ListingInput], now: OffsetDateTime) -> Vec<f64> {
         .collect()
 }
 
-fn is_recent(listing: &ListingInput, now: OffsetDateTime) -> bool {
+pub(crate) fn is_recent(listing: &ListingInput, now: OffsetDateTime) -> bool {
     match listing.updated {
         // No timestamp at all is treated as stale (conservative — this
         // filter's whole purpose is trusting only listings with a known,
@@ -120,7 +78,7 @@ fn is_recent(listing: &ListingInput, now: OffsetDateTime) -> bool {
     }
 }
 
-fn price_of(listing: &ListingInput) -> Option<u32> {
+pub(crate) fn price_of(listing: &ListingInput) -> Option<u32> {
     if listing.is_direct_sell {
         listing.buyout_price
     } else {
@@ -181,17 +139,15 @@ mod tests {
         let result = evaluate(&[], now());
         assert_eq!(result.floor, None);
         assert_eq!(result.ceiling, None);
-        assert_eq!(result.verdict, Verdict::InsufficientData);
+        assert_eq!(result.median, None);
         assert!(result.ceiling_low_confidence);
     }
 
     #[test]
     fn below_min_listings_abstains_even_though_floor_and_ceiling_still_compute() {
-        // 4 listings, all well above the worthless threshold — still
-        // abstains purely on count, per §3.3/§3.4.
         let listings: Vec<_> = (0..4).map(|_| direct_sell(100, 1)).collect();
         let result = evaluate(&listings, now());
-        assert_eq!(result.verdict, Verdict::InsufficientData);
+        assert_eq!(result.sample, 4);
         assert_eq!(result.floor, Some(100));
         assert!(result.ceiling_low_confidence);
     }
@@ -200,27 +156,17 @@ mod tests {
     fn exactly_min_listings_no_longer_abstains() {
         let listings: Vec<_> = (0..MIN_LISTINGS).map(|_| direct_sell(100, 1)).collect();
         let result = evaluate(&listings, now());
-        assert_ne!(result.verdict, Verdict::InsufficientData);
+        assert_eq!(result.sample, MIN_LISTINGS);
         assert!(!result.ceiling_low_confidence);
     }
 
     #[test]
-    fn floor_below_worthless_threshold_is_likely_dissolve() {
-        let listings: Vec<_> = (0..MIN_LISTINGS)
-            .map(|_| direct_sell(WORTHLESS_THRESHOLD_PLAT - 1, 1))
-            .collect();
+    fn mixed_prices_retain_median_and_sample() {
+        let listings = [10, 10, 200, 450, 17000].map(|p| direct_sell(p, 1));
         let result = evaluate(&listings, now());
-        assert_eq!(result.verdict, Verdict::LikelyDissolve);
-    }
-
-    #[test]
-    fn floor_exactly_at_worthless_threshold_is_likely_keep_not_dissolve() {
-        // The comparison is strict `<`, so the threshold value itself keeps.
-        let listings: Vec<_> = (0..MIN_LISTINGS)
-            .map(|_| direct_sell(WORTHLESS_THRESHOLD_PLAT, 1))
-            .collect();
-        let result = evaluate(&listings, now());
-        assert_eq!(result.verdict, Verdict::LikelyKeep);
+        assert_eq!(result.median, Some(200));
+        assert_eq!(result.sample, 5);
+        assert_eq!(result.floor, Some(10));
     }
 
     #[test]
@@ -235,7 +181,7 @@ mod tests {
         let result = evaluate(&listings, now());
         // Only the 3 direct-sell listings count toward MIN_LISTINGS, so this
         // still abstains despite 5 raw listings being present.
-        assert_eq!(result.verdict, Verdict::InsufficientData);
+        assert!(result.ceiling_low_confidence);
     }
 
     #[test]
@@ -253,7 +199,7 @@ mod tests {
             .collect();
         let result = evaluate(&listings, now());
         assert_eq!(result.floor, None);
-        assert_eq!(result.verdict, Verdict::InsufficientData);
+        assert!(result.ceiling_low_confidence);
     }
 
     #[test]

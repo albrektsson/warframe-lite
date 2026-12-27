@@ -1,25 +1,11 @@
-//! Bulk historical Riven sale statistics from WFCD's `warframestat.us` API —
-//! `GET /pc/rivens`. A **different** data source and shape from
-//! [`crate::riven_pricing`]'s live warframe.market auction percentiles: this
-//! is pre-aggregated avg/median/min/max/stddev/`pop` (sample size) over *all*
-//! recorded historical sales, split only by rerolled vs. unrolled, not a
-//! live-listing snapshot. One unauthenticated GET returns every weapon's
-//! stats at once (confirmed live, 2026-08-17: ~145KB, no rate limit), so this
-//! is the Rivens tab's fast, whole-list price signal for sort/filter — the
-//! live per-weapon Floor/Ceiling/Verdict (ADR-0020) stays the authoritative
-//! number shown once it lazily resolves; this is only ever a placeholder
-//! estimate ahead of that.
-//!
-//! Fetch + cache mirrors [`crate::riven_catalogue::RivenCatalogue::load_cached`]
-//! exactly (weekly TTL, stale-served on failure) — see that doc for the
-//! rationale, not repeated here.
+//! PC Riven trade medians and relative popularity from WarframeStat.
+//! One weekly request covers all weapons and both reroll states.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::riven_catalogue::RivenModCategory;
-use crate::riven_pricing::MIN_LISTINGS;
 
 const URL: &str = "https://api.warframestat.us/pc/rivens";
 const CACHE_FILE: &str = "riven-bulk-stats-v1.json";
@@ -39,10 +25,6 @@ fn parse_category(key: &str) -> Option<RivenModCategory> {
     }
 }
 
-/// One `(category, weapon name, rerolled)` entry's stats — only `median` and
-/// `pop` are kept; the endpoint also carries `avg`/`min`/`max`/`stddev`, but
-/// nothing in this app reads them (median is the sort/filter signal, `pop`
-/// its confidence gate — see [`RivenBulkStats::median_plat`]).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct BulkRivenStat {
     median: f64,
@@ -79,44 +61,26 @@ impl RivenBulkStats {
         Self { entries: HashMap::new() }
     }
 
-    /// Build a stats set directly from known `(category, weapon name,
-    /// rerolled, median plat)` entries, for tests elsewhere in the workspace
-    /// that need a known stats set without going through a fetch — mirrors
-    /// [`crate::riven_catalogue::RivenCatalogue::from_parts_for_test`]. `pop`
-    /// is fixed at [`MIN_LISTINGS`] purely as a plausible sample size — it no
-    /// longer gates anything (see [`Self::median_plat`]'s doc).
+    /// Synthetic medians with a fixed relative popularity for tests.
     pub fn from_entries_for_test(entries: Vec<(RivenModCategory, String, bool, u32)>) -> Self {
         Self {
             entries: entries
                 .into_iter()
                 .map(|(cat, name, rerolled, median)| {
-                    ((cat, name, rerolled), BulkRivenStat { median: median as f64, pop: MIN_LISTINGS as u32 })
+                    ((cat, name, rerolled), BulkRivenStat { median: median as f64, pop: 1 })
                 })
                 .collect(),
         }
     }
 
-    /// The median historical sale price for `weapon_name` under
-    /// `mod_category`, split by whether the copy being priced has been
-    /// rerolled at least once. `None` only when unmatched (no entry for this
-    /// weapon/state at all).
-    ///
-    /// Unlike [`crate::riven_pricing::evaluate`]'s live-listing percentiles,
-    /// this carries **no** [`MIN_LISTINGS`]-style confidence gate — an
-    /// earlier version reused that exact threshold here and it was wrong:
-    /// live warframe.market listing depth and this endpoint's *historical
-    /// sale count* are not comparable quantities. Checked live 2026-08-17
-    /// against a real 63-riven owned set: 59/59 weapons matched by name, but
-    /// only 8/59 had `pop >= 5` in either state — most real entries sit at
-    /// `pop: 1`-`3`. Gating at 5 silently starved the Rivens tab's
-    /// placeholder estimate (and its Price sort / Useless filter) down to
-    /// near-uselessness. Every caller already treats this as a rough,
-    /// clearly-labeled estimate ahead of the authoritative live Verdict, not
-    /// a load-bearing number — so a thin sample is exactly the case this
-    /// exists to (imperfectly) cover, not one to hide.
+    /// Relative popularity is not a sample count. Keep all matched medians.
     pub fn median_plat(&self, mod_category: RivenModCategory, weapon_name: &str, rerolled: bool) -> Option<u32> {
         let stat = self.entries.get(&(mod_category, weapon_name.to_string(), rerolled))?;
         Some(stat.median.round() as u32)
+    }
+
+    pub fn popularity(&self, category: RivenModCategory, name: &str, rerolled: bool) -> Option<u32> {
+        self.entries.get(&(category, name.to_string(), rerolled)).map(|s| s.pop)
     }
 
     /// Fetch + cache (weekly TTL, stale-served on failure), mirroring
@@ -206,10 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_recorded_sale_is_still_returned_not_gated_away() {
-        // Real `warframestat.us` data is thin — most weapons sit at `pop: 1`-`3`
-        // (see `median_plat`'s doc) — so a `pop: 1` entry must still resolve;
-        // an earlier version wrongly gated this to `None`.
+    fn low_popularity_preserves_the_median() {
         let stats = RivenBulkStats::new(BulkStatsData {
             entries: vec![(RivenModCategory::Melee, "Test Melee".to_string(), false, BulkRivenStat { median: 500.0, pop: 1 })],
         });

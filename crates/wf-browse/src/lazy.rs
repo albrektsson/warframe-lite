@@ -56,9 +56,15 @@ impl<V> Default for LazyMap<V> {
     }
 }
 
-impl<V: Copy + Send + 'static> LazyMap<V> {
+impl<V: Clone + Send + 'static> LazyMap<V> {
     pub fn get(&self, key: &str) -> Lazy<V> {
-        self.entries().get(key).map_or(Lazy::Loading, |entry| entry.shown)
+        self.entries().get(key).map_or(Lazy::Loading, |entry| entry.shown.clone())
+    }
+
+    pub fn is_fresh(&self, key: &str) -> bool {
+        self.entries().get(key).is_some_and(|entry| {
+            entry.failures == 0 && entry.next_fetch.is_some_and(|due| due > Instant::now())
+        })
     }
 
     /// Whether anything is on its way.
@@ -116,9 +122,9 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
             FetchStatus::Ok => 0,
             FetchStatus::Failed => previous.map_or(1, |entry| entry.failures + 1),
         };
-        let shown = match (status, value, previous.map(|entry| entry.shown)) {
+        let shown = match (status, value, previous.map(|entry| entry.shown.clone())) {
             (FetchStatus::Failed, None, Some(Lazy::Ready(last))) => Lazy::Ready(last),
-            _ => Lazy::Ready(value),
+            (_, value, _) => Lazy::Ready(value),
         };
         let delay = if failures > 0 {
             backoff_interval(RETRY_COOLDOWN, failures, RETRY_CAP)
@@ -133,7 +139,7 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
     pub fn of(values: &[(&str, Option<V>)]) -> Self {
         let map = Self::default();
         for (key, value) in values {
-            map.land(key, *value, FetchStatus::Ok, wf_relic::BROWSE_TTL, Instant::now());
+            map.land(key, value.clone(), FetchStatus::Ok, wf_relic::BROWSE_TTL, Instant::now());
         }
         map
     }
@@ -146,7 +152,7 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
 /// Where a batch started by [`LazyMap::ensure`] puts its results.
 pub struct Landing<V>(LazyMap<V>);
 
-impl<V: Copy + Send + 'static> Landing<V> {
+impl<V: Clone + Send + 'static> Landing<V> {
     /// Show the last known value while keeping this key claimed.
     pub fn preview(&self, key: &str, value: Option<V>) {
         if let Some(entry) = self.0.entries().get_mut(key) {
@@ -212,6 +218,7 @@ mod tests {
         assert!(map.claim(needed(), t).is_empty(), "in flight");
         let remaining = Duration::from_secs(10);
         map.land("key", Some(42), FetchStatus::Ok, remaining, t);
+        assert!(map.is_fresh("key"));
         assert!(!due(&map, t, remaining / 2));
         assert!(due(&map, t, remaining));
         assert!(!due(&map, t, remaining));
@@ -226,6 +233,7 @@ mod tests {
     fn stale_fallback_retries_and_survives_a_failed_refresh() {
         let (map, t) = (LazyMap::<u32>::default(), Instant::now());
         map.land("key", Some(42), FetchStatus::Failed, RETRY_CAP, t);
+        assert!(!map.is_fresh("key"));
         assert!(!due(&map, t, RETRY_COOLDOWN));
         assert!(due(&map, t, RETRY_COOLDOWN * 2));
         let next = t + RETRY_COOLDOWN * 2;

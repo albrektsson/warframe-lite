@@ -1,11 +1,9 @@
 //! Reference data [`crate::riven_decode`] needs to turn a raw riven
-//! fingerprint into a displayed stat line: per-weapon **Disposition** +
-//! `omegaAttenuation`, and per-**Riven type** base stat-roll ranges. Per
-//! [issue #95](https://github.com/albrektsson/warframe-lite/issues/95)'s
-//! research (`docs/research/riven-disposition-and-stat-decoding.md`), both
-//! live in WFCD's `warframe-items` dataset — already vendored per
-//! [ADR-0011](../../../docs/adr/0011-warframe-items-for-prime-part-build-quantities.md)
-//! and fetched (for a different purpose, Prime build quantities) by
+//! fingerprint into a displayed stat line. WFCD provides weapon names,
+//! categories and base rolls. Disposition fields identify eligible entries.
+//! Hotfix 44.1.3 standardized the multiplier across weapons.
+//! See [ADR-0011](../../../docs/adr/0011-warframe-items-for-prime-part-build-quantities.md)
+//! and
 //! [`crate::part_quantities`].
 //!
 //! This is a **separate** fetch pass, not an extension of
@@ -150,11 +148,9 @@ pub struct WeaponRivenInfo {
     /// DE `uniqueName` to a display name (`ItemIndex` only does fuzzy
     /// name→market-slug matching, the opposite direction).
     pub name: String,
-    /// 1-5, the in-game circle count.
+    /// Legacy circle count retained for cache compatibility.
     pub disposition: u8,
-    /// The exact float DE's decode formula multiplies by — not always a
-    /// simple function of `disposition` (see the research doc), so both are
-    /// kept rather than deriving one from the other.
+    /// Legacy catalogue value, ignored when decoding.
     pub omega_attenuation: f32,
     pub mod_category: RivenModCategory,
 }
@@ -199,6 +195,10 @@ impl RivenCatalogue {
             weapons,
             base_values,
         })
+    }
+
+    pub fn local() -> Self {
+        wf_data::cache::load_blob(CACHE_FILE).map(|cached| Self::new(cached.value)).unwrap_or_else(Self::empty)
     }
 
     /// Whether no weapon is known at all (the catalogue never loaded).

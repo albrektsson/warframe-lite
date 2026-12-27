@@ -64,7 +64,7 @@ pub(crate) struct Live {
     /// What was scanned, per refinement; empty when nothing was.
     pub(crate) owned_relics: wf_relic::OwnedRelics,
     pub(crate) owned_parts: OwnedParts,
-    /// The owned rivens by weapon. Their Verdicts are read from
+    /// The owned rivens by weapon. Their listing statistics are read from
     /// [`LazyVerdicts`] when drawn (ADR-0020).
     pub(crate) riven_groups: Vec<RivenGroup>,
 }

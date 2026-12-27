@@ -1,5 +1,7 @@
 # Spec: riven browse tab (decode, price, and rank Unveiled rivens)
 
+> The [Riven advisor](riven-advisor.md) supersedes the original disposition, ranking and presentation rules below.
+
 Destination of wayfinder map [issue #94](https://github.com/albrektsson/warframe-lite/issues/94).
 Every decision below was resolved on that map; each section links back to the
 ticket that made the call, and the ticket is the primary source if this spec

@@ -1,6 +1,6 @@
 //! Decode a raw riven fingerprint's encoded buff/curse `Value`s into
 //! displayable stat lines (e.g. "+126% Crit Chance"), using
-//! [`crate::riven_catalogue::RivenCatalogue`]'s per-weapon Disposition and
+//! the uniform multiplier from DE Hotfix 44.1.3 and
 //! per-[`crate::riven_catalogue::RivenModCategory`] base stat ranges.
 //!
 //! Pure, no I/O — the raw fingerprint fields (`compat`/`buffs`/`curses`/…)
@@ -11,7 +11,7 @@
 //! `wf-mem`'s own type; `wf-mem`'s `persist.rs` is the one place that
 //! bridges the two.
 //!
-//! The formula (roll-quality decode, disposition-scaled attenuation,
+//! The formula (roll-quality decode, uniform attenuation,
 //! buff/curse-count attenuation tables, rank scaling, non-percentage-tag
 //! display rules) is confirmed identical across three independent primary
 //! sources — WFHelper's `services/rivenFingerprint.ts`/`rivenConstants.ts`
@@ -44,12 +44,6 @@ const NUM_BUFFS_ATTEN: [f64; 6] = [0.0, 1.0, 0.660_000_03, 0.5, 0.400_000_01, 0.
 /// Curse-specific attenuation, indexed by number of *buffs* (not curses).
 const NUM_BUFFS_CURSE_ATTEN: [f64; 6] = [0.0, 1.0, 0.330_000_01, 0.5, 1.25, 1.5];
 
-/// Stats displayed as a fixed-precision value or a multiplier instead of a
-/// percentage. `docs/research/riven-disposition-and-stat-decoding.md`'s
-/// citation of the simpler `RivenParser.js` only names these loosely as
-/// "faction damage multipliers" and two melee-combo tags; this exact set is
-/// WFHelper's own `rivenConstants.ts::NON_PERCENTAGE_TAGS`, fetched
-/// directly and confirmed current as of this implementation.
 const NON_PERCENTAGE_TAGS: &[&str] = &[
     "WeaponFactionDamageGrineer",
     "WeaponFactionDamageCorpus",
@@ -60,6 +54,7 @@ const NON_PERCENTAGE_TAGS: &[&str] = &[
     "WeaponMeleeComboInitialBonusMod",
     "ComboDurationMod",
     "WeaponMeleeRangeIncMod",
+    "WeaponPunctureDepthMod",
 ];
 
 /// One `buffs`/`curses` entry: a stat tag and its raw encoded roll value —
@@ -78,21 +73,11 @@ pub struct DecodedStat {
     /// meaning "+45.7%"), or the tag's own fixed-precision/multiplier value
     /// for [`NON_PERCENTAGE_TAGS`] (see [`display_value`]).
     pub value: f64,
-    /// A curse's stat direction is the *opposite* of its base value's sign
-    /// (a damage curse shows negative; a curse on an inherently negative
-    /// stat like Recoil shows positive, i.e. "more recoil") — already
-    /// folded into `value`'s sign here, so a caller never needs to also
-    /// consult whether the source entry was a buff or curse.
+    /// True for buffs, including recoil reduction where the number is negative.
     pub is_positive: bool,
-    /// Faction-damage and melee-combo-bonus tags display as a `(1 + value)`
-    /// multiplier (e.g. `1.25`) rather than a raw percentage/fixed value.
+    /// Faction damage uses a multiplier. Older scans also used one for Initial Combo.
     pub is_multiplier: bool,
-    /// True for every [`NON_PERCENTAGE_TAGS`] entry, including the two
-    /// (`ComboDurationMod`, `WeaponMeleeRangeIncMod`) that are non-percentage
-    /// but *not* [`Self::is_multiplier`] — those display `value` as a plain
-    /// fixed-precision number, not a percentage or a multiplier. A caller
-    /// only needs to check `is_multiplier` first, then this, to pick the
-    /// right unit/format.
+    /// Flat units and multipliers.
     pub is_non_percentage: bool,
 }
 
@@ -173,9 +158,8 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
-fn attenuation(weapon: &WeaponRivenInfo) -> f64 {
-    SPECIFIC_FIT_ATTEN * weapon.omega_attenuation as f64 * BASE_DRAIN
-}
+/// DE Hotfix 44.1.3 standardized every Riven, including weapons in older caches.
+const ATTENUATION: f64 = SPECIFIC_FIT_ATTEN * 1.2 * BASE_DRAIN;
 
 fn is_non_percentage(tag: &str) -> bool {
     NON_PERCENTAGE_TAGS.contains(&tag)
@@ -183,7 +167,7 @@ fn is_non_percentage(tag: &str) -> bool {
 
 fn is_multiplier_tag(tag: &str) -> bool {
     is_non_percentage(tag)
-        && (tag.contains("FactionDamage") || tag == "WeaponMeleeComboInitialBonusMod")
+        && tag.contains("FactionDamage")
 }
 
 /// Non-percentage tags round to 2 decimals of the raw value directly;
@@ -225,7 +209,7 @@ fn decode_buff(
     let buffs_atten = NUM_BUFFS_ATTEN[num_buffs.min(NUM_BUFFS_ATTEN.len() - 1)];
     let curse_bonus = CURSE_BONUS_BASE.powi(num_curses as i32);
     let raw = base_value
-        * attenuation(weapon)
+        * ATTENUATION
         * curse_bonus
         * roll_mul
         * buffs_atten
@@ -280,7 +264,7 @@ fn decode_curse(
     let buffs_in_curse_table =
         NUM_BUFFS_CURSE_ATTEN[num_buffs.min(NUM_BUFFS_CURSE_ATTEN.len() - 1)];
     let raw = base_value.abs()
-        * attenuation(weapon)
+        * ATTENUATION
         * roll_mul
         * buffs_in_curse_table
         * curses_in_buff_table
@@ -302,18 +286,35 @@ fn decode_curse(
     // value sign: a curse on a normally-positive stat (e.g. Crit Chance)
     // shows negative; a curse on an inherently negative-base stat (e.g.
     // Recoil, where "more" is worse) shows positive.
-    let (value, is_positive) = if base_value > 0.0 {
-        (-magnitude, false)
-    } else {
-        (magnitude, true)
-    };
     DecodedStat {
         tag: stat.tag.clone(),
-        value,
-        is_positive,
+        value: if base_value > 0.0 { -magnitude } else { magnitude },
+        is_positive: false,
         is_multiplier,
         is_non_percentage: is_non_pct,
     }
+}
+
+impl DecodedStat {
+    pub fn is_buff(&self) -> bool {
+        match self.tag.as_str() {
+            "WeaponRecoilReductionMod" | "WeaponMeleeComboPointsOnHitMod" => self.value < 0.0,
+            _ => self.is_positive,
+        }
+    }
+}
+
+pub(crate) fn relative_strength(r: &DecodedRiven, stat: &DecodedStat, catalogue: &RivenCatalogue, buffs: usize, curses: usize) -> Option<f64> {
+    let base = catalogue.base_value(r.mod_category, &stat.tag)?;
+    let share = if stat.is_buff() {
+        NUM_BUFFS_ATTEN[buffs] * CURSE_BONUS_BASE.powi(curses as i32)
+    } else {
+        NUM_BUFFS_CURSE_ATTEN[buffs] * NUM_BUFFS_ATTEN[curses]
+    };
+    let nominal = base.abs() * ATTENUATION * share * (r.rank + 1) as f64;
+    let actual = if stat.is_multiplier { stat.value - 1.0 } else if stat.is_non_percentage { stat.value } else { stat.value / 100.0 };
+    let diff = (actual.abs() / nominal - 1.0) * 100.0;
+    (diff.abs() <= 11.0).then(|| diff.clamp(-10.0, 10.0))
 }
 
 #[cfg(test)]
@@ -342,6 +343,17 @@ mod tests {
             )],
         );
         (catalogue, unique_name)
+    }
+
+    #[test]
+    fn a_legacy_catalogue_multiplier_is_ignored() {
+        let (catalogue, key) = soma_prime();
+        let r = decode(RawRiven {
+            weapon_unique_name: key, polarity: None, mastery_req: None, rank: Some(0),
+            rerolls: None, buffs: &[RawStat { tag: "WeaponCritChanceMod".into(), value: 0x1fff_ffff }],
+            curses: &[],
+        }, &catalogue).unwrap();
+        assert_eq!(r.stats[0].value, 2700.0);
     }
 
     #[test]

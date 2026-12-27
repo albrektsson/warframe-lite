@@ -190,16 +190,9 @@ until the player unveils it themselves.
 _Avoid_: Unidentified riven.
 
 **Disposition**:
-DE's per-weapon riven-quality multiplier — shown in-game as 1-5 circles —
-that scales how strong a given weapon's Rivens can roll, independent of the
-roll itself. Sourced from WFCD's `warframe-items` dataset's `disposition`
-(the 1-5 circle count) and `omegaAttenuation` (the exact float the decode
-formula multiplies by) fields, per
-[issue #95](https://github.com/albrektsson/warframe-lite/issues/95)'s
-research (`docs/research/riven-disposition-and-stat-decoding.md`) — see
-`crates/wf-relic/src/riven_catalogue.rs`.
-_Avoid_: Riven rating (used informally by the community; "Disposition" is
-DE's own term).
+The former per-weapon Riven multiplier. [DE Hotfix 44.1.3](https://forums.warframe.com/topic/1529796-iceblade-of-narin-the-icebind-hotfix-4413/)
+set all Rivens to the equivalent of 1.2. Variant selection affects how the
+advisor scores stats. It leaves their decoded magnitudes unchanged.
 
 **Riven type**:
 The buff/curse-slot archetype a weapon's Rivens roll from — effectively
@@ -220,41 +213,15 @@ into one canonical type at the `wf-data` boundary (see
 _Avoid_: Polarity code, AP code (the raw upstream spelling — never surfaced
 past the parse boundary).
 
-**Floor price**:
-The cheapest real price signal for a riven's **Riven type** on
-warframe.market, derived from a live-listing snapshot only — rivens have no
-sale-history endpoint, unlike Prime Parts — filtered by listing recency and
-outlier-trimmed rather than a single listing taken at face value. Filtered
-by the listing's own `updated` timestamp, not seller online/ingame/offline
-status: a listing from an offline seller is exactly as valid a price signal
-as one from someone currently reachable, so status plays no role in Floor/
-Ceiling — a recency-only filter also avoids skewing the result toward
-whichever timezone happens to be awake when the player checks. The primary
-signal for "is this weapon's riven worth anything at all"; when too few
-real listings exist to trust, the **Verdict** abstains rather than
-guessing.
-
-**Ceiling price**:
-The highest real price signal for a riven's **Riven type**, computed the
-same way as **Floor price** — a signal for how much upside a well-rolled
-copy could fetch, not a claim about what a specific owned riven is worth.
-Unlike Floor price, thin data never hides the Ceiling; it's shown flagged as
-low-confidence instead, since it's informational rather than the load-bearing
-number the **Verdict** depends on.
+**Floor price** and **Ceiling price**:
+The 10th and 90th percentiles of recent warframe.market buyouts and top
+bids for a Riven type. All seller statuses count. Fewer than five listings
+indicate low confidence.
 
 **Verdict**:
-The browse tab's computed recommendation for one **Riven type** (a
-group-level fact shown once per weapon group, not per owned copy — see
-**Riven type**) — "likely dissolve/transmute," "likely keep," or an
-abstained "insufficient data" when the type has too few real listings to
-trust — derived from its **Floor price** alone (no community weapon-tier
-signal exists with a real API): "likely dissolve/transmute" when Floor sits
-below a placeholder minimum-worth constant (an absolute plat amount, not
-scaled to that weapon's own price range — a Riven type's Floor is either
-worth real plat or it isn't, regardless of how much its Ceiling reaches),
-"likely keep" otherwise. Always shown alongside the raw Floor/Ceiling numbers
-it's based on rather than as a standalone badge. Never an action the app
-performs itself — see
+The [Riven advisor](docs/specs/riven-advisor.md) recommends an action for
+each owned copy using its roll, the selected weapon setup and market context.
+The app never acts on the recommendation. See
 [ADR-0001](docs/adr/0001-observe-only-never-touch-game-process.md) and
 [ADR-0003](docs/adr/0003-browse-gui-is-read-only.md).
 

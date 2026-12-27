@@ -14,6 +14,7 @@ pub mod prime_part;
 pub mod regions;
 pub mod relic_names;
 pub mod relics;
+pub mod riven_advisor;
 pub mod riven_bulk_stats;
 pub mod riven_catalogue;
 pub mod riven_decode;
@@ -50,8 +51,8 @@ pub use riven_bulk_stats::RivenBulkStats;
 pub use riven_catalogue::{RivenCatalogue, RivenModCategory, WeaponRivenInfo};
 pub use riven_decode::{decode as decode_riven, DecodedRiven, DecodedStat, RawRiven as RivenRawRiven, RawStat as RivenRawStat};
 pub use riven_pricing::{
-    evaluate as evaluate_riven_price, ListingInput, RivenTypeVerdict, Verdict as RivenVerdict,
-    MIN_LISTINGS as RIVEN_MIN_LISTINGS, WORTHLESS_THRESHOLD_PLAT,
+    evaluate as evaluate_riven_price, ListingInput, RivenListings,
+    MIN_LISTINGS as RIVEN_MIN_LISTINGS,
 };
 pub use run_pick::{
     has_valuable_rare, is_rare_drop, needed_parts, picks_in_view, pinned_primes, run_picks, Goal, PicksInView, RunPick,
@@ -83,13 +84,13 @@ fn market_file(platform: &str, file: &str) -> String {
     }
 }
 
-/// A disk-backed cache of per-Riven-type Floor/Ceiling/Verdict results,
+/// A disk-backed cache of per-Riven-type listing statistics,
 /// keyed by `weapon_url_name` (the warframe.market riven-weapon slug — see
 /// [`wf_data::riven_market`]). Never shares storage with [`OwnedRivens`]'s
 /// `rivens.json`: identity/decoded-stat data persists across sessions, but
 /// price/Verdict data is explicitly live-only (spec §6) — this cache exists
 /// purely for the stale-serves-instantly pattern, not as a source of truth.
-pub type RivenPriceCache = wf_data::cache::KeyedCache<RivenTypeVerdict>;
+pub type RivenPriceCache = wf_data::cache::KeyedCache<RivenListings>;
 
 /// Load the shared on-disk riven-price cache.
 pub fn riven_price_cache(platform: &str) -> RivenPriceCache {
@@ -512,19 +513,17 @@ pub async fn cached_plat_status(
     (price.and_then(|s| s.lowest_sell), status)
 }
 
-/// [`RivenTypeVerdict`] for `weapon_url_name` via the disk riven-price cache,
+/// [`RivenListings`] for `weapon_url_name` via the disk riven-price cache,
 /// with the same fallback rules as Prime Part prices.
 pub async fn cached_riven_verdict_status(
     cache: &RivenPriceCache,
     market: &RivenMarketClient,
     weapon_url_name: &str,
     opts: PriceOpts,
-) -> (Option<RivenTypeVerdict>, FetchStatus) {
+) -> (Option<RivenListings>, FetchStatus) {
     cached_or_fetch(cache, weapon_url_name, Kind::Auction, opts, |_| SIX_HOURS, async |permit| {
-        let listings: Vec<ListingInput> = market
-            .auctions_for(weapon_url_name, permit)
-            .await?
-            .iter()
+        let auctions = market.auctions_for(weapon_url_name, permit).await?;
+        let listings: Vec<ListingInput> = auctions.iter()
             .map(|a| ListingInput {
                 is_direct_sell: a.is_direct_sell,
                 buyout_price: a.buyout_price,
@@ -532,7 +531,14 @@ pub async fn cached_riven_verdict_status(
                 updated: a.updated,
             })
             .collect();
-        Ok(evaluate_riven_price(&listings, time::OffsetDateTime::now_utc()))
+        let now = time::OffsetDateTime::now_utc();
+        let mut result = evaluate_riven_price(&listings, now);
+        result.rolls = listings.iter().zip(&auctions).filter_map(|(listing, auction)| {
+            if !listing.is_direct_sell || !riven_pricing::is_recent(listing, now) { return None; }
+            let signature = riven_advisor::auction_signature(auction)?;
+            Some((signature, riven_pricing::price_of(listing)?))
+        }).collect();
+        Ok(result)
     })
     .await
 }
