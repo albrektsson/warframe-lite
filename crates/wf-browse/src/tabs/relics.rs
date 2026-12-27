@@ -522,7 +522,7 @@ impl BrowseApp {
             }
         });
         self.ensure_lazy_prices(wanted.0, &self.reward_prices);
-        self.ensure_lazy_prices(wanted.1, &self.relic_prices);
+        self.ensure_relic_prices(wanted.1);
         if let Some((relic, refinement)) = forget {
             let inventory = OwnedInventory::open();
             if let Err(e) = inventory.clear_relic(&relic, refinement) {

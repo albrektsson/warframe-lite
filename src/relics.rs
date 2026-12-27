@@ -81,7 +81,7 @@ pub(crate) async fn relics_cmd(config: &Config) -> Result<()> {
             continue;
         }
         let plat = if price {
-            wf_relic::cached_plat(&cache, &market, &r.slug(), wf_relic::PriceOpts::default()).await
+            wf_relic::cached_plat(&cache, &market, &r.slug(), wf_relic::PriceOpts::relic()).await
         } else {
             None
         };
@@ -92,7 +92,6 @@ pub(crate) async fn relics_cmd(config: &Config) -> Result<()> {
             plat,
         });
     }
-    cache.save();
     wf_relic::rank_relics(&mut picks);
 
     if picks.is_empty() {
@@ -146,7 +145,7 @@ pub(crate) async fn relic_guide_png(config: &Config) -> Result<()> {
                 continue;
             }
             let plat =
-                wf_relic::cached_plat(&cache, &market, &r.slug(), wf_relic::PriceOpts::default())
+                wf_relic::cached_plat(&cache, &market, &r.slug(), wf_relic::PriceOpts::relic())
                     .await;
             picks.push(wf_relic::RelicPick {
                 display: r.display.clone(),
@@ -156,7 +155,6 @@ pub(crate) async fn relic_guide_png(config: &Config) -> Result<()> {
             });
         }
     }
-    cache.save();
     wf_relic::rank_relics(&mut picks);
 
     let font = wf_overlay::load_font()?;
@@ -237,10 +235,9 @@ pub(crate) async fn mastery_plan_cmd(config: &Config) -> Result<()> {
             continue;
         }
         let plat =
-            wf_relic::cached_plat(&cache, &market, &relic.slug(), wf_relic::PriceOpts::default()).await;
+            wf_relic::cached_plat(&cache, &market, &relic.slug(), wf_relic::PriceOpts::relic()).await;
         relic_prices.insert(relic.slug(), plat);
     }
-    cache.save();
 
     let ctx = wf_relic::RelicContext {
         index: &index,

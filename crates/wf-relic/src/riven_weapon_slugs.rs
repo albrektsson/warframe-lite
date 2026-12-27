@@ -42,7 +42,7 @@ pub async fn load_cached_with_origin(
 ) -> anyhow::Result<(HashMap<String, String>, wf_data::cache::Origin)> {
     let file = crate::market_file(platform, CACHE_FILE);
     let (map, origin) =
-        wf_data::cache::load_or_fetch::<HashMap<String, String>, _>(&file, crate::CATALOGUE_TTL, || fetch(client, platform)).await?;
+        wf_data::market_queue::load_catalogue::<HashMap<String, String>, _>(&file, crate::CATALOGUE_TTL, || fetch(client, platform)).await?;
     tracing::info!("riven market weapon slugs: {} ({} weapons)", origin.describe(), map.len());
     Ok((map, origin))
 }

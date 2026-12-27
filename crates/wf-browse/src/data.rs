@@ -452,12 +452,13 @@ pub(crate) struct LoadedData {
 pub(crate) fn price_lookup<'a>(
     cache: &'a wf_relic::PriceCache,
     market: &'a wf_data::market::MarketClient,
+    ttl: Duration,
 ) -> impl Fn(String) -> futures::future::BoxFuture<'a, (Option<u32>, wf_relic::FetchStatus)> {
     move |slug| {
         Box::pin(async move {
             let opts = wf_relic::PriceOpts {
-                fetch_timeout: std::time::Duration::from_secs(15),
-                ..Default::default()
+                fetch_timeout: Duration::from_secs(30),
+                fresh_ttl: ttl,
             };
             wf_relic::cached_plat_status(cache, market, &slug, opts).await
         })

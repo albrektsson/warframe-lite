@@ -11,11 +11,11 @@ pub mod cache;
 pub mod config;
 pub mod items;
 pub mod market;
-mod market_queue;
+pub mod market_queue;
 mod nodes;
 pub mod poll;
 pub mod polarity;
-pub mod rate_limit;
+mod rate_limit;
 pub mod riven_market;
 pub mod session;
 pub mod worldstate;
@@ -29,6 +29,10 @@ use std::time::Duration;
 /// agent (`Name/version (+contact-url)`, per its anti-impersonation rules —
 /// see `docs.warframe.market/docs/rules/overview`), not just a bare name.
 pub fn http_client() -> reqwest::Client {
+    client_builder().build().expect("failed to build HTTP client")
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!(
             "warframe-lite/",
@@ -39,8 +43,6 @@ pub fn http_client() -> reqwest::Client {
         ))
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(15))
-        .build()
-        .expect("failed to build HTTP client")
 }
 
 /// User-Agent to send on calls to Digital Extremes' own `api.warframe.com`

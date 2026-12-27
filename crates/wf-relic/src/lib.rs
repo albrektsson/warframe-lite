@@ -60,7 +60,7 @@ pub use run_pick::{
 pub use wishlist::Wishlist;
 
 use std::collections::HashMap;
-use std::future::Future;
+use wf_data::market_queue::{self, Kind, Permit};
 use std::time::Duration;
 
 use wf_data::market::{MarketClient, PriceSummary};
@@ -109,6 +109,12 @@ pub struct PriceOpts {
     /// cached value is served if available — vital for the short relic-selection
     /// window.
     pub fetch_timeout: Duration,
+}
+
+impl PriceOpts {
+    pub fn relic() -> Self {
+        Self { fresh_ttl: SIX_HOURS, ..Self::default() }
+    }
 }
 
 impl Default for PriceOpts {
@@ -220,7 +226,6 @@ pub async fn evaluate_cached(
         .map(|((ocr, res), price)| build_eval(ocr.clone(), res, price, vaulted))
         .collect();
 
-    cache.save(); // persist any newly fetched prices
     evals
 }
 
@@ -362,13 +367,6 @@ fn build_eval(
 /// fetch that just succeeded ([`Ok`]), or from a live fetch that failed —
 /// timeout, network error, or a non-2xx like a warframe.market 429 —
 /// falling back to any stale cached value it could find ([`Failed`]).
-/// Retrying callers (e.g. wf-browse's lazy price map, see ADR-0012 and issue
-/// #100) need this distinction: a confirmed empty market (a successful fetch
-/// that just found no listings) is safe to retry on a fixed short cooldown,
-/// but a *failed* fetch — especially a sustained one, like a rate limit —
-/// should back off instead of hammering the same endpoint at that cadence
-/// forever.
-///
 /// [`Ok`]: FetchStatus::Ok
 /// [`Failed`]: FetchStatus::Failed
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,39 +380,61 @@ pub enum FetchStatus {
 async fn cached_or_fetch<V>(
     cache: &wf_data::cache::KeyedCache<V>,
     key: &str,
+    kind: Kind,
     opts: PriceOpts,
-    fetch: impl Future<Output = anyhow::Result<V>>,
+    ttl: impl Fn(&V) -> Duration,
+    fetch: impl AsyncFnOnce(&Permit) -> anyhow::Result<V>,
 ) -> (Option<V>, FetchStatus)
 where
     V: serde::Serialize + serde::de::DeserializeOwned + Clone,
 {
-    let cached = cache.get(key);
-    if let Some(c) = &cached {
-        if c.age() < opts.fresh_ttl {
-            return (Some(c.value.clone()), FetchStatus::Ok);
-        }
+    let fresh = || cache.get(key).is_some_and(|c| c.age() < ttl(&c.value));
+    if fresh() {
+        market_queue::hit();
+        return (cache.get(key).map(|c| c.value), FetchStatus::Ok);
     }
-    match tokio::time::timeout(opts.fetch_timeout, fetch).await {
-        Ok(Ok(fresh)) => {
-            cache.put(key, fresh.clone());
-            (Some(fresh), FetchStatus::Ok)
+    let lookup = async {
+        let permit = market_queue::acquire(kind, key, || {
+            cache.refresh();
+            fresh()
+        }).await?;
+        if let Some(permit) = permit {
+            let value = fetch(&permit).await?;
+            cache.put(key, value);
+            cache.save();
         }
-        failed => {
-            if let Ok(Err(e)) = failed {
-                tracing::debug!("fetching {key} failed: {e:#}");
-            }
-            (cached.map(|c| c.value), FetchStatus::Failed)
+        Ok::<_, anyhow::Error>(())
+    };
+    let status = match tokio::time::timeout(opts.fetch_timeout, lookup).await {
+        Ok(Ok(())) => FetchStatus::Ok,
+        result => {
+            tracing::debug!("market lookup for {key} failed: {result:?}");
+            cache.refresh();
+            FetchStatus::Failed
         }
+    };
+    (cache.get(key).map(|c| c.value), status)
+}
+
+pub const SIX_HOURS: Duration = Duration::from_secs(6 * 3600);
+pub const BROWSE_TTL: Duration = Duration::from_secs(2 * 3600);
+
+pub fn price_ttl(price: &PriceSummary, base: Duration) -> Duration {
+    if price.lowest_sell.is_none() && price.highest_buy.is_none() {
+        base.max(SIX_HOURS)
+    } else {
+        base
     }
 }
 
-async fn cached_price(
+pub async fn cached_price(
     cache: &PriceCache,
     market: &MarketClient,
     slug: &str,
     opts: PriceOpts,
 ) -> (Option<PriceSummary>, FetchStatus) {
-    cached_or_fetch(cache, slug, opts, market.price_summary(slug)).await
+    cached_or_fetch(cache, slug, market.kind, opts, |p| price_ttl(p, opts.fresh_ttl),
+        async |permit| market.price_summary(slug, permit).await).await
 }
 
 /// Caps how many lookups [`prewarm_reward_prices`] fires at once. Unlike
@@ -440,10 +460,16 @@ pub async fn prewarm_reward_prices(
     cache: &PriceCache,
     opts: PriceOpts,
 ) {
-    let slugs: Vec<String> = names
+    let mut slugs: Vec<String> = names
         .iter()
         .filter_map(|n| index.best_match(n).filter(|m| is_prime(m.item)).map(|m| m.item.slug.clone()))
         .collect();
+    cache.refresh();
+    slugs.sort_unstable();
+    slugs.dedup();
+    slugs.retain(|slug| cache.get(slug).is_none_or(|c| c.age() >= opts.fresh_ttl));
+    slugs.sort_by_key(|slug| cache.get(slug).map(|c| c.fetched_at));
+    slugs.truncate(12);
     warm_prices(&slugs, market, cache, opts).await;
 }
 
@@ -453,11 +479,10 @@ pub async fn warm_prices(slugs: &[String], market: &MarketClient, cache: &PriceC
     use futures::stream::StreamExt;
 
     futures::stream::iter(slugs)
-        .for_each_concurrent(PREWARM_CONCURRENCY, |slug| async move {
+        .for_each_concurrent(if market.kind == Kind::Background { 1 } else { PREWARM_CONCURRENCY }, |slug| async move {
             cached_price(cache, market, slug, opts).await;
         })
         .await;
-    cache.save();
 }
 
 /// Lowest sell price (platinum) for `slug` via the disk price cache: fresh →
@@ -495,9 +520,9 @@ pub async fn cached_riven_verdict_status(
     weapon_url_name: &str,
     opts: PriceOpts,
 ) -> (Option<RivenTypeVerdict>, FetchStatus) {
-    cached_or_fetch(cache, weapon_url_name, opts, async {
+    cached_or_fetch(cache, weapon_url_name, Kind::Auction, opts, |_| SIX_HOURS, async |permit| {
         let listings: Vec<ListingInput> = market
-            .auctions_for(weapon_url_name)
+            .auctions_for(weapon_url_name, permit)
             .await?
             .iter()
             .map(|a| ListingInput {
@@ -657,6 +682,17 @@ mod tests {
             plat,
             vaulted: false,
         }
+    }
+
+    #[test]
+    fn empty_markets_have_a_six_hour_minimum_even_for_rewards() {
+        let mut price = PriceSummary::default();
+        let reward = PriceOpts::default().fresh_ttl;
+        assert_eq!(price_ttl(&price, reward), SIX_HOURS);
+        assert_eq!(price_ttl(&price, SIX_HOURS * 2), SIX_HOURS * 2);
+        price.highest_buy = Some(10);
+        assert_eq!(price_ttl(&price, reward), reward);
+        assert_eq!(price_ttl(&price, BROWSE_TTL), BROWSE_TTL);
     }
 
     #[test]

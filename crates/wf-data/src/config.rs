@@ -28,6 +28,7 @@ pub struct Config {
     pub ee_log_path: Option<PathBuf>,
     /// Warframe.market platform (pc, ps4, xbox, switch).
     pub market_platform: String,
+    pub market_mode: crate::market_queue::Mode,
     pub recommendations: Recommendations,
     /// How often to refresh the live Fissure list, in seconds.
     pub fissure_refresh_secs: u64,
@@ -102,6 +103,7 @@ impl Default for Config {
         Self {
             ee_log_path: None,
             market_platform: "pc".to_string(),
+            market_mode: crate::market_queue::Mode::default(),
             recommendations: Recommendations::default(),
             fissure_refresh_secs: 60,
             account_id: None,

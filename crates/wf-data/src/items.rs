@@ -72,14 +72,10 @@ impl RawItem {
 pub async fn fetch_items(client: &reqwest::Client, platform: &str) -> anyhow::Result<Vec<Item>> {
     let url = format!("{BASE}/items");
     tracing::debug!("GET {url}");
-    let resp = client
+    let request = client
         .get(&url)
         .header("Platform", platform)
-        .header("Language", "en")
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<ItemsResponse>()
-        .await?;
+        .header("Language", "en");
+    let resp: ItemsResponse = crate::market_queue::catalogue(request, &url).await?;
     Ok(resp.data.into_iter().filter_map(RawItem::into_item).collect())
 }

@@ -120,14 +120,19 @@ async fn main() -> Result<()> {
     if let Some(slug) = std::env::args().nth(1).filter(|a| a != "status") {
         println!("\n== Market: {slug} ==");
         let market = MarketClient::new(client.clone(), config.market_platform.clone());
-        match market.price_summary(&slug).await {
-            Ok(s) => println!(
+        let cache = wf_relic::price_cache(&config.market_platform);
+        let (price, status) = wf_relic::cached_price(&cache, &market, &slug, Default::default()).await;
+        if status == wf_relic::FetchStatus::Failed {
+            println!("  live price unavailable, using cached data if available");
+        }
+        match price {
+            Some(s) => println!(
                 "  lowest sell: {}  |  highest buy: {}  |  active sellers: {}",
                 fmt_plat(s.lowest_sell),
                 fmt_plat(s.highest_buy),
                 s.active_sellers
             ),
-            Err(e) => println!("  market lookup failed: {e:#}"),
+            None => println!("  no price available"),
         }
     } else {
         println!("\n(tip: pass a warframe.market slug to price it, e.g. `wf-lite mirage_prime_set`)");

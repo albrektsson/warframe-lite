@@ -688,7 +688,7 @@ pub(crate) async fn start_relic_watch(
         deadline
     });
 
-    let market = market.for_rewards();
+    let market = market.with_kind(wf_data::market_queue::Kind::Reward);
     let rewards = RewardScanner { ocr, regions: reward_regions(config), index, market, cache, mastery, vaulted };
     tokio::spawn(relic_watch_loop(ee_log, rewards, screen, relic_scan, inventory_deadline));
 
@@ -721,8 +721,9 @@ pub(crate) async fn prewarm_new_tiers(ctx: PrewarmCtx, tiers: std::collections::
         tiers.iter().cloned().collect::<Vec<_>>().join(", "),
         names.len()
     );
-    let opts = wf_relic::PriceOpts { fetch_timeout: PREWARM_FETCH_TIMEOUT, ..wf_relic::PriceOpts::default() };
-    wf_relic::prewarm_reward_prices(&names, &ctx.item_index, &ctx.market, &ctx.cache, opts).await;
+    let opts = wf_relic::PriceOpts { fetch_timeout: PREWARM_FETCH_TIMEOUT, fresh_ttl: std::time::Duration::from_secs(12 * 3600) };
+    let market = ctx.market.with_kind(wf_data::market_queue::Kind::Background);
+    wf_relic::prewarm_reward_prices(&names, &ctx.item_index, &market, &ctx.cache, opts).await;
 }
 
 /// How long an `Event::InventorySellOpen` keeps [`inventory_scan_loop`]

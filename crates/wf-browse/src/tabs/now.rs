@@ -633,7 +633,7 @@ impl BrowseApp {
         };
         self.ensure_lazy_prices(wanted.rewards, &self.reward_prices);
         self.ensure_lazy_prices(wanted.parts, &self.part_prices);
-        self.ensure_lazy_prices(wanted.relics, &self.relic_prices);
+        self.ensure_relic_prices(wanted.relics);
         self.ensure_lazy_prices(wanted.sets, &self.set_prices);
 
         search_ui(ui, &mut self.now.search, "Keep, sell or buy? Type a relic, part or Prime");

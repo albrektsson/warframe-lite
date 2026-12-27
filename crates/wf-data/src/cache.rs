@@ -76,7 +76,7 @@ struct StampedRef<'a, V> {
 /// `std::fs::write` truncates in place, and a reader landing in that gap sees
 /// a corrupt file — which [`Store::update`] would then treat as a foreign
 /// format and move aside. Same approach as `crate::config::Config::save`.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("cache path has no parent directory")?;
     let file_name = path.file_name().context("cache path has no file name")?.to_string_lossy();
@@ -280,6 +280,7 @@ where
 pub struct KeyedCache<V> {
     path: PathBuf,
     map: Mutex<HashMap<String, Stamped<V>>>,
+    revision: Mutex<Option<(SystemTime, u64)>>,
 }
 
 impl<V: Serialize + DeserializeOwned + Clone> KeyedCache<V> {
@@ -288,11 +289,29 @@ impl<V: Serialize + DeserializeOwned + Clone> KeyedCache<V> {
         let path = cache_dir()
             .map(|d| d.join(file_name))
             .unwrap_or_else(|_| PathBuf::from(file_name));
+        let revision = Self::identity(&path);
         let map = Self::read(&path);
         tracing::debug!("loaded {} cached entries from {}", map.len(), path.display());
         Self {
             path,
             map: Mutex::new(map),
+            revision: Mutex::new(revision),
+        }
+    }
+
+    fn identity(path: &Path) -> Option<(SystemTime, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.metadata().ok()?;
+        Some((meta.modified().ok()?, meta.ino()))
+    }
+
+    /// Merge prices published by another client since this snapshot.
+    pub fn refresh(&self) {
+        let mut revision = self.revision.lock().unwrap();
+        let current = Self::identity(&self.path);
+        if current != *revision {
+            self.merge(&mut self.map.lock().unwrap());
+            *revision = current;
         }
     }
 
@@ -331,7 +350,18 @@ impl<V: Serialize + DeserializeOwned + Clone> KeyedCache<V> {
             std::fs::create_dir_all(parent).ok();
         }
         let _lock = lock_for_update(&self.path);
+        let mut revision = self.revision.lock().unwrap();
         let mut map = self.map.lock().unwrap();
+        if *revision != Self::identity(&self.path) {
+            self.merge(&mut map);
+        }
+        let bytes = serde_json::to_vec(&*map).context("serializing keyed cache")?;
+        write_atomic(&self.path, &bytes)?;
+        *revision = Self::identity(&self.path);
+        Ok(())
+    }
+
+    fn merge(&self, map: &mut HashMap<String, Stamped<V>>) {
         for (key, theirs) in Self::read(&self.path) {
             match map.get(&key) {
                 Some(ours) if ours.fetched_at >= theirs.fetched_at => {}
@@ -340,8 +370,6 @@ impl<V: Serialize + DeserializeOwned + Clone> KeyedCache<V> {
                 }
             }
         }
-        let bytes = serde_json::to_vec(&*map).context("serializing keyed cache")?;
-        write_atomic(&self.path, &bytes)
     }
 
     /// Number of cached entries.
@@ -381,7 +409,7 @@ mod tests {
     #[test]
     fn saving_a_keyed_cache_keeps_what_another_process_saved_meanwhile() {
         let scratch = Scratch::new("merge");
-        let open = || KeyedCache::<u32> { path: scratch.0.join("prices.json"), map: Mutex::default() };
+        let open = || KeyedCache::<u32> { path: scratch.0.join("prices.json"), map: Mutex::default(), revision: Mutex::default() };
         let put_at = |c: &KeyedCache<u32>, key: &str, value, fetched_at| {
             c.map.lock().unwrap().insert(key.to_string(), Stamped { value, fetched_at });
         };

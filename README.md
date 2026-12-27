@@ -70,8 +70,11 @@ The code is in [`process.rs`](crates/wf-mem/src/process.rs) (reading memory) and
 | `api.warframe.com`, `mobile.warframe.com` | Digital Extremes | Fissures, Scan Memory, Detect account id, and mastery |
 | `origin.warframe.com`, `content.warframe.com` | Digital Extremes | Names of fissure locations |
 | `api.warframestat.us` | Community (WFCD) | Riven statistics |
-| `api.warframe.market` | warframe.market | Prices |
+| `api.warframe.market` | warframe.market | Item and Riven weapon catalogues, prices and auction searches |
 | `raw.githubusercontent.com` | Community (WFCD), on GitHub | Item and relic data |
+
+Use [Settings → Warframe.market API](docs/advanced-setup.md#warframemarket-api)
+to monitor market usage, reduce requests or use only cached market data.
 
 Nothing is sent to this project. Mastery is only looked up once you have set an
 account id. Detect account id checks the ids it finds against Digital Extremes'

@@ -2,12 +2,8 @@
 
 use crate::*;
 
-/// Per-request timeout for Riven Verdicts, wider than
-/// [`wf_relic::PriceOpts::default`]'s 2.5s: `RivenMarketClient::auctions_for`
-/// waits its turn under its own rate limiter (ADR-0020, ~15 req/min) before
-/// sending, and that shouldn't count as a timeout. Not sized for every queue
-/// depth — [`lazy`]'s retries cover the rest.
-pub(crate) const RIVEN_VERDICT_FETCH_TIMEOUT: Duration = Duration::from_secs(6);
+/// Includes queueing for up to eight weapons in conservative mode.
+const RIVEN_VERDICT_FETCH_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Shown when no Unveiled riven has been scanned. Rivens only ever come from a
 /// memory scan (ADR-0001, ADR-0003).
@@ -391,19 +387,22 @@ fn copies_ui(ui: &mut egui::Ui, group: &RivenGroup, icons: &PolarityIcons) {
 }
 
 impl BrowseApp {
-    /// [`Self::ensure_lazy_prices`] for the Rivens tab's Verdicts (ADR-0020);
-    /// `needed` comes from [`riven_verdict_targets`]. Uses the shared
-    /// `riven_market` rather than a fresh client, since its rate limiter must
-    /// persist across calls.
+    /// Load valuations for visible Riven groups.
     pub(crate) fn ensure_riven_verdicts(&self, ctx: &egui::Context, needed: Vec<(String, String)>) {
         let ctx = ctx.clone();
         let market = self.riven_market.clone();
         let platform = self.market_platform.clone();
         self.riven_verdicts.ensure(&self.rt_handle, needed, |due, landing| async move {
             let cache = wf_relic::riven_price_cache(&platform);
+            for (key, slug) in &due {
+                if let Some(price) = cache.get(slug) {
+                    landing.preview(key, Some(price.value));
+                }
+            }
+            ctx.request_repaint();
             let opts = wf_relic::PriceOpts {
                 fetch_timeout: RIVEN_VERDICT_FETCH_TIMEOUT,
-                ..wf_relic::PriceOpts::default()
+                fresh_ttl: wf_relic::SIX_HOURS,
             };
             let (cache_ref, market) = (&cache, &market);
             let lookup = |slug: String| async move {
@@ -411,11 +410,10 @@ impl BrowseApp {
             };
             lazy::fetch_batch(due, lookup, |key, slug, verdict, status| {
                 let age = cache.get(slug).map_or(Duration::ZERO, |price| price.age());
-                landing.land(key, verdict, status, age);
+                landing.land(key, verdict, status, wf_relic::SIX_HOURS.saturating_sub(age));
                 ctx.request_repaint();
             })
             .await;
-            cache.save();
         });
     }
 

@@ -19,22 +19,10 @@ use wf_relic::FetchStatus;
 /// unbounded burst would be inconsiderate to warframe.market.
 const CONCURRENCY: usize = 8;
 
-/// How many more rounds a batch gives the lookups that failed with nothing to
-/// fall back on, and the backoff between rounds. Kept short, since the startup
-/// load waits for its batches.
-const BATCH_RETRIES: u32 = 2;
-const BATCH_RETRY_BASE: Duration = Duration::from_secs(2);
-const BATCH_RETRY_CAP: Duration = Duration::from_secs(20);
-
-/// How long an empty result stands before it's fetched again. Tabs ask every
-/// frame, so this is what keeps a missing price from being requested dozens of
-/// times a second; it's still short enough that a failed first attempt clears
-/// up within the session.
+/// Initial retry interval for a failed lookup.
 const RETRY_COOLDOWN: Duration = Duration::from_secs(45);
 
-/// Ceiling on the cooldown, which doubles with each consecutive *failed* fetch
-/// (network error, timeout, a 429 — see [`FetchStatus`]). An empty result from
-/// a fetch that worked is retried at the plain cooldown.
+/// Upper bound on the backoff after consecutive failures.
 const RETRY_CAP: Duration = Duration::from_secs(600);
 
 struct Entry<V> {
@@ -80,7 +68,7 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
 
     /// Store a value that another map's fetch brought along.
     pub fn put(&self, key: &str, value: Option<V>) {
-        self.land(key, value, FetchStatus::Ok, Duration::ZERO, Instant::now());
+        self.land(key, value, FetchStatus::Ok, wf_relic::BROWSE_TTL, Instant::now());
     }
 
     /// Fetch whichever of `needed` — `(key, market slug)` pairs — are due, on
@@ -121,7 +109,7 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
             .collect()
     }
 
-    fn land(&self, key: &str, value: Option<V>, status: FetchStatus, age: Duration, now: Instant) {
+    fn land(&self, key: &str, value: Option<V>, status: FetchStatus, remaining: Duration, now: Instant) {
         let mut entries = self.entries();
         let previous = entries.get(key);
         let failures = match status {
@@ -132,10 +120,10 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
             (FetchStatus::Failed, None, Some(Lazy::Ready(last))) => Lazy::Ready(last),
             _ => Lazy::Ready(value),
         };
-        let delay = if failures > 0 || value.is_none() {
+        let delay = if failures > 0 {
             backoff_interval(RETRY_COOLDOWN, failures, RETRY_CAP)
         } else {
-            wf_relic::PriceOpts::default().fresh_ttl.saturating_sub(age)
+            remaining
         };
         entries.insert(key.to_string(), Entry { shown, next_fetch: Some(now + delay), failures });
     }
@@ -145,7 +133,7 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
     pub fn of(values: &[(&str, Option<V>)]) -> Self {
         let map = Self::default();
         for (key, value) in values {
-            map.land(key, *value, FetchStatus::Ok, Duration::ZERO, Instant::now());
+            map.land(key, *value, FetchStatus::Ok, wf_relic::BROWSE_TTL, Instant::now());
         }
         map
     }
@@ -159,14 +147,21 @@ impl<V: Copy + Send + 'static> LazyMap<V> {
 pub struct Landing<V>(LazyMap<V>);
 
 impl<V: Copy + Send + 'static> Landing<V> {
-    pub fn land(&self, key: &str, value: Option<V>, status: FetchStatus, age: Duration) {
-        self.0.land(key, value, status, age, Instant::now());
+    /// Show the last known value while keeping this key claimed.
+    pub fn preview(&self, key: &str, value: Option<V>) {
+        if let Some(entry) = self.0.entries().get_mut(key) {
+            if matches!(entry.shown, Lazy::Loading) {
+                entry.shown = Lazy::Ready(value);
+            }
+        }
+    }
+
+    pub fn land(&self, key: &str, value: Option<V>, status: FetchStatus, remaining: Duration) {
+        self.0.land(key, value, status, remaining, Instant::now());
     }
 }
 
-/// Run `lookup` over every `(key, slug)` pair with bounded concurrency, trying
-/// those that failed with nothing to fall back on a few more times.
-/// `on_result` gets each key's final result exactly once, as it's known.
+/// Report each lookup once. The map owns the retry schedule.
 pub async fn fetch_batch<V, F>(
     inputs: Vec<(String, String)>,
     lookup: impl Fn(String) -> F,
@@ -174,27 +169,14 @@ pub async fn fetch_batch<V, F>(
 ) where
     F: Future<Output = (Option<V>, FetchStatus)>,
 {
-    let mut pending = inputs;
-    for round in 0..=BATCH_RETRIES {
-        if round > 0 {
-            tokio::time::sleep(backoff_interval(BATCH_RETRY_BASE, round, BATCH_RETRY_CAP)).await;
-        }
-        let mut results = stream::iter(std::mem::take(&mut pending))
-            .map(|(key, slug)| {
-                let result = lookup(slug.clone());
-                async move { (key, slug, result.await) }
-            })
-            .buffer_unordered(CONCURRENCY);
-        while let Some((key, slug, (value, status))) = results.next().await {
-            if value.is_none() && status == FetchStatus::Failed && round < BATCH_RETRIES {
-                pending.push((key, slug));
-            } else {
-                on_result(&key, &slug, value, status);
-            }
-        }
-        if pending.is_empty() {
-            break;
-        }
+    let mut results = stream::iter(inputs)
+        .map(|(key, slug)| {
+            let result = lookup(slug.clone());
+            async move { (key, slug, result.await) }
+        })
+        .buffer_unordered(CONCURRENCY);
+    while let Some((key, slug, (value, status))) = results.next().await {
+        on_result(&key, &slug, value, status);
     }
 }
 
@@ -213,14 +195,23 @@ mod tests {
     }
 
     #[test]
+    fn stale_preview_keeps_the_refresh_in_flight() {
+        let (map, t) = (LazyMap::<u32>::default(), Instant::now());
+        map.claim(needed(), t);
+        Landing(map.clone()).preview("key", Some(42));
+        assert_eq!(map.get("key"), Lazy::Ready(Some(42)));
+        assert!(map.is_loading());
+        assert!(map.claim(needed(), t).is_empty());
+    }
+
+    #[test]
     fn cached_prices_refresh_at_expiry_and_stay_visible_until_replaced() {
         let (map, t) = (LazyMap::<u32>::default(), Instant::now());
         assert_eq!(map.get("key"), Lazy::Loading);
         assert_eq!(map.claim(needed(), t), needed());
         assert!(map.claim(needed(), t).is_empty(), "in flight");
         let remaining = Duration::from_secs(10);
-        let age = wf_relic::PriceOpts::default().fresh_ttl - remaining;
-        map.land("key", Some(42), FetchStatus::Ok, age, t);
+        map.land("key", Some(42), FetchStatus::Ok, remaining, t);
         assert!(!due(&map, t, remaining / 2));
         assert!(due(&map, t, remaining));
         assert!(!due(&map, t, remaining));
@@ -246,12 +237,12 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_result_is_retried_after_the_cooldown() {
+    fn empty_markets_wait_for_expiry() {
         let (map, t) = (LazyMap::<u32>::default(), Instant::now());
-        map.land("key", None, FetchStatus::Ok, Duration::ZERO, t);
+        map.land("key", None, FetchStatus::Ok, wf_relic::SIX_HOURS, t);
         assert_eq!(map.get("key"), Lazy::Ready(None));
-        assert!(!due(&map, t, RETRY_COOLDOWN / 2));
-        assert!(due(&map, t, RETRY_COOLDOWN));
+        assert!(!due(&map, t, wf_relic::SIX_HOURS - Duration::from_secs(1)));
+        assert!(due(&map, t, wf_relic::SIX_HOURS));
     }
 
     #[test]
@@ -264,12 +255,12 @@ mod tests {
             t += expected;
         }
         map.claim(needed(), t);
-        map.land("key", None, FetchStatus::Ok, Duration::ZERO, t);
-        assert!(due(&map, t, RETRY_COOLDOWN));
+        map.land("key", None, FetchStatus::Ok, wf_relic::SIX_HOURS, t);
+        assert!(due(&map, t, wf_relic::SIX_HOURS));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_batch_retries_only_outright_failures_and_reports_each_key_once() {
+    async fn a_batch_leaves_retries_to_the_map() {
         let calls = AtomicU32::new(0);
         let mut results = Vec::new();
         let inputs = ["flaky", "dead", "stale", "empty"].map(|k| (k.to_string(), k.to_string())).to_vec();
@@ -295,10 +286,10 @@ mod tests {
             [
                 ("dead".to_string(), None, FetchStatus::Failed),
                 ("empty".to_string(), None, FetchStatus::Ok),
-                ("flaky".to_string(), Some(1), FetchStatus::Ok),
+                ("flaky".to_string(), None, FetchStatus::Failed),
                 ("stale".to_string(), Some(2), FetchStatus::Failed),
             ]
         );
-        assert_eq!(calls.into_inner(), 4 + 2 + 1);
+        assert_eq!(calls.into_inner(), 4);
     }
 }

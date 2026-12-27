@@ -5,6 +5,8 @@ use crate::*;
 
 #[path = "settings_session.rs"]
 mod session;
+#[path = "settings_market.rs"]
+mod market;
 
 /// Standard Warframe mission types, offered by the fissure-filter's
 /// mission-type checkboxes. A curated, not complete, list. The values must be
@@ -273,6 +275,8 @@ impl BrowseApp {
             self.scan_ui(ui);
             ui.separator();
 
+            ui.collapsing("Warframe.market API", |ui| market::show(self, ui));
+            ui.separator();
             ui.collapsing("Recommendations", |ui| self.recommendations_ui(ui));
             ui.separator();
 
@@ -482,6 +486,7 @@ impl BrowseApp {
         }
         self.config_mtime = mtime;
         let Ok(on_disk) = Config::load(&self.config_path) else { return };
+        self.config.market_mode = on_disk.market_mode;
         if on_disk.recommendations != self.config.recommendations {
             self.config.recommendations = on_disk.recommendations;
             on_disk.recommendations.apply();

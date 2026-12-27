@@ -93,10 +93,6 @@ pub fn run(open_settings: bool) -> eframe::Result<()> {
     // For fetches started by the tabs; `load_data` has its own.
     let client = wf_data::http_client();
     let market_platform = config.market_platform.clone();
-    // The Rivens tab's own client (ADR-0020) — built once here, not per
-    // fetch, so its token-bucket rate limiter persists for the whole
-    // session (see `BrowseApp::riven_market`'s doc). `load_data` never calls
-    // `auctions_for`, so this isn't shared with `load_and_poll`.
     let riven_market =
         wf_data::riven_market::RivenMarketClient::new(client.clone(), market_platform.clone());
     // Loading runs in the background, so that the window opens at once. It has a
@@ -289,12 +285,6 @@ struct BrowseApp {
     /// see [`lazy`]. Not shared with `load_and_poll`: nothing
     /// outside this tab's own render ever reads a Verdict.
     riven_verdicts: LazyVerdicts,
-    /// Bound to `client`/`market_platform` above, but kept as its own
-    /// long-lived client (rather than built fresh per fetch, unlike
-    /// `ensure_lazy_prices`'s `MarketClient`) because it carries its own
-    /// token-bucket rate limiter (ADR-0020) that must persist for the whole
-    /// session — a fresh client per fetch would reset that budget on every
-    /// tab re-render instead of throttling it session-wide.
     riven_market: wf_data::riven_market::RivenMarketClient,
     /// The Rivens tab's bulk historical-price-stats prefetch (see
     /// [`RivenBulkStatsState`]) — a single whole-dataset fetch, triggered
@@ -398,21 +388,34 @@ impl BrowseApp {
     /// Have `map` fetch whichever of these `(key, market slug)` prices are due.
     /// Every tab that shows prices calls this every frame it renders (ADR-0012).
     fn ensure_lazy_prices(&self, needed: Vec<(String, String)>, map: &LazyPrices) {
+        self.ensure_prices(needed, map, wf_relic::BROWSE_TTL);
+    }
+
+    fn ensure_relic_prices(&self, needed: Vec<(String, String)>) {
+        self.ensure_prices(needed, &self.relic_prices, wf_relic::SIX_HOURS);
+    }
+
+    fn ensure_prices(&self, needed: Vec<(String, String)>, map: &LazyPrices, ttl: Duration) {
         let (client, platform) = (self.client.clone(), self.market_platform.clone());
         let offers = self.offers.clone();
         map.ensure(&self.rt_handle, needed, |due, landing| async move {
             let cache = wf_relic::price_cache(&platform);
-            let market = wf_data::market::MarketClient::new(client, platform);
-            let lookup = price_lookup(&cache, &market);
-            lazy::fetch_batch(due, lookup, |key, slug, plat, status| {
-                let age = cache.get(slug).map_or(Duration::ZERO, |price| {
+            for (key, slug) in &due {
+                if let Some(price) = cache.get(slug) {
+                    landing.preview(key, price.value.lowest_sell);
                     offers.put(slug, price.value.highest_buy);
-                    price.age()
+                }
+            }
+            let market = wf_data::market::MarketClient::new(client, platform);
+            let lookup = price_lookup(&cache, &market, ttl);
+            lazy::fetch_batch(due, lookup, |key, slug, plat, status| {
+                let remaining = cache.get(slug).map_or(ttl, |price| {
+                    offers.put(slug, price.value.highest_buy);
+                    wf_relic::price_ttl(&price.value, ttl).saturating_sub(price.age())
                 });
-                landing.land(key, plat, status, age);
+                landing.land(key, plat, status, remaining);
             })
             .await;
-            cache.save();
         });
     }
 

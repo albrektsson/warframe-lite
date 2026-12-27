@@ -195,7 +195,8 @@ impl RelicLabels {
         if slugs.is_empty() {
             return;
         }
-        let (market, prices) = (self.market.clone(), self.prices.clone());
+        let kind = if pick { wf_data::market_queue::Kind::Picker } else { wf_data::market_queue::Kind::Browser };
+        let (market, prices) = (self.market.clone().with_kind(kind), self.prices.clone());
         tokio::spawn(async move {
             wf_relic::warm_prices(&slugs, &market, &prices, PRICES).await;
         });

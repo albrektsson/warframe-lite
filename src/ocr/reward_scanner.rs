@@ -42,6 +42,8 @@ impl RewardScanner {
         seen: std::time::Instant,
         screen: SharedScreen,
     ) {
+        wf_data::market_queue::reward_screen();
+        self.cache.refresh();
         let owned = wf_relic::OwnedInventory::open().parts();
         let wishlist = wf_relic::wishlist::load();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -73,7 +75,7 @@ impl RewardScanner {
                 screen.show_reward(seen, rows);
             },
         );
-        let ((), changed) = tokio::join!(settle, price);
+        tokio::join!(settle, price);
         if let Some(first_ms) = first_ms {
             let observation = wf_data::session::Observation {
                 at: wf_data::cache::now_unix(),
@@ -89,12 +91,6 @@ impl RewardScanner {
         if let Some(best) = best {
             tracing::info!("reward screen captured — best pick = {best}");
         }
-        if changed {
-            let cache = self.cache.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || cache.save()).await {
-                tracing::warn!("reward cache save task failed: {e}");
-            }
-        }
     }
 
     fn price_request(
@@ -105,8 +101,9 @@ impl RewardScanner {
         if self
             .cache
             .get(&slug)
-            .is_some_and(|price| price.age() < opts.fresh_ttl)
+            .is_some_and(|price| price.age() < wf_relic::price_ttl(&price.value, opts.fresh_ttl))
         {
+            wf_data::market_queue::hit();
             return None;
         }
         let (cache, market) = (self.cache.clone(), self.market.clone());

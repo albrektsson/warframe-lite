@@ -58,7 +58,7 @@ pub struct PriceSummary {
 pub struct MarketClient {
     client: reqwest::Client,
     platform: String,
-    urgent: bool,
+    pub kind: crate::market_queue::Kind,
 }
 
 impl MarketClient {
@@ -66,35 +66,22 @@ impl MarketClient {
         Self {
             client,
             platform: platform.into(),
-            urgent: false,
+            kind: crate::market_queue::Kind::Browser,
         }
     }
 
-    /// Fetch a [`PriceSummary`] for `slug`, warframe.market's identifier for an
-    /// item (e.g. `"mirage_prime_set"`).
-    pub async fn price_summary(&self, slug: &str) -> anyhow::Result<PriceSummary> {
-        crate::market_queue::lookup(&self.platform, slug, self.urgent, self.fetch(slug)).await
-    }
-
-    pub fn for_rewards(mut self) -> Self {
-        self.urgent = true;
+    pub fn with_kind(mut self, kind: crate::market_queue::Kind) -> Self {
+        self.kind = kind;
         self
     }
 
-    async fn fetch(&self, slug: &str) -> anyhow::Result<PriceSummary> {
+    pub async fn price_summary(&self, slug: &str, permit: &crate::market_queue::Permit) -> anyhow::Result<PriceSummary> {
         let url = format!("{BASE}/orders/item/{slug}");
         tracing::debug!("GET {url}");
-        let resp = self
-            .client
-            .get(&url)
+        let request = self.client.get(&url)
             .header("Platform", self.platform.as_str())
-            .header("Language", "en")
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<OrdersResponse>()
-            .await?;
-
+            .header("Language", "en");
+        let resp: OrdersResponse = permit.json(request).await?;
         Ok(summarize(&resp.data))
     }
 }

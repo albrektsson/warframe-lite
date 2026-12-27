@@ -147,14 +147,66 @@ platform prefix, such as `pc-items.json` and `pc-prices-v2.json`. The first
 launch after upgrading needs a connection to fill these files. Older files
 without a platform prefix stay on disk because their platform is unknown.
 
-Each process shares a budget of three order-book requests per second, with
-up to three requests available immediately. Concurrent requests for the
-same platform and item share one lookup. Reward cards can move ahead of
-queued background work. Riven auctions have a separate budget.
-
 `wf-lite settings` opens the browse window on its **Settings** tab, to edit placement, opacity, and the fissure-panel
 toggle, detect your account id, and help bind the KDE hotkey — all writing
 the same `config.toml`. Settings sends placement changes to the running overlay.
+
+### Warframe.market API
+
+Open **Settings → Warframe.market API** to choose a mode and inspect usage.
+You can also set the top-level `market_mode` in `config.toml` to
+`"standard"`, `"conservative"` or `"offline"`. Saved changes apply to new
+requests across the browser, overlay and CLI. Requests already sent can finish.
+
+| Mode | Minimum time between requests | Minimum time between Riven searches | Background prewarming |
+|---|---|---|---|
+| Standard (default) | 500 ms | 7.5 seconds | One request every 3 seconds at most |
+| Conservative | 1 second | 15 seconds | Off |
+| Offline | No market requests | No market requests | Off |
+
+All warframe.market requests, including auctions and catalogues, share
+one budget and at most two simultaneous requests per local cache directory.
+Other computers, users and unrelated tools on the same network have
+independent budgets. These defaults leave room below the published
+[developer limits](https://docs.warframe.market/docs/rules/overview/)
+and [Terms of Service](https://warframe.market/tos).
+
+**Offline** only affects warframe.market. Fissures, mastery, WFCD data and
+other services still use the network. Fill the market catalogues once
+online before using this mode. If the overlay started without an item
+catalogue, restart it after reconnecting to enable reward matching.
+
+| Lookup | Reuse cached result for |
+|---|---|
+| Reward screen | 30 minutes |
+| Browsing Prime Parts, sets and rewards | 2 hours |
+| Browsing relics and Riven valuations | 6 hours |
+| Successful order book with no active buyers or sellers | At least 6 hours |
+| Fissure prewarming | 12 hours |
+| Relic grid labels | 24 hours |
+| Item and Riven weapon catalogues | 7 days |
+
+The overlay prioritizes reward cards and then the relic picker. Browser
+prices come next, followed by Riven searches and prewarming. When new
+fissure tiers become active, the overlay prewarms up to 12 distinct
+reward prices per batch, starting with missing or oldest entries.
+A detected reward screen pauses prewarming for at least 20 seconds.
+Cached prices can remain visible during refreshes and outages.
+
+The Settings panel shows shared request totals, the last minute of
+activity, rate limits, and local browser cache usage. Shared counters and
+cooldowns persist in `market/budget.json` under the cache directory.
+The browser hit rate compares cache hits to hits plus requests in that
+browser session. Ordinary UI redraws do not count as lookups.
+
+- HTTP 429 pauses requests for 5, 15 or 30 minutes as limits repeat within
+  an hour. A longer `Retry-After` takes precedence.
+- HTTP 509 pauses requests for 5 minutes and limits the app to one
+  concurrent request for 30 minutes.
+- HTTP 403 suspends market access across restarts. Once access is restored,
+  use **Resume market access** in Settings.
+- Server errors and transport failures trigger increasing delays with
+  random variation. During a pause the app uses available cached data.
 
 ### Recommendations
 
