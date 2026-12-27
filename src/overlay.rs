@@ -56,6 +56,7 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
         }
     };
 
+    wf_data::session::Session::start();
     let font = wf_overlay::load_font()?;
     let client = http_client();
     let refresh = Duration::from_secs(config.fissure_refresh_secs.max(15));
@@ -95,7 +96,16 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
     // recovers, backing off its retry cadence the same way it would for any
     // later failure (`consecutive_failures` seeds at 1 here, not 0).
     let mut consecutive_failures: u32 = 0;
-    match worldstate::fetch(&client).await {
+    let loading = std::time::Instant::now();
+    let (initial_world, prewarm_ctx) = tokio::join!(
+        worldstate::fetch(&client),
+        ocr::start_relic_watch(&config, &client, screen.clone()),
+    );
+    wf_data::session::Session::update(|s| {
+        s.startup_ms = Some(loading.elapsed().as_millis() as u64);
+        s.world_online = Some(initial_world.is_ok());
+    });
+    match initial_world {
         Ok(ws) => screen.lock().set_world(Some(ws)),
         Err(e) => {
             tracing::warn!("initial worldstate fetch failed: {e:#} — starting with empty fissures");
@@ -118,13 +128,6 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
         spawn_control_listener(claim, screen.clone(), placement_tx.clone(), config.clone(), client.clone())?;
     }
 
-    // Relic auto-detection: needs tesseract, an EE.log, and the item catalogue.
-    // Built before the renderer loop below so the renderer can
-    // wire up background fissure-start price pre-warming (`prewarm_ctx`)
-    // from the same catalogues/cache/market that block already loads.
-    let prewarm_ctx: Option<ocr::PrewarmCtx> =
-        ocr::start_relic_watch(&config, &client, screen.clone()).await;
-
     // World state: also drives fissure-start price pre-warming off this same
     // refresh (see `prewarm_ctx`) rather than polling it a second time.
     {
@@ -145,7 +148,9 @@ pub(crate) async fn run_overlay(config: Config) -> Result<()> {
                     WORLDSTATE_JITTER,
                 );
                 if last_fetch.elapsed() >= interval {
-                    match worldstate::fetch(&client).await {
+                    let result = worldstate::fetch(&client).await;
+                    wf_data::session::Session::update(|s| s.world_online = Some(result.is_ok()));
+                    match result {
                         Ok(fresh) => {
                             consecutive_failures = 0;
                             if let Some(ctx) = &prewarm_ctx {
@@ -236,6 +241,10 @@ fn spawn_window_tracker(
     placement_tx: std::sync::mpsc::Sender<wf_overlay::layer::PlacementUpdate>,
 ) {
     tokio::spawn(async move {
+        let record_size = |window: Option<wf_overlay::layer::WindowRect>| {
+            wf_data::session::Session::update(|s| s.window = window.map(|(_, _, w, h)| (w, h)));
+        };
+        record_size(initial);
         let mut last = initial;
         loop {
             tokio::time::sleep(WINDOW_TRACK_INTERVAL).await;
@@ -243,7 +252,14 @@ fn spawn_window_tracker(
                 .await
                 .ok()
                 .flatten();
-            if current.is_none() || current == last {
+            if current == last {
+                continue;
+            }
+            if current.map(|(_, _, w, h)| (w, h)) != last.map(|(_, _, w, h)| (w, h)) {
+                record_size(current);
+            }
+            if current.is_none() {
+                last = None;
                 continue;
             }
             tracing::info!("game window changed from {last:?} to {current:?}; re-placing overlay");

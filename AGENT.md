@@ -39,9 +39,9 @@ isolate or logic to test without the rest.
   in-game overlay hits.
 - Detection does **not** treat the log as a stopwatch, because Warframe flushes
   `EE.log` in bursts: a relic-crack or reward-screen log line opens a polling
-  window; during it the screen is OCR-scanned every couple of seconds, and the
-  OCR itself (≥2 of the candidate slots resolving to items) is what confirms the
-  screen is up — so it is caught whenever it appears.
+  window. During it, the scanner checks every 500 ms or every 100 ms near
+  the expected reveal. The scanner confirms the screen when at least two
+  slots resolve to items.
 - Reward cards are **centred on the screen centre with a fixed pitch**. Rather
   than assume fixed slots, a superset of candidate centres (spaced at
   half-pitch) is scanned and the ones that resolve to catalogue items are kept.

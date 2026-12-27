@@ -398,8 +398,9 @@ impl BrowseApp {
     pub(crate) fn ensure_riven_verdicts(&self, ctx: &egui::Context, needed: Vec<(String, String)>) {
         let ctx = ctx.clone();
         let market = self.riven_market.clone();
+        let platform = self.market_platform.clone();
         self.riven_verdicts.ensure(&self.rt_handle, needed, |due, landing| async move {
-            let cache = wf_relic::riven_price_cache();
+            let cache = wf_relic::riven_price_cache(&platform);
             let opts = wf_relic::PriceOpts {
                 fetch_timeout: RIVEN_VERDICT_FETCH_TIMEOUT,
                 ..wf_relic::PriceOpts::default()

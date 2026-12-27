@@ -55,7 +55,7 @@ pub use riven_pricing::{
 };
 pub use run_pick::{
     has_valuable_rare, is_rare_drop, needed_parts, picks_in_view, pinned_primes, run_picks, Goal, PicksInView, RunPick,
-    RunWish, Squad, WORTH_A_RANDOM_RUN,
+    RunWish, Squad,
 };
 pub use wishlist::Wishlist;
 
@@ -71,8 +71,16 @@ pub type PriceCache = wf_data::cache::KeyedCache<PriceSummary>;
 
 /// Load the shared on-disk price cache every price lookup (relic or reward)
 /// reads from and writes back to.
-pub fn price_cache() -> PriceCache {
-    PriceCache::load("prices-v2.json")
+pub fn price_cache(platform: &str) -> PriceCache {
+    PriceCache::load(&market_file(platform, "prices-v2.json"))
+}
+
+fn market_file(platform: &str, file: &str) -> String {
+    if platform.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        format!("{platform}-{file}")
+    } else {
+        format!("custom-{:02x?}-{file}", platform.as_bytes())
+    }
 }
 
 /// A disk-backed cache of per-Riven-type Floor/Ceiling/Verdict results,
@@ -84,8 +92,8 @@ pub fn price_cache() -> PriceCache {
 pub type RivenPriceCache = wf_data::cache::KeyedCache<RivenTypeVerdict>;
 
 /// Load the shared on-disk riven-price cache.
-pub fn riven_price_cache() -> RivenPriceCache {
-    RivenPriceCache::load("riven-prices.json")
+pub fn riven_price_cache(platform: &str) -> RivenPriceCache {
+    RivenPriceCache::load(&market_file(platform, "riven-prices.json"))
 }
 
 /// Game catalogues are downloaded at most this often: they only change with a
@@ -514,19 +522,21 @@ pub fn best_by_plat(evals: &[RewardEval]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-/// An unmastered reward may give up this fraction of the top-plat reward's
-/// value and still outrank it — "slightly cheaper" per issue #8: the plat
-/// price alone doesn't capture the mastery progress an unmastered pick still
-/// carries.
-const MASTERY_PREFERENCE_RATIO: f32 = 0.8;
-
-/// Index of the reward to highlight as the overall best pick: the
-/// highest-plat reward, unless the highest-plat *unmastered* reward is priced
-/// within [`MASTERY_PREFERENCE_RATIO`] of it, in which case the unmastered
-/// one wins.
+/// Prefer an unmastered reward within the configured price threshold.
 pub fn best_pick(evals: &[RewardEval], mastery: &MasterySet) -> Option<usize> {
+    best_pick_with(evals, mastery, wf_data::config::Recommendations::active())
+}
+
+fn best_pick_with(
+    evals: &[RewardEval],
+    mastery: &MasterySet,
+    prefs: wf_data::config::Recommendations,
+) -> Option<usize> {
     let top = best_by_plat(evals)?;
-    let top_plat = evals[top].plat? as f32;
+    if prefs.platinum_first {
+        return Some(top);
+    }
+    let top_plat = u64::from(evals[top].plat?);
 
     let unmastered_best = evals
         .iter()
@@ -536,7 +546,7 @@ pub fn best_pick(evals: &[RewardEval], mastery: &MasterySet) -> Option<usize> {
         .max_by_key(|(_, e)| e.plat);
 
     match unmastered_best {
-        Some((i, e)) if e.plat.unwrap() as f32 >= top_plat * MASTERY_PREFERENCE_RATIO => Some(i),
+        Some((i, e)) if u64::from(e.plat.unwrap()) * 100 >= top_plat * u64::from(prefs.mastery_percent) => Some(i),
         _ => Some(top),
     }
 }
@@ -650,6 +660,12 @@ mod tests {
     }
 
     #[test]
+    fn market_files_isolate_platforms_and_stay_in_the_cache_directory() {
+        assert_ne!(market_file("pc", "items.json"), market_file("switch", "items.json"));
+        assert_eq!(std::path::Path::new(&market_file("../bad", "items.json")).components().count(), 1);
+    }
+
+    #[test]
     fn best_pick_prefers_a_close_unmastered_reward_over_a_pricier_mastered_one() {
         let mastery = MasterySet::of_primes_for_test(&["Ember Prime"]);
         let evals = vec![
@@ -657,6 +673,7 @@ mod tests {
             matched_eval("Nova Prime Blueprint", Some(85)),   // unmastered, within 20%
         ];
         assert_eq!(best_pick(&evals, &mastery), Some(1));
+        assert_eq!(best_pick_with(&evals, &mastery, wf_data::config::Recommendations::platinum()), Some(0));
     }
 
     #[test]
@@ -667,6 +684,7 @@ mod tests {
             matched_eval("Nova Prime Blueprint", Some(50)), // too far below the top pick
         ];
         assert_eq!(best_pick(&evals, &mastery), Some(0));
+        assert_eq!(best_pick_with(&evals, &mastery, wf_data::config::Recommendations::mastery()), Some(1));
     }
 
     #[test]

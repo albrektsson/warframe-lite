@@ -9,6 +9,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub mod control;
+mod recommendations;
+pub use recommendations::Recommendations;
 
 /// Warframe's Steam app id. The Proton compatibility prefix lives under
 /// `steamapps/compatdata/<APPID>/`.
@@ -26,6 +28,7 @@ pub struct Config {
     pub ee_log_path: Option<PathBuf>,
     /// Warframe.market platform (pc, ps4, xbox, switch).
     pub market_platform: String,
+    pub recommendations: Recommendations,
     /// How often to refresh the live Fissure list, in seconds.
     pub fissure_refresh_secs: u64,
     /// Warframe account id (24-hex) for mastery lookup via the public profile
@@ -99,6 +102,7 @@ impl Default for Config {
         Self {
             ee_log_path: None,
             market_platform: "pc".to_string(),
+            recommendations: Recommendations::default(),
             fissure_refresh_secs: 60,
             account_id: None,
             overlay: OverlayConfig::default(),
@@ -135,7 +139,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+                let mut config: Self = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+                config.recommendations = config.recommendations.normalized();
+                Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::info!("no config at {}, using defaults", path.display());

@@ -77,6 +77,7 @@ async fn watch_account(path: &std::path::Path, account: watch::Sender<Option<Str
         let modified = std::fs::metadata(path).map(|m| (m.ino(), m.modified().ok())).ok();
         if previous != Some(modified) {
             if let Ok(config) = Config::load(path) {
+                config.recommendations.apply();
                 account.send_if_modified(|id| {
                     if *id == config.account_id {
                         return false;

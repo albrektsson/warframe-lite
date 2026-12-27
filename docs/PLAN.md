@@ -128,7 +128,7 @@ game**. Summary of what shipped:
   name (and dims it). Account id set once
   (`wf-lite set-account <id>`); mastered set cached for a day. The ducat column
   was dropped (it is clearly shown in-game during selection).
-- **Caching ✅.** Item catalogue cached to `~/.cache/warframe-lite/items.json`
+- **Caching ✅.** Item catalogue cached to `~/.cache/warframe-lite/<platform>-items.json`
   (7-day TTL, stale-served offline; warm startup ~19× faster). Prices cached per
   item with a freshness TTL; during a scan all are fetched **concurrently**, and
   **if warframe.market is slow/unreachable the last known price is served

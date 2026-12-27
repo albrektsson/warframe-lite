@@ -58,6 +58,7 @@ pub struct PriceSummary {
 pub struct MarketClient {
     client: reqwest::Client,
     platform: String,
+    urgent: bool,
 }
 
 impl MarketClient {
@@ -65,12 +66,22 @@ impl MarketClient {
         Self {
             client,
             platform: platform.into(),
+            urgent: false,
         }
     }
 
     /// Fetch a [`PriceSummary`] for `slug`, warframe.market's identifier for an
     /// item (e.g. `"mirage_prime_set"`).
     pub async fn price_summary(&self, slug: &str) -> anyhow::Result<PriceSummary> {
+        crate::market_queue::lookup(&self.platform, slug, self.urgent, self.fetch(slug)).await
+    }
+
+    pub fn for_rewards(mut self) -> Self {
+        self.urgent = true;
+        self
+    }
+
+    async fn fetch(&self, slug: &str) -> anyhow::Result<PriceSummary> {
         let url = format!("{BASE}/orders/item/{slug}");
         tracing::debug!("GET {url}");
         let resp = self

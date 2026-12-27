@@ -74,7 +74,7 @@ fn app_icon() -> egui::IconData {
 }
 
 /// `path`'s modification time, `None` if it doesn't exist (yet) or can't be
-/// read — see [`BrowseApp::sync_external_account_id`].
+/// read — see [`BrowseApp::sync_external_config`].
 fn config_modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
@@ -85,6 +85,7 @@ fn config_modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
 pub fn run(open_settings: bool) -> eframe::Result<()> {
     let config_path = Config::default_path().unwrap_or_else(|_| PathBuf::from("config.toml"));
     let config = Config::load(&config_path).unwrap_or_default();
+    config.recommendations.apply();
 
     let rt_handle = tokio::runtime::Handle::current();
     let loaded: Arc<Mutex<Option<Loaded>>> = Arc::new(Mutex::new(None));
@@ -241,7 +242,7 @@ struct BrowseApp {
     /// `SettingsApp::account_id`.
     account_id: String,
     /// `config_path`'s modification time as of the last
-    /// [`Self::sync_external_account_id`] check — a change means something
+    /// [`Self::sync_external_config`] check — a change means something
     /// outside this window (`wf-lite set-account`/`detect-account`, the
     /// tray's "Detect account id") rewrote the config.
     config_mtime: Option<std::time::SystemTime>,
@@ -400,8 +401,8 @@ impl BrowseApp {
         let (client, platform) = (self.client.clone(), self.market_platform.clone());
         let offers = self.offers.clone();
         map.ensure(&self.rt_handle, needed, |due, landing| async move {
+            let cache = wf_relic::price_cache(&platform);
             let market = wf_data::market::MarketClient::new(client, platform);
-            let cache = wf_relic::price_cache();
             let lookup = price_lookup(&cache, &market);
             lazy::fetch_batch(due, lookup, |key, slug, plat, status| {
                 let age = cache.get(slug).map_or(Duration::ZERO, |price| {
@@ -458,7 +459,7 @@ impl eframe::App for BrowseApp {
         ui.ctx().request_repaint_after(if still_loading { LOADING_REPAINT } else { POLL_INTERVAL });
 
         self.sync_demo_mode(ui.ctx());
-        self.sync_external_account_id();
+        self.sync_external_config();
         self.account.send_if_modified(|current| {
             let changed = *current != self.config.account_id;
             if changed {

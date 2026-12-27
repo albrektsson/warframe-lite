@@ -1,6 +1,5 @@
 //! `wf-lite`'s OCR commands, and the live overlay's relic auto-detection.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -9,15 +8,17 @@ use wf_data::market::MarketClient;
 
 mod relic_grid_watch;
 mod relic_labels;
+mod reward_scanner;
 mod reward_watch;
 mod scan_session;
 
 use relic_grid_watch::{RelicGrid, RelicGridWatch, Scan};
 use relic_labels::{RelicJudge, RelicLabels};
-use reward_watch::{price_rewards, settle_rewards, PriceUpdate, RewardWatch, MIN_REWARDS};
+use reward_scanner::RewardScanner;
+use reward_watch::{RewardWatch, MIN_REWARDS};
 
-use crate::catalogues::{live_mastery, load_mastery, load_vaulted, mastery_with, LiveMastery};
-use crate::relics::{print_reward_table, reward_rows};
+use crate::catalogues::{live_mastery, load_mastery, load_vaulted, mastery_with};
+use crate::relics::print_reward_table;
 use crate::screen::SharedScreen;
 
 /// Build the reward-screen candidate-centre geometry, applying any
@@ -69,7 +70,7 @@ pub(crate) async fn relic_file(config: &Config) -> Result<()> {
     }
 
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
-    let cache = wf_relic::price_cache();
+    let cache = wf_relic::price_cache(&config.market_platform);
     let vaulted = load_vaulted(&client, &index).await;
     let evals = wf_relic::evaluate_cached(
         &names,
@@ -441,7 +442,7 @@ pub(crate) async fn relic_scan(config: &Config) -> Result<()> {
     }
 
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
-    let cache = wf_relic::price_cache();
+    let cache = wf_relic::price_cache(&config.market_platform);
     let vaulted = load_vaulted(&client, &index).await;
     let evals = wf_relic::evaluate_cached(
         &names,
@@ -585,6 +586,7 @@ pub(crate) async fn start_relic_watch(
         Ok(ocr) => Arc::new(ocr),
         Err(e) => {
             println!("  relic auto-detect: OFF ({e})");
+            wf_data::session::Session::update(|s| s.scanner = "OCR unavailable".into());
             return None;
         }
     };
@@ -592,21 +594,27 @@ pub(crate) async fn start_relic_watch(
         Ok(ee_log) => ee_log,
         Err(e) => {
             println!("  relic auto-detect: OFF (no EE.log: {e:#})");
+            wf_data::session::Session::update(|s| s.scanner = "EE.log unavailable".into());
             return None;
         }
     };
-    let index = match wf_relic::ItemIndex::load_cached(client, &config.market_platform).await {
+    let (items, relics, parts) = tokio::join!(
+        wf_relic::ItemIndex::load_cached(client, &config.market_platform),
+        wf_relic::RelicIndex::load_cached(client),
+        wf_relic::PartQuantities::load_cached(client),
+    );
+    let index = match items {
         Ok(index) => Arc::new(index),
         Err(e) => {
             println!("  relic auto-detect: OFF (item catalogue load failed: {e:#})");
+            wf_data::session::Session::update(|s| s.scanner = "Market catalogue unavailable".into());
             return None;
         }
     };
-    let cache = Arc::new(wf_relic::price_cache());
+    let cache = Arc::new(wf_relic::price_cache(&config.market_platform));
     // Relic drop tables, for the owned-relic scan, vaulted badges and price
     // pre-warming; the reward screen is read without them.
-    let relic_index = wf_relic::RelicIndex::load_cached(client)
-        .await
+    let relic_index = relics
         .inspect_err(|e| tracing::warn!("relic drop tables unavailable; owned-relic scanning is off: {e:#}"))
         .ok()
         .map(Arc::new);
@@ -615,8 +623,7 @@ pub(crate) async fn start_relic_watch(
     let vaulted = relic_index.as_ref().map(|ri| wf_relic::vaulted_rewards(ri, &index)).unwrap_or_default();
     // Prime Part build quantities, doubling as the Inventory/Sell scanner's
     // catalog-matching authority (see `wf_relic::inventory_prime_part`).
-    let part_quantities = wf_relic::PartQuantities::load_cached(client)
-        .await
+    let part_quantities = parts
         .inspect_err(|e| tracing::warn!("Prime Part catalogue unavailable; owned-part scanning is off: {e:#}"))
         .ok()
         .map(Arc::new);
@@ -632,6 +639,11 @@ pub(crate) async fn start_relic_watch(
     );
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
 
+    wf_data::session::Session::update(|s| {
+        s.scanner = format!("Ready • {} items • {} relics • Parts {}",
+            index.len(), relic_index.as_ref().map_or(0, |r| r.len()),
+            if part_quantities.is_some() { "ready" } else { "unavailable" });
+    });
     let mastery = live_mastery(config, client.clone(), quantities.clone(), mastery);
 
     // Background price pre-warm (see `prewarm_new_tiers` and `run_overlay`'s
@@ -676,6 +688,7 @@ pub(crate) async fn start_relic_watch(
         deadline
     });
 
+    let market = market.for_rewards();
     let rewards = RewardScanner { ocr, regions: reward_regions(config), index, market, cache, mastery, vaulted };
     tokio::spawn(relic_watch_loop(ee_log, rewards, screen, relic_scan, inventory_deadline));
 
@@ -791,80 +804,6 @@ async fn relic_watch_loop(
         tokio::spawn(async move {
             rewards.present(names, seen, screen).await;
         });
-    }
-}
-
-/// Reads the reward screen and turns what it says into overlay rows.
-struct RewardScanner {
-    ocr: Arc<wf_ocr::Ocr>,
-    regions: wf_relic::RewardRegions,
-    index: Arc<wf_relic::ItemIndex>,
-    market: MarketClient,
-    cache: Arc<wf_relic::PriceCache>,
-    mastery: LiveMastery,
-    vaulted: HashMap<String, bool>,
-}
-
-impl RewardScanner {
-    /// The reward names on screen right now, or `None` if it can't be captured.
-    async fn read(&self) -> Option<Vec<String>> {
-        let (ocr, regions, index) = (self.ocr.clone(), self.regions.clone(), self.index.clone());
-        match tokio::task::spawn_blocking(move || capture_rewards(&ocr, &regions, &index)).await {
-            Ok(Ok(names)) => Some(names),
-            Ok(Err(e)) => {
-                tracing::warn!("reward capture failed: {e:#}");
-                None
-            }
-            Err(e) => {
-                tracing::warn!("scan task join error: {e}");
-                None
-            }
-        }
-    }
-
-    async fn present(&self, names: Vec<String>, seen: std::time::Instant, screen: SharedScreen) {
-        let owned = wf_relic::OwnedInventory::open().parts();
-        let wishlist = wf_relic::wishlist::load();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let settle = settle_rewards(names, || self.read(), move |names| {
-            let _ = tx.send(names);
-        });
-        let mut best = None;
-        let price = price_rewards(
-            rx,
-            |name| wf_relic::evaluate_known_reward(name, &self.index, &self.cache, &self.vaulted),
-            |slug| self.price_request(slug),
-            |evals| {
-                let rows = reward_rows(evals, &self.mastery.borrow(), &owned, &wishlist);
-                best = rows.iter().find(|row| row.best_pick).map(|row| row.name.clone());
-                screen.show_reward(seen, rows);
-            },
-        );
-        let ((), changed) = tokio::join!(settle, price);
-        if let Some(best) = best {
-            tracing::info!("reward screen captured — best pick = {best}");
-        }
-        if changed {
-            let cache = self.cache.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || cache.save()).await {
-                tracing::warn!("reward cache save task failed: {e}");
-            }
-        }
-    }
-
-    fn price_request(
-        &self,
-        slug: String,
-    ) -> Option<impl std::future::Future<Output = Option<PriceUpdate>>> {
-        let opts = wf_relic::PriceOpts::default();
-        if self.cache.get(&slug).is_some_and(|price| price.age() < opts.fresh_ttl) {
-            return None;
-        }
-        let (cache, market) = (self.cache.clone(), self.market.clone());
-        Some(async move {
-            let (plat, status) = wf_relic::cached_plat_status(&cache, &market, &slug, opts).await;
-            (status == wf_relic::FetchStatus::Ok).then_some(PriceUpdate { slug, plat })
-        })
     }
 }
 
@@ -1153,29 +1092,6 @@ fn ocr_slots(image: &image::RgbaImage, ocr: &wf_ocr::Ocr, slots: &[wf_relic::Rec
         let reads: Vec<_> = slots.iter().map(|slot| scope.spawn(move || read(slot))).collect();
         reads.into_iter().map(|r| r.join().unwrap_or_default()).collect()
     })
-}
-
-/// The candidate slots around the middle. Whether there are 2, 3 or 4 rewards,
-/// at least one of them is in these.
-const MIDDLE: std::ops::Range<usize> = 2..5;
-
-/// Blocking: capture the Warframe window and read the rewards on it. This runs
-/// over and over during a mission, so it reads the rest of the screen only if
-/// there is a reward in the middle.
-fn capture_rewards(
-    ocr: &wf_ocr::Ocr,
-    regions: &wf_relic::RewardRegions,
-    index: &wf_relic::ItemIndex,
-) -> Result<Vec<String>> {
-    let image = crate::capture::capture_warframe(None)?.image;
-    let slots = regions.candidate_slots(image.width(), image.height());
-    let middle = ocr_slots(&image, ocr, &slots[MIDDLE]);
-    if wf_relic::select_rewards(&middle, index).is_empty() {
-        return Ok(Vec::new());
-    }
-    let outer = ocr_slots(&image, ocr, &[&slots[..MIDDLE.start], &slots[MIDDLE.end..]].concat());
-    let (left, right) = outer.split_at(MIDDLE.start);
-    Ok(wf_relic::select_rewards(&[left, &middle, right].concat(), index))
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use wf_relic::{Goal, OwnedEntry, OwnedRelics, Refinement, RunPick, RunWish, Squad, WORTH_A_RANDOM_RUN};
+use wf_relic::{Goal, OwnedEntry, OwnedRelics, Refinement, RunPick, RunWish, Squad};
 
 use crate::*;
 
@@ -249,6 +249,7 @@ impl RelicsView {
         };
         let (mut alone, mut squad) = (picks(Squad::Random), picks(Squad::RadiantShare));
 
+        let random_chance = wf_data::config::Recommendations::active().random_chance();
         let mut rows: Vec<RelicRow> = listed
             .into_iter()
             .map(|relic| {
@@ -264,7 +265,7 @@ impl RelicsView {
                 let squad = squad.remove(&relic.display).and_then(|picks| picks.into_iter().next());
                 let drops_needed = squad.as_ref().is_some_and(|pick| !pick.needed.is_empty());
                 let run_alone =
-                    alone.as_ref().is_some_and(|p| !p.save_for_squad() && p.needed_chance >= WORTH_A_RANDOM_RUN);
+                    alone.as_ref().is_some_and(|p| !p.save_for_squad() && p.needed_chance >= random_chance);
                 let verdict = if !l.mastery.set.is_known() {
                     Verdict::MasteryUnknown
                 } else {

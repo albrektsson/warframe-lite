@@ -8,20 +8,7 @@ use crate::owned::{OwnedEntry, OwnedRelics, Refinement};
 use crate::prime_part::{prime_part, PrimePart};
 use crate::relics::{tier_of, unmastered_rewards, RelicContext, RelicInfo, RelicReward};
 
-/// A rare drop worth this much is worth waiting for a squad.
-pub const SAVE_FOR_SQUAD_PLAT: u32 = 40;
-
-/// Pinned Primes only decide the pick when a relic has at least this chance of
-/// dropping a part for one; below it, any needed part counts.
-pub const MIN_PINNED_CHANCE: f32 = 0.10;
-
-/// A needed part less likely than this is one to get with a squad, however many
-/// copies there are.
-pub const WORTH_A_RANDOM_RUN: f32 = 0.10;
-
-/// Copies to keep of a relic whose rare drop is needed: a Radiant share drops it
-/// 34% of the time, so about three runs' worth.
-pub const COPIES_FOR_SQUAD: u32 = 3;
+use wf_data::config::Recommendations;
 
 /// Players, and so reward rolls to choose from, in a Radiant share.
 const SQUAD_SIZE: i32 = 4;
@@ -108,7 +95,8 @@ pub fn run_picks(
 ) -> Vec<RunPick> {
     if wish.goal == Goal::Mastery && !wish.pinned.is_empty() {
         let picks = ranked(owned, prices, ctx, wish, true);
-        if picks.iter().any(|p| !p.save_for_squad() && p.needed_chance >= MIN_PINNED_CHANCE) {
+        let threshold = Recommendations::active().pinned_percent as f32 / 100.0;
+        if picks.iter().any(|p| !p.save_for_squad() && p.needed_chance >= threshold) {
             return picks;
         }
     }
@@ -159,9 +147,10 @@ pub fn picks_in_view(
     let key = |p: &RunPick| (p.display.clone(), p.refinement);
     let for_mastery = ranked(Goal::Mastery);
     let for_plat = ranked(Goal::Platinum);
+    let prefs = Recommendations::active();
     let best = for_mastery
         .iter()
-        .find(|p| !p.save_for_squad() && p.needed_chance >= WORTH_A_RANDOM_RUN)
+        .find(|p| !prefs.platinum_first && !p.save_for_squad() && p.needed_chance >= prefs.random_chance())
         .map(|p| (key(p), BestReason::Mastery { chance: p.needed_chance, pinned: p.for_pinned }))
         .or_else(|| {
             for_plat.iter().filter(|p| !p.save_for_squad()).find_map(|p| {
@@ -294,7 +283,7 @@ pub fn has_valuable_rare(relic: &RelicInfo, prices: &HashMap<String, Option<u32>
 
 fn valuable_rare(relic: &RelicInfo, prices: &HashMap<String, Option<u32>>) -> Option<u32> {
     relic.rewards.iter().filter(|r| is_rare(r)).filter_map(|r| price_of(r, prices))
-        .find(|price| *price >= SAVE_FOR_SQUAD_PLAT)
+        .find(|price| *price >= Recommendations::active().squad_plat)
 }
 
 /// Rewards for a Prime still to be mastered, less the parts the player already
@@ -497,7 +486,7 @@ fn squad_reason(
     if let Some(plat) = valuable_rare(relic, prices) {
         return Some(SquadReason::ValuableRare(plat));
     }
-    let scarce = (1..=COPIES_FOR_SQUAD).contains(&copies);
+    let scarce = (1..=Recommendations::active().squad_copies).contains(&copies);
     ((refinement == Refinement::Radiant || scarce) && needed.iter().any(|r| is_rare(r)))
         .then_some(SquadReason::NeededRare)
 }
@@ -664,7 +653,7 @@ mod tests {
     #[test]
     fn a_slim_chance_of_a_needed_part_does_not_beat_platinum() {
         let mut world = World::new();
-        world.own("Neo K2", Refinement::Intact, COPIES_FOR_SQUAD + 1);
+        world.own("Neo K2", Refinement::Intact, Recommendations::default().squad_copies + 1);
         world.prices.insert("Done Prime Grip".into(), Some(30));
         world.index = RelicIndex::new(vec![
             relic("Neo K2", [FILLER, FILLER, FILLER, FILLER, FILLER, "Nekros Prime Systems Blueprint"]),
@@ -859,7 +848,8 @@ mod tests {
 
     #[test]
     fn the_last_copies_of_a_relic_with_a_needed_rare_are_saved_for_a_squad() {
-        for (copies, saved) in [(1, true), (COPIES_FOR_SQUAD, true), (COPIES_FOR_SQUAD + 1, false)] {
+        let limit = Recommendations::default().squad_copies;
+        for (copies, saved) in [(1, true), (limit, true), (limit + 1, false)] {
             let mut world = World::new();
             world.owned = OwnedRelics::default();
             world.own("Neo R1", Refinement::Intact, copies);

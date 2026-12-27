@@ -21,7 +21,7 @@ pub(crate) async fn reward_png(config: &Config) -> Result<()> {
     let client = http_client();
     let index = wf_relic::ItemIndex::load_cached(&client, &config.market_platform).await?;
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
-    let cache = wf_relic::price_cache();
+    let cache = wf_relic::price_cache(&config.market_platform);
     let vaulted = load_vaulted(&client, &index).await;
     let evals = wf_relic::evaluate_cached(
         &names,
@@ -68,7 +68,7 @@ pub(crate) async fn build_demo_panels(config: &Config, client: &reqwest::Client)
     let names: Vec<String> = DEMO_REWARD_NAMES.iter().map(|s| s.to_string()).collect();
     let index = wf_relic::ItemIndex::load_cached(client, &config.market_platform).await?;
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
-    let cache = wf_relic::price_cache();
+    let cache = wf_relic::price_cache(&config.market_platform);
     let vaulted = load_vaulted(client, &index).await;
     let evals =
         wf_relic::evaluate_cached(&names, &index, &market, &cache, wf_relic::PriceOpts::default(), &vaulted)

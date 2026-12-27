@@ -3,6 +3,9 @@
 
 use crate::*;
 
+#[path = "settings_session.rs"]
+mod session;
+
 /// Standard Warframe mission types, offered by the fissure-filter's
 /// mission-type checkboxes. A curated, not complete, list. The values must be
 /// spelled exactly as `wf_data` names mission types, since
@@ -270,8 +273,12 @@ impl BrowseApp {
             self.scan_ui(ui);
             ui.separator();
 
+            ui.collapsing("Recommendations", |ui| self.recommendations_ui(ui));
+            ui.separator();
+
             section_title(ui, "Overlay");
             self.overlay_ui(ui);
+            ui.collapsing("Overlay diagnostics and recent rewards", session::show);
             ui.separator();
 
             section_title(ui, "Text size of this window");
@@ -287,6 +294,35 @@ impl BrowseApp {
             self.data_sources_ui(ui);
             self.reset_ui(ui);
         });
+    }
+
+    fn recommendations_ui(&mut self, ui: &mut egui::Ui) {
+        use wf_data::config::Recommendations;
+        let prefs = &mut self.config.recommendations;
+        let before = *prefs;
+        ui.horizontal_wrapped(|ui| {
+            for (label, preset) in [
+                ("Mastery", Recommendations::mastery()),
+                ("Balanced (reset)", Recommendations::default()),
+                ("Platinum", Recommendations::platinum()),
+            ] {
+                if ui.selectable_label(*prefs == preset, label).clicked() {
+                    *prefs = preset;
+                }
+            }
+        });
+        ui.checkbox(&mut prefs.platinum_first, "Prioritize platinum on reward and relic picker screens");
+        ui.add_enabled_ui(!prefs.platinum_first, |ui| {
+            ui.add(egui::Slider::new(&mut prefs.mastery_percent, 0..=100).text("Minimum % of top price for mastery"));
+        });
+        ui.add(egui::Slider::new(&mut prefs.pinned_percent, 1..=100).text("Minimum pinned drop chance (%)"));
+        ui.add(egui::Slider::new(&mut prefs.random_percent, 1..=100).text("Minimum random squad chance (%)"));
+        ui.add(egui::Slider::new(&mut prefs.squad_plat, 1..=500).text("Save rare drops from this price (p)"));
+        ui.add(egui::Slider::new(&mut prefs.squad_copies, 0..=20).text("Copies to keep for needed rares"));
+        if *prefs != before {
+            prefs.apply();
+            self.save_config_only();
+        }
     }
 
     fn account_ui(&mut self, ui: &mut egui::Ui) {
@@ -430,10 +466,7 @@ impl BrowseApp {
         self.commit_overlay_settings();
     }
 
-    /// Persist `self.config` to `self.config_path` only — no control-socket
-    /// push, unlike [`Self::commit_overlay_settings`]. For fields the overlay
-    /// doesn't care about (currently just UI text size): a running overlay
-    /// draws its own fixed text, so there's nothing there to live-apply.
+    /// Save fields that do not require a control socket command.
     pub(crate) fn save_config_only(&mut self) {
         match self.config.save(&self.config_path) {
             Ok(()) => self.settings_status = "Saved".to_string(),
@@ -441,20 +474,18 @@ impl BrowseApp {
         }
     }
 
-    /// Pick up an account id written to the config file by something other
-    /// than this window, so the Settings field doesn't keep showing an outdated
-    /// value. Only the account id is
-    /// synced — every other field here is this window's own to edit — and
-    /// only when the file's mtime moved, so an id still being typed isn't
-    /// clobbered. This window's own saves change the mtime too, but leave the
-    /// on-disk id equal to `self.config`'s, so they're a no-op here.
-    pub(crate) fn sync_external_account_id(&mut self) {
+    /// Follow saved changes without overwriting an account id still being typed.
+    pub(crate) fn sync_external_config(&mut self) {
         let mtime = config_modified(&self.config_path);
         if mtime == self.config_mtime {
             return;
         }
         self.config_mtime = mtime;
         let Ok(on_disk) = Config::load(&self.config_path) else { return };
+        if on_disk.recommendations != self.config.recommendations {
+            self.config.recommendations = on_disk.recommendations;
+            on_disk.recommendations.apply();
+        }
         if on_disk.account_id != self.config.account_id {
             self.config.account_id = on_disk.account_id;
             self.account_id = self.config.account_id.clone().unwrap_or_default();

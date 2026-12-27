@@ -11,11 +11,13 @@ pub mod cache;
 pub mod config;
 pub mod items;
 pub mod market;
+mod market_queue;
 mod nodes;
 pub mod poll;
 pub mod polarity;
 pub mod rate_limit;
 pub mod riven_market;
+pub mod session;
 pub mod worldstate;
 
 pub use polarity::Polarity;
@@ -35,6 +37,7 @@ pub fn http_client() -> reqwest::Client {
             env!("CARGO_PKG_REPOSITORY"),
             ")"
         ))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(15))
         .build()
         .expect("failed to build HTTP client")

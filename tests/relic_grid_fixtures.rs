@@ -54,13 +54,13 @@ fn fixture(name: &str) -> PathBuf {
 
 /// Scan `image` with `wf-lite relic-grid-file`. One frame may leave a few of
 /// the `expected` cards unread, but must not get any wrong.
-fn assert_reads(image: &str, flags: &[&str], expected: &str) {
+fn assert_reads(image: PathBuf, flags: &[&str], expected: &str) {
     let home = test_home();
     let out = Command::new(env!("CARGO_BIN_EXE_wf-lite"))
         .env("XDG_CACHE_HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path())
         .arg("relic-grid-file")
-        .arg(fixture(image))
+        .arg(image)
         .args(flags)
         .output()
         .expect("run wf-lite relic-grid-file");
@@ -111,10 +111,22 @@ fn assert_reads(image: &str, flags: &[&str], expected: &str) {
 
 #[test]
 fn reads_the_void_relics_screen() {
-    assert_reads("Screenshot_20260731_114749.png", &[], VOID_RELICS);
+    assert_reads(fixture("Screenshot_20260731_114749.png"), &[], VOID_RELICS);
 }
 
 #[test]
 fn reads_the_relic_picker() {
-    assert_reads("relic-picker-3440x1440.png", &["--picker"], PICKER);
+    assert_reads(fixture("relic-picker-3440x1440.png"), &["--picker"], PICKER);
+}
+
+#[test]
+fn reads_the_picker_scaled_to_1080_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let scaled = temp.path().join("picker.png");
+    image::open(fixture("relic-picker-3440x1440.png"))
+        .unwrap()
+        .resize_exact(2580, 1080, image::imageops::FilterType::Lanczos3)
+        .save(&scaled)
+        .unwrap();
+    assert_reads(scaled, &["--picker"], PICKER);
 }

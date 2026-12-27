@@ -142,11 +142,62 @@ Command):
 Config lives at `~/.config/warframe-lite/config.toml` (created on demand);
 the `EE.log` path is auto-detected from the Steam Proton prefix but can be
 overridden there. Network results (item catalogue, prices, mastered set) are
-cached under `~/.cache/warframe-lite/`.
+cached under `~/.cache/warframe-lite/`. Market catalogues and prices have a
+platform prefix, such as `pc-items.json` and `pc-prices-v2.json`. The first
+launch after upgrading needs a connection to fill these files. Older files
+without a platform prefix stay on disk because their platform is unknown.
+
+Each process shares a budget of three order-book requests per second, with
+up to three requests available immediately. Concurrent requests for the
+same platform and item share one lookup. Reward cards can move ahead of
+queued background work. Riven auctions have a separate budget.
 
 `wf-lite settings` opens the browse window on its **Settings** tab, to edit placement, opacity, and the fissure-panel
 toggle, detect your account id, and help bind the KDE hotkey — all writing
-the same `config.toml`. Restart `wf-lite overlay` to apply placement changes.
+the same `config.toml`. Settings sends placement changes to the running overlay.
+
+### Recommendations
+
+Open **Settings → Recommendations** to choose a preset or adjust individual
+thresholds. **Balanced (reset)** restores the defaults below. The running
+overlay checks for changes every second. The Now tab keeps its own goal selector.
+
+```toml
+[recommendations]
+platinum_first = false
+mastery_percent = 80
+pinned_percent = 10
+random_percent = 10
+squad_plat = 40
+squad_copies = 3
+```
+
+With Balanced, an unmastered reward worth at least 80% of the highest
+price can win. **Mastery** lowers that threshold to 50% and both drop
+chance thresholds to 5%. **Platinum** chooses the highest priced reward
+and ranks eligible picker relics by their average value. Squad rules
+still apply.
+
+The pinned threshold controls when to focus on pinned Primes. The random
+threshold controls when to recommend a mastery run with strangers. Save
+a relic for a coordinated squad if its rare reward reaches the price
+threshold or you need the rare and have at most the configured number of
+copies. A Radiant relic with a needed rare is always worth saving.
+
+### Overlay diagnostics and recent rewards
+
+Expand this section in **Settings** to see the control socket status,
+scanner readiness, game window size, initial load time, and latest fissure
+refresh status. The local cache file `overlay-session.json` holds totals
+and the latest 20 reward screens, including observed names, prices and
+suggestions. It resets when the overlay starts. It contains no screenshots
+or account IDs. The overlay cannot tell which reward you selected.
+
+Timings start after OCR detects at least two rewards. The first update
+uses the available prices. The settled time includes waiting for the
+remaining cards to appear and for price requests to finish.
+
+### Overlay placement
 
 Warframe uses every screen corner for HUD and menu elements, so the
 overlay's position and visibility are configurable under `[overlay]`:
@@ -155,8 +206,8 @@ overlay's position and visibility are configurable under `[overlay]`:
 [overlay]
 anchor = "top-right"   # top-left | top-right | bottom-left | bottom-right
                        # | top | bottom | left | right | center
-margin_x = 24          # horizontal inset from the anchored edge(s), px
-margin_y = 24          # vertical inset
+margin_x = 0.05        # 0.0 at the edge, 1.0 centered
+margin_y = 0.05        # vertical inset, same scale
 fissures = true        # false = reward-only: invisible until a relic reward screen
 opacity = 1.0          # 1.0 = as-drawn, lower = more transparent (e.g. 0.7)
 ```

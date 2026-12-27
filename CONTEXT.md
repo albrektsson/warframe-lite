@@ -2,9 +2,9 @@
 
 A Linux-native, Overwolf-free companion app for Warframe focused on relics,
 equipment, and mastery: a `wlr-layer-shell` overlay that surfaces live Void
-Fissures and automatically picks the best relic reward, built entirely from
-data the game exposes on its own — never by reading or writing its process
-memory.
+Fissures and recommends a relic reward using the game log, screen capture,
+and public data. The optional Scan Memory feature reads the game process
+for an inventory snapshot. The app never writes to the game process.
 
 Scope is deliberately narrow (see [ADR-0007](docs/adr/0007-live-world-state-out-of-scope.md)):
 relic reward picking, owned-relic scanning, the mastery/fissure plan, and the

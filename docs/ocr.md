@@ -9,7 +9,7 @@ The relic OCR features cover:
   `VLT` for a vaulted relic, and its lowest warframe.market price. Refined
   relics get no price, since listings aren't told apart by refinement. In the
   picker, `BEST` marks the relic in view to run among strangers, ranked like
-  the browse window's Now tab but by platinum if none has at least a 10% chance
+  the browse window's Now tab. By default it switches to platinum if none has a 10% chance
   of a needed part. `RAD` marks the Radiant relic in view to use up when everyone
   brings a different one: the least valuable with nothing needed and no valuable
   rare drop. `SQUAD` marks those to save for a Radiant share. The labels go away
@@ -20,6 +20,9 @@ The relic OCR features cover:
   `inventory-grid-file` CLI commands.
 
 ## Reading the picker badges
+
+The examples use the Balanced defaults. Adjust these in
+[Settings → Recommendations](advanced-setup.md#recommendations).
 
 | Example | Meaning |
 |---|---|

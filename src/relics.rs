@@ -29,7 +29,7 @@ pub(crate) async fn relic_eval(config: &Config) -> Result<()> {
     let index = wf_relic::ItemIndex::load_cached(&client, &config.market_platform).await?;
     println!("  catalogue: {} items", index.len());
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
-    let cache = wf_relic::price_cache();
+    let cache = wf_relic::price_cache(&config.market_platform);
     let vaulted = load_vaulted(&client, &index).await;
 
     let evals = wf_relic::evaluate_cached(
@@ -74,7 +74,7 @@ pub(crate) async fn relics_cmd(config: &Config) -> Result<()> {
     let mut picks: Vec<wf_relic::RelicPick> = Vec::new();
     let price = !args.is_empty(); // only price an explicit owned set (avoids 700+ calls)
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
-    let cache = wf_relic::price_cache();
+    let cache = wf_relic::price_cache(&config.market_platform);
     for r in owned {
         let unmastered = r.unmastered(&mastery);
         if unmastered.is_empty() {
@@ -136,7 +136,7 @@ pub(crate) async fn relic_guide_png(config: &Config) -> Result<()> {
     let index = wf_relic::RelicIndex::load_cached(&client).await?;
     let mastery = load_mastery(config, &client).await;
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
-    let cache = wf_relic::price_cache();
+    let cache = wf_relic::price_cache(&config.market_platform);
 
     let mut picks = Vec::new();
     for code in ["axi a1", "neo v9", "meso n11", "lith g4", "axi h3"] {
@@ -230,7 +230,7 @@ pub(crate) async fn mastery_plan_cmd(config: &Config) -> Result<()> {
     // list cheapest first — the mastery_plan_cmd equivalent of relics_cmd's
     // per-relic pricing.
     let market = MarketClient::new(client.clone(), config.market_platform.clone());
-    let cache = wf_relic::price_cache();
+    let cache = wf_relic::price_cache(&config.market_platform);
     let mut relic_prices: std::collections::HashMap<String, Option<u32>> = std::collections::HashMap::new();
     for relic in index.all() {
         if !evidence.contains_key(&relic.display) {

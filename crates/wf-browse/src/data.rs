@@ -218,8 +218,8 @@ fn vaulted_slugs(items: &ItemIndex) -> HashSet<String> {
 }
 
 /// See [`Loaded::last_prices`].
-fn last_prices(items: &ItemIndex) -> HashMap<String, PriceSummary> {
-    let cache = wf_relic::price_cache();
+fn last_prices(items: &ItemIndex, platform: &str) -> HashMap<String, PriceSummary> {
+    let cache = wf_relic::price_cache(platform);
     let price = |slug: &String| Some((slug.clone(), cache.get(slug)?.value));
     items.all().iter().filter_map(|item| price(&item.slug)).collect()
 }
@@ -265,7 +265,7 @@ pub(crate) async fn load_and_poll(
         part_market: Arc::new(part_market),
         index: index.clone(),
         item_slugs: Arc::new(item_slugs(&item_index)),
-        last_prices: Arc::new(last_prices(&item_index)),
+        last_prices: Arc::new(last_prices(&item_index, &config.market_platform)),
         vaulted_slugs: Arc::new(vaulted_slugs(&item_index)),
         riven_slug_by_weapon: Arc::new(riven_slug_by_weapon),
     });
@@ -455,7 +455,11 @@ pub(crate) fn price_lookup<'a>(
 ) -> impl Fn(String) -> futures::future::BoxFuture<'a, (Option<u32>, wf_relic::FetchStatus)> {
     move |slug| {
         Box::pin(async move {
-            wf_relic::cached_plat_status(cache, market, &slug, wf_relic::PriceOpts::default()).await
+            let opts = wf_relic::PriceOpts {
+                fetch_timeout: std::time::Duration::from_secs(15),
+                ..Default::default()
+            };
+            wf_relic::cached_plat_status(cache, market, &slug, opts).await
         })
     }
 }
@@ -482,46 +486,93 @@ pub(crate) async fn load_data(
 
     let client = wf_data::http_client();
 
-    progress.start(st::RELICS);
-    let index = match RelicIndex::load_cached_with_origin(&client).await {
-        Ok((index, origin)) => {
-            progress.origin(st::RELICS, &origin, &format!("{} relics", index.all().len()));
-            index
-        }
-        Err(e) => {
-            tracing::warn!("relic catalogue load failed: {e:#}");
-            progress.fail(st::RELICS, format!("{e:#}"));
-            RelicIndex::new(Vec::new())
-        }
-    };
-
-    progress.start(st::QUANTITIES);
-    let quantities = match PartQuantities::load_cached_with_origin(&client).await {
-        Ok((q, origin)) => {
-            progress.origin(st::QUANTITIES, &origin, &format!("{} Primes", q.primes().len()));
-            q
-        }
-        Err(e) => {
-            tracing::warn!("part quantity load failed: {e:#}");
-            progress.fail(st::QUANTITIES, format!("{e:#}"));
-            PartQuantities::empty()
-        }
-    };
-
-    progress.start(st::MASTERY);
-    let current_account = account.borrow_and_update().clone();
-    let (mastery, origin) = Mastery::load(&client, current_account, &quantities).await;
-    match (&origin, mastery.unknown_because()) {
-        (Some(origin), _) => progress.origin(st::MASTERY, origin, &format!("{} Primes", mastery.set.len())),
-        (None, why) => {
-            let detail = format!("unknown — {}", why.unwrap_or_default());
-            if mastery.account.is_some() {
-                progress.fail(st::MASTERY, detail);
-            } else {
-                progress.skip(st::MASTERY, detail);
+    let relics = async {
+        progress.start(st::RELICS);
+        match RelicIndex::load_cached_with_origin(&client).await {
+            Ok((index, origin)) => {
+                progress.origin(st::RELICS, &origin, &format!("{} relics", index.all().len()));
+                index
+            }
+            Err(e) => {
+                tracing::warn!("relic catalogue load failed: {e:#}");
+                progress.fail(st::RELICS, format!("{e:#}"));
+                RelicIndex::new(Vec::new())
             }
         }
-    }
+    };
+    let parts = async {
+        progress.start(st::QUANTITIES);
+        let quantities = match PartQuantities::load_cached_with_origin(&client).await {
+            Ok((q, origin)) => {
+                progress.origin(st::QUANTITIES, &origin, &format!("{} Primes", q.primes().len()));
+                q
+            }
+            Err(e) => {
+                tracing::warn!("part quantity load failed: {e:#}");
+                progress.fail(st::QUANTITIES, format!("{e:#}"));
+                PartQuantities::empty()
+            }
+        };
+
+        progress.start(st::MASTERY);
+        let current_account = account.borrow_and_update().clone();
+        let (mastery, origin) = Mastery::load(&client, current_account, &quantities).await;
+        match (&origin, mastery.unknown_because()) {
+            (Some(origin), _) => progress.origin(st::MASTERY, origin, &format!("{} Primes", mastery.set.len())),
+            (None, why) => {
+                let detail = format!("unknown — {}", why.unwrap_or_default());
+                if mastery.account.is_some() {
+                    progress.fail(st::MASTERY, detail);
+                } else {
+                    progress.skip(st::MASTERY, detail);
+                }
+            }
+        }
+        (quantities, mastery)
+    };
+    let world = async {
+        progress.start(st::FISSURES);
+        match wf_data::worldstate::fetch(&client).await {
+            Ok(ws) => {
+                progress.done(st::FISSURES, format!("{} relic tiers active", ws.active_fissure_tiers().len()));
+                ws.fissures
+            }
+            Err(e) => {
+                progress.warn(st::FISSURES, format!("{e:#} — no fissures flagged as active"));
+                Vec::new()
+            }
+        }
+    };
+    let items = async {
+        progress.start(st::ITEMS);
+        match ItemIndex::load_cached_with_origin(&client, &config.market_platform).await {
+            Ok((items, origin)) => {
+                progress.origin(st::ITEMS, &origin, &format!("{} items", items.len()));
+                items
+            }
+            Err(e) => {
+                tracing::warn!("item catalogue load failed: {e:#}");
+                progress.fail(st::ITEMS, format!("{e:#} — prices unavailable"));
+                ItemIndex::new(Vec::new())
+            }
+        }
+    };
+    let slugs = async {
+        progress.start(st::RIVEN_SLUGS);
+        match wf_relic::riven_weapon_slugs::load_cached_with_origin(&client, &config.market_platform).await {
+            Ok((map, origin)) => {
+                progress.origin(st::RIVEN_SLUGS, &origin, &format!("{} weapons", map.len()));
+                map
+            }
+            Err(e) => {
+                tracing::warn!("riven weapon slug catalogue load failed: {e:#}");
+                progress.fail(st::RIVEN_SLUGS, format!("{e:#} — riven verdicts unavailable"));
+                HashMap::new()
+            }
+        }
+    };
+    let (index, (quantities, mastery), fissures, item_index, riven_slug_by_weapon) =
+        tokio::join!(relics, parts, world, items, slugs);
 
     progress.start(st::OWNED);
     let inventory = OwnedInventory::open();
@@ -539,61 +590,6 @@ pub(crate) async fn load_data(
             }
         ),
     );
-
-    progress.start(st::FISSURES);
-    let fissures = match wf_data::worldstate::fetch(&client).await {
-        Ok(ws) => {
-            progress.done(st::FISSURES, format!("{} relic tiers active", ws.active_fissure_tiers().len()));
-            ws.fissures
-        }
-        Err(e) => {
-            progress.warn(st::FISSURES, format!("{e:#} — no fissures flagged as active"));
-            Vec::new()
-        }
-    };
-
-    progress.start(st::ITEMS);
-    let item_index =
-        match ItemIndex::load_cached_with_origin(&client, &config.market_platform).await {
-            Ok((items, origin)) => {
-                progress.origin(st::ITEMS, &origin, &format!("{} items", items.len()));
-                items
-            }
-            Err(e) => {
-                tracing::warn!("item catalogue load failed: {e:#}");
-                progress.fail(st::ITEMS, format!("{e:#} — prices unavailable"));
-                ItemIndex::new(Vec::new())
-            }
-        };
-
-    // The Rivens tab's weapon → market-slug map, for its lazy Verdict fetch
-    // target set (see `riven_verdict_targets`/ADR-0020). The Verdict fetch
-    // itself (`/v1/auctions/search`, one call per distinct owned weapon) is
-    // lazy-on-view with its own rate limiter (ADR-0020), same as relic/Set
-    // prices under ADR-0012, and so isn't triggered from here.
-    //
-    // Disk-cached (weekly TTL, stale-served on failure): this endpoint can
-    // 429 on its own even though it sits outside ADR-0020's own rate
-    // limiter, and with nothing to fall back on, one rate-limited launch
-    // silently disabled every live Verdict for the whole session (see
-    // `wf_relic::riven_weapon_slugs`'s doc).
-    progress.start(st::RIVEN_SLUGS);
-    let riven_slug_by_weapon = match wf_relic::riven_weapon_slugs::load_cached_with_origin(
-        &client,
-        &config.market_platform,
-    )
-    .await
-    {
-        Ok((map, origin)) => {
-            progress.origin(st::RIVEN_SLUGS, &origin, &format!("{} weapons", map.len()));
-            map
-        }
-        Err(e) => {
-            tracing::warn!("riven weapon slug catalogue load failed: {e:#}");
-            progress.fail(st::RIVEN_SLUGS, format!("{e:#} — riven verdicts unavailable"));
-            HashMap::new()
-        }
-    };
 
     let part_market = wf_relic::part_market_info(&quantities, &item_index);
     progress.finish();

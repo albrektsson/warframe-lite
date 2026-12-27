@@ -61,6 +61,7 @@ async fn main() -> Result<()> {
     // --- Config + EE.log detection ---------------------------------------
     let config_path = Config::default_path()?;
     let config = Config::load(&config_path)?;
+    config.recommendations.apply();
     println!("config:   {}", config_path.display());
     let ee_log = match config.resolve_ee_log() {
         Ok(p) => {
