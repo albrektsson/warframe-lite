@@ -44,6 +44,23 @@ wf-lite overlay & %command%
 panel to its top-right corner (correct in fullscreen *and*
 borderless-windowed).
 
+## Prime completion advisor
+
+In **Primes**, choose **One part left** to find builds with exactly one
+confirmed missing copy. If a blueprint needs two barrels and you own one,
+that counts as one left. The filter excludes unknown part counts.
+
+Expand a Prime to compare the cost of buying each missing part with the
+best single roll from your scanned relics. Click a relic to open its
+refinement details. The Radiant share percentage assumes four players
+open that same relic at Radiant and you take one matching reward.
+
+**One drop saves** compares the cheapest purchase before and after a
+successful drop. For example, if missing parts cost 60p and the set costs
+50p, finding a 20p part leaves 40p to buy and saves 10p. This excludes
+the cost of relics and Void Traces. Savings stay hidden while counts or
+prices are pending.
+
 ## Void Trace advisor
 
 Expand a row in **Relics** and select the starting copy. The advisor uses

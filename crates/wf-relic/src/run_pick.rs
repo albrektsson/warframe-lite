@@ -375,6 +375,52 @@ fn best_of(
     Some(value)
 }
 
+/// The best single roll for one missing part and a Radiant share of the same relic.
+#[derive(Debug, Clone)]
+pub struct PartRun {
+    pub relic: String,
+    pub refinement: Refinement,
+    pub copies: Option<u32>,
+    pub chance: f32,
+    pub share_chance: f32,
+}
+
+pub fn best_part_run<'a>(
+    part: &PrimePart,
+    index: &crate::RelicIndex,
+    owned: &OwnedRelics,
+    sources: impl Iterator<Item = &'a str>,
+) -> Option<PartRun> {
+    let mut best: Option<PartRun> = None;
+    for code in sources {
+        let Some(entries) = owned.get(code) else { continue };
+        let Some(relic) = index.all().iter().find(|r| r.display == code) else { continue };
+        let wanted: Vec<_> = relic.rewards.iter().filter(|r| prime_part(&r.item_name) == *part).collect();
+        for (refinement, copies, _) in ways_to_run(entries, Squad::Random) {
+            let chance = chance_of_any(relic, &wanted, refinement, 1);
+            if chance <= 0.0 {
+                continue;
+            }
+            if let Some(current) = &best {
+                let order = chance.total_cmp(&current.chance)
+                    .then(copies.cmp(&current.copies))
+                    .then((current.refinement as u8).cmp(&(refinement as u8)));
+                if !order.is_gt() {
+                    continue;
+                }
+            }
+            best = Some(PartRun {
+                relic: code.to_string(),
+                refinement,
+                copies,
+                chance,
+                share_chance: chance_of_any(relic, &wanted, Refinement::Radiant, SQUAD_SIZE),
+            });
+        }
+    }
+    best
+}
+
 /// One possible refinement of a single copy. All odds are for one roll.
 #[derive(Clone, Copy, Debug)]
 pub struct Upgrade {

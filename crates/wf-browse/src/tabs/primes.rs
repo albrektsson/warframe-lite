@@ -11,6 +11,7 @@ const RELICS_SHOWN: usize = 3;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Show {
     NotMastered,
+    OneLeft,
     Pinned,
     Mastered,
     All,
@@ -64,6 +65,7 @@ struct MissingPart {
     part: PrimePart,
     /// How many more a build needs.
     short: u32,
+    count_known: bool,
     /// Lowest price for one, by the last one known if there's no fresh one.
     price: Lazy<u32>,
     /// Owned relics that drop it, with their copies (0 if only Seen) and
@@ -76,10 +78,18 @@ struct MissingPart {
 impl PrimeRow {
     /// What buying every missing part costs: `Ready(None)` if one isn't for sale.
     fn cost(&self) -> Lazy<u32> {
+        self.parts_cost(None)
+    }
+
+    fn parts_cost(&self, drop: Option<&PrimePart>) -> Lazy<u32> {
         let mut total = 0;
         for missing in &self.missing {
+            let short = missing.short - u32::from(drop == Some(&missing.part));
+            if short == 0 {
+                continue;
+            }
             match missing.price {
-                Lazy::Ready(Some(plat)) => total += plat * missing.short,
+                Lazy::Ready(Some(plat)) => total += plat * short,
                 other => return other,
             }
         }
@@ -88,7 +98,11 @@ impl PrimeRow {
 
     /// The cheapest way to buy what's missing. `Ready(None)` if there's none.
     fn cheapest(&self) -> Lazy<u32> {
-        match (self.cost(), self.set) {
+        self.cheapest_for(self.cost())
+    }
+
+    fn cheapest_for(&self, parts: Lazy<u32>) -> Lazy<u32> {
+        match (parts, self.set) {
             (Lazy::Ready(Some(rest)), Lazy::Ready(Some(set))) => Lazy::Ready(Some(rest.min(set))),
             (Lazy::Ready(None), set) => set,
             (rest, _) => rest,
@@ -106,6 +120,18 @@ impl PrimeRow {
             (rest, Lazy::Ready(None)) => format!("buy the rest: {}", lazy_price_str(rest)),
             (rest, set) => format!("buy the rest: {} (set {})", lazy_price_str(rest), lazy_price_str(set)),
         }
+    }
+
+    fn savings(&self, part: &PrimePart) -> Option<u32> {
+        if self.missing.iter().any(|m| !m.count_known) {
+            return None;
+        }
+        let Lazy::Ready(Some(before)) = self.cheapest() else { return None };
+        let Lazy::Ready(Some(after)) = self.cheapest_for(self.parts_cost(Some(part))) else { return None };
+        if self.set == Lazy::Loading || self.missing.iter().any(|m| m.price == Lazy::Loading) {
+            return None;
+        }
+        Some(before.saturating_sub(after))
     }
 
     fn summary(&self) -> String {
@@ -134,6 +160,8 @@ impl PrimesView {
         category_ui(ui, &mut self.category);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.show, Show::NotMastered, "Not mastered");
+            ui.selectable_value(&mut self.show, Show::OneLeft, "One part left")
+                .on_hover_text("Only Primes with exactly one confirmed missing copy");
             ui.selectable_value(&mut self.show, Show::Pinned, "Pinned");
             ui.selectable_value(&mut self.show, Show::Mastered, "Mastered");
             ui.selectable_value(&mut self.show, Show::All, "All");
@@ -168,6 +196,9 @@ impl PrimesView {
             .into_iter()
             .filter(|e| match self.show {
                 Show::NotMastered => e.mastered != Some(true),
+                Show::OneLeft => plans.get(e.prime.as_str()).is_some_and(|plan| {
+                    matches!(plan.gaps.as_slice(), [gap] if gap.owned.is_some_and(|n| gap.build_quantity.saturating_sub(n) == 1))
+                }),
                 Show::Pinned => pinned.contains(&e.prime),
                 Show::Mastered => e.mastered == Some(true),
                 Show::All => true,
@@ -247,7 +278,7 @@ fn missing_part(l: &Loaded, gap: &wf_relic::BomGap, prices: &LazyPrices) -> Miss
     }
     owned_relics.sort_by_key(|(_, copies, rare)| (*rare, Reverse(*copies)));
     let short = gap.build_quantity.saturating_sub(gap.owned.unwrap_or(0)).max(1);
-    MissingPart { part: gap.part.clone(), short, price, owned_relics, other_relics }
+    MissingPart { part: gap.part.clone(), short, count_known: gap.owned.is_some(), price, owned_relics, other_relics }
 }
 
 /// Where to get a missing part.
@@ -268,6 +299,71 @@ fn source(missing: &MissingPart) -> String {
     } else {
         "No relic drops it".to_string()
     }
+}
+
+fn completion_ui(
+    ui: &mut egui::Ui,
+    row: &PrimeRow,
+    market: &HashMap<PrimePart, PartMarketInfo>,
+    loaded: &Mutex<Option<Loaded>>,
+) -> Option<String> {
+    let runs: Vec<_> = {
+        let guard = lock_loaded(loaded);
+        let l = guard.as_ref()?;
+        row.missing.iter().map(|missing| {
+            let sources = missing.owned_relics.iter().map(|(code, _, _)| code.as_str());
+            wf_relic::run_pick::best_part_run(&missing.part, &l.index, &l.live.owned_relics, sources)
+        }).collect()
+    };
+    if row.missing.iter().any(|m| !m.count_known) {
+        ui.weak("Unscanned parts count as zero in the estimate. Check your inventory before buying.");
+    }
+    let mut selected = None;
+    egui::Grid::new(("prime_parts", &row.prime)).num_columns(3).striped(true).show(ui, |ui| {
+        for title in ["Part", "Best owned roll", "Buy missing copies"] {
+            ui.strong(title);
+        }
+        ui.end_row();
+        for (missing, run) in row.missing.iter().zip(runs) {
+            ui.vertical(|ui| {
+                let count = if missing.short > 1 { format!(" ×{}", missing.short) } else { String::new() };
+                ui.label(format!("{}{count}", missing.part.part));
+                if market.get(&missing.part).is_some_and(|info| info.vaulted) {
+                    ui.weak("Vaulted");
+                }
+            });
+            ui.vertical(|ui| {
+                if let Some(run) = run {
+                    let copies = run.copies.map_or_else(|| "seen".into(), |n| format!("×{n}"));
+                    let name = format!("{} {:?} {copies}", run.relic, run.refinement);
+                    if ui.link(name).on_hover_text(source(missing)).clicked() {
+                        selected = Some(run.relic);
+                    }
+                    ui.label(format!("{:.1}% solo · {:.1}% Radiant share", run.chance * 100.0, run.share_chance * 100.0));
+                } else {
+                    ui.label(source(missing));
+                }
+            });
+            ui.vertical(|ui| {
+                match missing.price {
+                    Lazy::Ready(Some(p)) if missing.short > 1 => {
+                        ui.label(format!("{}p at {p}p each", missing.short * p));
+                    }
+                    price => { ui.label(lazy_price_str(price)); }
+                }
+                if !missing.owned_relics.is_empty() {
+                    if let Some(saved) = row.savings(&missing.part) {
+                        ui.weak(format!("One drop saves {saved}p")).on_hover_text(
+                            "Compares the cheaper of the set and missing parts before and after one drop. Excludes relic and trace costs.",
+                        );
+                    }
+                }
+            });
+            ui.end_row();
+        }
+    });
+    ui.weak("Odds are for one copy of the part. A Radiant share uses four identical Radiant relics.");
+    selected
 }
 
 /// Pin or unpin a Prime. A pin is kept as the wishlist's parts of that Prime:
@@ -303,10 +399,10 @@ impl BrowseApp {
         ui.label(format!("{mastered} mastered"));
         ui.add_space(4.0);
         if rows.is_empty() {
-            ui.label(if self.primes.show == Show::Pinned {
-                "No pinned Primes match. Pin one, and the Now tab works towards it first."
-            } else {
-                "No Primes match these filters."
+            ui.label(match self.primes.show {
+                Show::Pinned => "No pinned Primes match. Pin one, and the Now tab works towards it first.",
+                Show::OneLeft => "No matching Prime has exactly one confirmed missing copy. Unscanned counts are excluded.",
+                _ => "No Primes match these filters.",
             });
             return;
         }
@@ -330,7 +426,11 @@ impl BrowseApp {
                             }
                         }
                         if !row.missing.is_empty() {
-                            ui.label(row.offer());
+                            if row.missing.iter().any(|m| !m.count_known) {
+                                ui.label(format!("Estimate · {}", row.offer()));
+                            } else {
+                                ui.label(row.offer());
+                            }
                         }
                     });
                 };
@@ -339,18 +439,10 @@ impl BrowseApp {
                         spare_parts_ui(ui, &row.prime, &owned_parts);
                         return;
                     }
-                    egui::Grid::new(("prime_parts", &row.prime)).num_columns(3).striped(true).show(ui, |ui| {
-                        for missing in &row.missing {
-                            let count = if missing.short > 1 { format!(" ×{}", missing.short) } else { String::new() };
-                            ui.label(format!("{}{count}", missing.part.part));
-                            ui.label(source(missing));
-                            let vaulted = market.get(&missing.part).is_some_and(|info| info.vaulted);
-                            let each = if missing.short > 1 { " each" } else { "" };
-                            let price = lazy_price_str(missing.price);
-                            ui.label(format!("{price}{each}{}", if vaulted { ", vaulted" } else { "" }));
-                            ui.end_row();
-                        }
-                    });
+                    if let Some(relic) = completion_ui(ui, row, &market, &self.loaded) {
+                        self.relics.look_up(&relic);
+                        self.tab = Tab::Relics;
+                    }
                 });
                 if (every_price || visible) && !row.missing.is_empty() {
                     wanted.0.extend(parts);
