@@ -435,6 +435,7 @@ mod tests {
             fastrand::u64(..)
         ));
         let spawn = |action: &str| {
+            let _guard = crate::PROCESS_LOCK_TEST.lock().unwrap_or_else(|e| e.into_inner());
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -465,6 +466,7 @@ mod tests {
     }
     #[test]
     fn locks_bound_concurrency_and_release_on_drop() {
+        let _guard = crate::PROCESS_LOCK_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "wf-budget-{}-{}",
             std::process::id(),

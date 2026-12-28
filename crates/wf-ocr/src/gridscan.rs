@@ -298,13 +298,31 @@ const DIM_TEXT: u8 = 70;
 /// `x`, is lower.
 const DIGIT_HEIGHT: std::ops::RangeInclusive<f32> = 0.37..=0.52;
 
-/// How many digits can be made out in a badge, going by shape alone.
-fn digits_in(crop: &RgbaImage, threshold: u8) -> usize {
-    let ink = crate::preprocess(crop, crate::Preprocess { scale: 1, threshold, light_text: true });
-    crate::glyph_sizes(&ink)
-        .into_iter()
-        .filter(|(w, h)| DIGIT_HEIGHT.contains(&(*h as f32 / crop.height() as f32)) && w < h)
-        .count()
+fn digit_bounds(ink: &image::GrayImage) -> Vec<Rect> {
+    let mut digits = crate::glyph_bounds(ink);
+    digits.retain(|r| DIGIT_HEIGHT.contains(&(r.h as f32 / ink.height() as f32)) && r.w < r.h);
+    digits.sort_unstable_by_key(|r| r.x);
+    digits
+}
+
+/// In the relic font, 6 and 8 have a stroke on the lower left where 5 has a gap.
+/// Thin strokes can break at the threshold, so check a band rather than a closed loop.
+fn lower_left_stroke(ink: &image::GrayImage, r: Rect) -> bool {
+    let rows = r.h * 3 / 5..r.h * 3 / 4;
+    let height = rows.len();
+    let filled = rows.filter(|y| {
+        (0..r.w.div_ceil(3)).any(|x| ink.get_pixel(r.x + x, r.y + y)[0] == 0)
+    }).count();
+    filled * 2 > height
+}
+
+fn matches_digits(ink: &image::GrayImage, text: &str) -> bool {
+    let digits = digit_bounds(ink);
+    text.len() == digits.len() && text.bytes().zip(digits).all(|(digit, r)| match digit {
+        b'6' | b'8' => lower_left_stroke(ink, r),
+        b'5' => !lower_left_stroke(ink, r),
+        _ => true,
+    })
 }
 
 /// Read one card's count badge: a blank crop means the player owns exactly
@@ -314,7 +332,7 @@ fn digits_in(crop: &RgbaImage, threshold: u8) -> usize {
 ///
 /// The text reader can drop a digit, and does so again on every frame of the
 /// same view, so agreement between frames doesn't catch it. With a
-/// `badge_marker`, a number must have as many digits as the badge shows.
+/// `badge_marker`, check the digit count and reject inconsistent shapes.
 pub fn read_badge<T>(
     image: &RgbaImage,
     badge: &Rect,
@@ -323,7 +341,8 @@ pub fn read_badge<T>(
 ) -> ObsKind {
     let crop = crop_rect(image, badge);
     if crate::is_blank(&crop, cfg.pre) {
-        let dimmed = cfg.badge_marker.is_some() && digits_in(&crop, DIM_TEXT) > 0;
+        let dim = crate::Preprocess { scale: 1, threshold: DIM_TEXT, light_text: true };
+        let dimmed = cfg.badge_marker.is_some() && !digit_bounds(&crate::preprocess(&crop, dim)).is_empty();
         return if dimmed { ObsKind::Abstain } else { ObsKind::Count(1) };
     }
     let text = match cfg.badge_marker {
@@ -333,8 +352,9 @@ pub fn read_badge<T>(
             let pre = crate::Preprocess { scale: 1, ..cfg.pre };
             ocr.recognize_only(&crop, pre, crate::PageMode::Line, &format!("{marker}0123456789"))
                 .ok()
-                .filter(|text| text.starts_with(marker))
-                .filter(|text| text.len() - marker.len_utf8() == digits_in(&crop, pre.threshold))
+                .filter(|text| text.strip_prefix(marker).is_some_and(|digits| {
+                    matches_digits(&crate::preprocess(&crop, pre), digits)
+                }))
         }
         None => ocr.recognize(&crop, cfg.pre, crate::PageMode::Line).ok(),
     };
@@ -530,6 +550,33 @@ mod tests {
 
         (66..74).for_each(|y| paint_text_line(&mut crop, 30, y, 40));
         assert!(single_line(&crop, &cfg).is_none());
+    }
+
+    #[test]
+    fn reject_fives_misread_as_sixes_or_eights_even_when_the_digit_count_matches() {
+        let mut ink = image::GrayImage::from_pixel(24, 22, image::Luma([255]));
+        for (y, row) in [
+            "#####   .###.   .###.",
+            "#....   #....   #...#",
+            "#....   #....   #...#",
+            "#....   #....   #...#",
+            "####.   ####.   .###.",
+            "....#   #...#   #...#",
+            "....#   #...#   #...#",
+            "....#   #...#   #...#",
+            "#...#   #...#   #...#",
+            ".###.   .###.   .###.",
+        ].iter().enumerate() {
+            for (x, c) in row.bytes().enumerate() {
+                if c == b'#' {
+                    ink.put_pixel(x as u32, 6 + y as u32, image::Luma([0]));
+                }
+            }
+        }
+        assert!(matches_digits(&ink, "568"));
+        for wrong in ["668", "868", "558", "565", "68"] {
+            assert!(!matches_digits(&ink, wrong), "{wrong}");
+        }
     }
 
     #[test]

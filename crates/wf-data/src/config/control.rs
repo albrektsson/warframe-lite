@@ -340,6 +340,7 @@ mod tests {
 
     #[test]
     fn concurrent_launches_share_one_window_and_leave_the_tray_and_overlay_independent() {
+        let _guard = crate::PROCESS_LOCK_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("wf-launch-{}-{}", std::process::id(), fastrand::u64(..)));
         std::fs::create_dir_all(&dir).unwrap();
         let tray = try_claim(&dir.join(TRAY_LOCK)).unwrap().unwrap();
@@ -369,6 +370,7 @@ mod tests {
 
     #[test]
     fn a_second_overlay_is_refused_until_the_first_is_gone() {
+        let _guard = crate::PROCESS_LOCK_TEST.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::Read;
 
         let dir = std::env::temp_dir().join(format!("wf-claim-test-{}", std::process::id()));

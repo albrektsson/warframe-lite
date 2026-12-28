@@ -66,6 +66,11 @@ fn client_builder() -> reqwest::ClientBuilder {
 /// this replaces the default cleanly rather than sending both.
 pub const DE_USER_AGENT: &str = "Mozilla/5.0";
 
+// A child can inherit open file locks until exec. Keep process creation
+// separate from tests that assert immediate lock release on drop.
+#[cfg(test)]
+static PROCESS_LOCK_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
