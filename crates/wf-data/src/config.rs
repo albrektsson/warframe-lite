@@ -26,6 +26,9 @@ pub struct RivenSettings {
     pub keep_plat: u32,
     pub sell_plat: u32,
     pub show_dissolve: bool,
+    pub protected: std::collections::BTreeSet<String>,
+    pub kuva_budget: u32,
+    pub lock_trait: bool,
     pub tiers: std::collections::BTreeMap<String, String>,
     pub builds: std::collections::HashMap<String, String>,
     pub setups: std::collections::HashMap<String, String>,
@@ -37,6 +40,9 @@ impl Default for RivenSettings {
             keep_plat: 15,
             sell_plat: 100,
             show_dissolve: false,
+            protected: Default::default(),
+            kuva_budget: 0,
+            lock_trait: false,
             tiers: Default::default(),
             builds: Default::default(),
             setups: Default::default(),
@@ -336,8 +342,12 @@ mod tests {
         assert!(!cfg.riven_advisor.show_dissolve);
         cfg.riven_advisor.setups.insert("Strun".into(), "Strun Prime · Incarnon Form".into());
         cfg.riven_advisor.builds.insert("Strun".into(), "Hybrid".into());
+        cfg.riven_advisor.protected.insert("/Lotus/Example".into());
+        cfg.riven_advisor.kuva_budget = 5000;
         cfg.riven_advisor.tiers.insert("strun prime".into(), "S".into());
         let saved: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.riven_advisor.kuva_budget, 5000);
+        assert_eq!(saved.riven_advisor.protected, cfg.riven_advisor.protected);
         assert_eq!(saved.riven_advisor.tiers, cfg.riven_advisor.tiers);
         assert_eq!(saved.riven_advisor.builds, cfg.riven_advisor.builds);
         assert_eq!(saved.riven_advisor.setups, cfg.riven_advisor.setups);

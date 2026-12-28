@@ -66,6 +66,7 @@ pub(crate) struct Live {
     pub(crate) owned_parts: OwnedParts,
     /// The owned rivens by weapon. Their listing statistics are read from
     /// [`LazyVerdicts`] when drawn (ADR-0020).
+    pub(crate) advisor: Arc<wf_relic::riven_advisor::Inventory>,
     pub(crate) riven_groups: Vec<RivenGroup>,
 }
 
@@ -195,6 +196,7 @@ impl Live {
             fissures,
             owned_relics: wf_relic::OwnedRelics::new(),
             owned_parts: owned_parts.clone(),
+            advisor: Arc::new(wf_relic::riven_advisor::Inventory::local()),
             riven_groups: group_owned_rivens(owned_rivens),
         };
         live.set_owned_relics(owned);

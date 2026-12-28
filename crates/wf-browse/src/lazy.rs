@@ -61,6 +61,12 @@ impl<V: Clone + Send + 'static> LazyMap<V> {
         self.entries().get(key).map_or(Lazy::Loading, |entry| entry.shown.clone())
     }
 
+    pub fn seed(&self, key: String, value: V, remaining: Duration) {
+        self.entries().entry(key).or_insert_with(|| Entry {
+            shown: Lazy::Ready(Some(value)), next_fetch: Some(Instant::now() + remaining), failures: 0,
+        });
+    }
+
     pub fn is_fresh(&self, key: &str) -> bool {
         self.entries().get(key).is_some_and(|entry| {
             entry.failures == 0 && entry.next_fetch.is_some_and(|due| due > Instant::now())
@@ -300,4 +306,17 @@ mod tests {
         );
         assert_eq!(calls.into_inner(), 4);
     }
+
+    #[test]
+    fn disk_snapshot_respects_expiry_and_in_flight_claims() {
+        let map = LazyMap::<u32>::default();
+        map.seed("key".into(), 1, Duration::ZERO);
+        assert_eq!(map.get("key"), Lazy::Ready(Some(1)));
+        assert!(!map.is_fresh("key"));
+        assert_eq!(map.claim(needed(), Instant::now()), needed());
+        map.seed("key".into(), 2, Duration::from_secs(60));
+        assert!(map.is_loading());
+        assert_eq!(map.get("key"), Lazy::Ready(Some(1)));
+    }
+
 }

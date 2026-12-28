@@ -49,6 +49,13 @@ pub struct RivenBulkStats {
 }
 
 impl RivenBulkStats {
+    pub fn local() -> Option<(Self, bool)> {
+        wf_data::cache::load_blob(CACHE_FILE).map(|entry| {
+            let current = entry.age() < crate::CATALOGUE_TTL;
+            (Self::new(entry.value), current)
+        })
+    }
+
     fn new(data: BulkStatsData) -> Self {
         Self {
             entries: data.entries.into_iter().map(|(cat, name, rerolled, stat)| ((cat, name, rerolled), stat)).collect(),

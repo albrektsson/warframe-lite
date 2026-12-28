@@ -174,7 +174,8 @@ pub(crate) struct RivensView {
     category: Option<wf_relic::RivenModCategory>,
     action: Option<Action>,
     sort: RivenSort,
-    catalogue: std::sync::OnceLock<wf_relic::RivenCatalogue>,
+    protected_only: bool,
+    seeded: bool,
 }
 impl Default for RivensView {
     fn default() -> Self {
@@ -185,7 +186,8 @@ impl Default for RivensView {
             category: None,
             action: None,
             sort: RivenSort::Roll,
-            catalogue: Default::default(),
+            protected_only: false,
+            seeded: false,
         }
     }
 }
@@ -226,20 +228,56 @@ impl Row<'_> {
     fn details(&self, ui: &mut egui::Ui, icons: &PolarityIcons, settings: &mut RivenSettings) -> bool {
         let r = &self.group.rivens[self.index];
         let a = &self.advice;
-        ui.strong(a.why);
         let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(a.why);
+            let mut protect = a.protected;
+            if ui
+                .checkbox(&mut protect, "Protect family")
+                .on_hover_text("Keep every copy of this weapon, including after rescans.")
+                .changed()
+            {
+                if protect {
+                    settings.protected.insert(r.weapon_unique_name.clone());
+                } else {
+                    settings.protected.remove(&r.weapon_unique_name);
+                }
+                changed = true;
+            }
+        });
+        if let Some((build, score)) = a.alternate {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    MASTERED_COLOR,
+                    format!("{} scores {score}/100 on this setup", build.label()),
+                );
+                if ui.button("Use this build").clicked() {
+                    settings.builds.insert(r.weapon_name.clone(), build.label().into());
+                    changed = true;
+                }
+            });
+        }
+        if let Some((setup, score)) = a.other_setup {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{} scores {score}/100 on this build", setup.title()));
+                if ui.button("Use this setup").clicked() {
+                    settings.setups.insert(r.weapon_name.clone(), setup.title());
+                    changed = true;
+                }
+            });
+        }
         if let Some(profile) = a.profile {
             let mut selected = settings.setups.get(&r.weapon_name).cloned();
             let old = selected.clone();
             egui::ComboBox::from_id_salt(("setup", &r.weapon_unique_name, self.index))
                 .width(300.)
-                .selected_text(if selected.is_none() {
+                .selected_text(if !a.pinned {
                     format!("Auto · {}", profile.title())
                 } else {
                     profile.title()
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut selected, None, "Auto · highest potential");
+                    ui.selectable_value(&mut selected, None, "Auto · prefer scanned weapons");
                     for p in advisor::profiles(&r.weapon_name) {
                         ui.selectable_value(&mut selected, Some(p.title()), p.title());
                     }
@@ -251,6 +289,16 @@ impl Row<'_> {
                 } else {
                     settings.setups.remove(&r.weapon_name);
                 }
+            }
+            let source = if a.owned {
+                "Weapon in last scan"
+            } else {
+                "Weapon ownership unconfirmed"
+            };
+            if profile.mode.starts_with("Incarnon") {
+                ui.weak(format!("{source} · assumes Incarnon is unlocked"));
+            } else {
+                ui.weak(source);
             }
             if let Some(h) = &profile.handling {
                 let mut traits = vec![if h.projectile { "Projectile" } else { "Non-projectile" }];
@@ -307,6 +355,10 @@ impl Row<'_> {
                 b.targets(r),
                 b.negative(r)
             ));
+            ui.label(format!(
+                "Next cycle {} Kuva · {} with one locked trait",
+                a.cost, a.lock_cost
+            ));
             if let Some(v) = a.priority {
                 ui.strong(format!(
                     "Kuva priority {v}/100 · {}",
@@ -340,7 +392,7 @@ impl Row<'_> {
             }
             ui.label(format!("Rank {}/8 · {} rerolls", r.rank, r.rerolls));
         });
-        for stat in &r.stats {
+        for (i, stat) in r.stats.iter().enumerate() {
             let mut text = advisor::display(stat, 1.);
             if (0..8).contains(&r.rank) {
                 text.push_str(&format!(
@@ -348,10 +400,26 @@ impl Row<'_> {
                     advisor::display(stat, 9. / (r.rank + 1) as f64)
                 ));
             }
+            if let Some(m) = a.modifiers.get(i) {
+                let precision = if stat.deviation.is_none() { "≈" } else { "" };
+                let grade = m.grade(stat);
+                let magnitude = if let Some(q) = m.deviation {
+                    format!("{precision}{grade} ({q:+.1}% vs nominal)")
+                } else {
+                    "uncertain".to_owned()
+                };
+                text.push_str(&format!(" · strength {magnitude} · {:+.1} points", m.points));
+            }
             ui.colored_label(stat_color(stat), text);
         }
         if let Some(score) = a.roll {
-            ui.label(format!("Roll {score}/100 · {}", a.factors.join(" · ")));
+            let synergy = if a.synergy {
+                " · paired critical bonuses +6"
+            } else {
+                ""
+            };
+            ui.label(format!("Roll {score}/100{synergy} · Keep starts at 65"));
+            ui.weak("Strength grades measure magnitude. Smaller penalties grade higher. Points measure build fit.");
         }
         ui.separator();
         if let Some(v) = a.sold {
@@ -418,7 +486,7 @@ impl Row<'_> {
         if a.conflict {
             ui.colored_label(
                 egui::Color32::GOLD,
-                "Wide spread or conflicting prices. The low end is unreliable.",
+                "Wide spread or conflicting prices. Verify current offers.",
             );
         }
         ui.weak("Market figures describe other Rivens. Check this roll individually.");
@@ -429,7 +497,7 @@ fn comparison(
     ui: &mut egui::Ui,
     row: &Row<'_>,
     settings: &RivenSettings,
-    cat: &wf_relic::RivenCatalogue,
+    inventory: &advisor::Inventory,
     bulk: Option<&wf_relic::RivenBulkStats>,
 ) {
     let copies = &row.group.rivens;
@@ -439,7 +507,17 @@ fn comparison(
     ui.collapsing(format!("Compare all {} copies", copies.len()), |ui| {
         let scores: Vec<_> = copies
             .iter()
-            .map(|r| advisor::advise(r, cat, settings, bulk, row.listing()))
+            .map(|r| {
+                inventory.assess(
+                    r,
+                    settings,
+                    advisor::Market {
+                        bulk,
+                        listings: row.listing(),
+                        ..Default::default()
+                    },
+                )
+            })
             .collect();
         let top = scores.iter().filter_map(|a| a.roll).max();
         let mut tags = std::collections::BTreeSet::new();
@@ -527,6 +605,96 @@ fn history_ui(ui: &mut egui::Ui, l: &RivenListings) {
     });
 }
 
+fn plan(rows: &[Row<'_>], budget: u32, locked: bool) -> Vec<(usize, u32)> {
+    let mut candidates: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            let a = &row.advice;
+            Some((i, a.priority?, if locked { a.lock_cost } else { a.cost }))
+        })
+        .collect();
+    candidates.sort_by_key(|&(_, v, cost)| (std::cmp::Reverse(v), cost));
+    let mut remaining = budget;
+    candidates
+        .into_iter()
+        .filter_map(|(i, _, cost)| {
+            remaining = remaining.checked_sub(cost)?;
+            Some((i, cost))
+        })
+        .collect()
+}
+fn dashboard(ui: &mut egui::Ui, rows: &[Row<'_>], prefs: &mut RivenSettings) -> bool {
+    let mut changed = false;
+    let mut count = 0;
+    let mut sum = 0u64;
+    for row in rows {
+        if let Some(e) = row.advice.estimate.filter(|e| row.current && e.reliable()) {
+            count += 1;
+            sum += u64::from(e.median);
+        }
+    }
+    let total = rows.len();
+    let n = |action| rows.iter().filter(|r| r.advice.action == action).count();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(format!("{total} shown"));
+        ui.label(format!(
+            "{} keep · {} reroll · {} sell · {} check offers · {} review",
+            n(Action::Keep) + n(Action::Excellent),
+            n(Action::Reroll),
+            n(Action::Sell),
+            n(Action::CheckOffers),
+            n(Action::Review)
+        ));
+        if prefs.show_dissolve {
+            ui.label(format!("{} disposal candidates", n(Action::Dissolve)));
+        }
+        ui.separator();
+        if count == 0 {
+            ui.weak("No reliable roll estimates yet");
+        } else {
+            ui.label(format!("Comparable asks ≈ {sum}p · {count}/{total} priced"))
+                .on_hover_text(
+                    "Only fresh exact matches with moderate or higher confidence. Other copies are excluded.",
+                );
+        }
+    });
+    ui.collapsing("Kuva planner", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Budget");
+            changed |= ui
+                .add(egui::DragValue::new(&mut prefs.kuva_budget).speed(100).suffix(" Kuva"))
+                .changed();
+            changed |= ui.checkbox(&mut prefs.lock_trait, "Lock one trait (2× cost)").changed();
+        });
+        let selected = plan(rows, prefs.kuva_budget, prefs.lock_trait);
+        let cost: u32 = selected.iter().map(|(_, v)| v).sum();
+        ui.label(format!(
+            "{} cycles · {cost} Kuva · {} left",
+            selected.len(),
+            prefs.kuva_budget - cost
+        ));
+        ui.weak(
+            "One cycle per visible candidate in priority order. Check unrolled offers and reassess after every cycle.",
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("kuva_plan")
+            .max_height(128.)
+            .show(ui, |ui| {
+                for (index, cost) in selected {
+                    let row = &rows[index];
+                    ui.label(format!(
+                        "{} #{} · {cost} Kuva · priority {}/100",
+                        row.group.weapon_name,
+                        row.index + 1,
+                        row.advice.priority.unwrap_or_default()
+                    ));
+                }
+            });
+    });
+    changed
+}
+
 impl RivensView {
     fn controls(&mut self, ui: &mut egui::Ui, prefs: &mut RivenSettings) -> bool {
         search_ui(ui, &mut self.search, "Filter by weapon or stat");
@@ -537,12 +705,16 @@ impl RivensView {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.action, None, "All");
+            if ui.selectable_value(&mut self.action, None, "All").clicked() {
+                self.protected_only = false;
+            }
+            ui.toggle_value(&mut self.protected_only, "Protected");
             for a in [
                 Action::Excellent,
                 Action::Keep,
                 Action::Reroll,
                 Action::Sell,
+                Action::CheckOffers,
                 Action::Review,
                 Action::Dissolve,
             ] {
@@ -567,7 +739,7 @@ impl RivensView {
         });
         let mut changed = false;
         ui.collapsing("Advisor settings", |ui| {
-            ui.label("Potential estimates crit and status scaling. Auto includes Incarnon forms.");
+            ui.label("Auto prefers scanned weapons. Pin Incarnon or another setup in the expanded row.");
             ui.label("Expand a copy to choose a setup for its family.");
             ui.label("Price prefers comparable asks, then matching sales, then the listing median.");
             ui.label("Kuva priority combines room for improvement with potential and optional community tiers.");
@@ -630,6 +802,7 @@ impl RivensView {
     fn rows<'a>(
         &self,
         groups: &'a [RivenGroup],
+        inventory: &advisor::Inventory,
         settings: &RivenSettings,
         bulk: Option<&wf_relic::RivenBulkStats>,
         lookup: impl Fn(&RivenGroup) -> (Lazy<Arc<RivenListings>>, bool, bool),
@@ -638,6 +811,9 @@ impl RivensView {
         let mut rows = Vec::new();
         for group in groups {
             if self.category.is_some_and(|c| c != group.mod_category) {
+                continue;
+            }
+            if self.protected_only && !settings.protected.contains(&group.weapon_unique_name) {
                 continue;
             }
             let (listed, current, fresh) = lookup(group);
@@ -653,20 +829,19 @@ impl RivensView {
                         continue;
                     }
                 }
-                let mut advice = advisor::advise(
+                let advice = inventory.assess(
                     r,
-                    self.catalogue.get_or_init(wf_relic::RivenCatalogue::local),
                     settings,
-                    bulk,
-                    match &listed {
-                        Lazy::Ready(Some(v)) => Some(v),
-                        _ => None,
+                    advisor::Market {
+                        bulk,
+                        bulk_current: fresh,
+                        listings_current: current,
+                        listings: match &listed {
+                            Lazy::Ready(Some(v)) => Some(v),
+                            _ => None,
+                        },
                     },
                 );
-                if advice.action == Action::Dissolve && !(current && fresh) {
-                    advice.action = Action::Review;
-                    advice.why = "Wait for current market data before deciding.";
-                }
                 if self.action.is_none_or(|a| a == advice.action) {
                     rows.push(Row {
                         group,
@@ -758,9 +933,13 @@ impl BrowseApp {
     }
 
     pub(crate) fn rivens_tab(&mut self, ui: &mut egui::Ui) {
-        let Some((groups, slugs)) =
-            self.loaded_or_placeholder(ui, |l| (l.live.riven_groups.clone(), l.riven_slug_by_weapon.clone()))
-        else {
+        let Some((groups, slugs, inventory)) = self.loaded_or_placeholder(ui, |l| {
+            (
+                l.live.riven_groups.clone(),
+                l.riven_slug_by_weapon.clone(),
+                l.live.advisor.clone(),
+            )
+        }) else {
             return;
         };
         if self.rivens.controls(ui, &mut self.config.riven_advisor) {
@@ -772,6 +951,23 @@ impl BrowseApp {
             return;
         }
 
+        if !self.rivens.seeded {
+            self.rivens.seeded = true;
+            let prices = self.riven_verdicts.clone();
+            let platform = self.market_platform.clone();
+            let slugs = slugs.clone();
+            let ctx = ui.ctx().clone();
+            self.rt_handle.spawn_blocking(move || {
+                let cache = wf_relic::riven_price_cache(&platform);
+                for (key, slug) in slugs.iter() {
+                    if let Some(entry) = cache.get(slug) {
+                        let remaining = wf_relic::SIX_HOURS.saturating_sub(entry.age());
+                        prices.seed(key.clone(), Arc::new(entry.value), remaining);
+                    }
+                }
+                ctx.request_repaint();
+            });
+        }
         if self.market_platform == "pc" {
             self.ensure_riven_bulk_stats(ui.ctx());
         }
@@ -779,21 +975,28 @@ impl BrowseApp {
             RivenBulkStatsState::Ready(stats, fresh) => (Some(stats.clone()), *fresh),
             RivenBulkStatsState::NotStarted | RivenBulkStatsState::Loading => (None, false),
         };
-        let rows = self
-            .rivens
-            .rows(&groups, &self.config.riven_advisor, sold.as_deref(), |group| {
+        let rows = self.rivens.rows(
+            &groups,
+            &inventory,
+            &self.config.riven_advisor,
+            sold.as_deref(),
+            |group| {
                 if slugs.contains_key(&group.weapon_unique_name) {
                     let key = &group.weapon_unique_name;
                     (self.riven_verdicts.get(key), self.riven_verdicts.is_fresh(key), fresh)
                 } else {
                     (Lazy::Ready(None), false, false)
                 }
-            });
+            },
+        );
         if rows.is_empty() {
             ui.label("No rivens match these filters.");
             return;
         }
 
+        if dashboard(ui, &rows, &mut self.config.riven_advisor) {
+            self.save_config_only();
+        }
         let icons = &*self.polarity_icons.get_or_insert_with(|| PolarityIcons::load(ui.ctx()));
         let only_one = rows.len() == 1;
         let mut on_screen = std::collections::HashSet::new();
@@ -818,7 +1021,14 @@ impl BrowseApp {
                         .join(", ");
                     ui.weak(riven_mod_category_label(group.mod_category));
                     summary_and_right(ui, &format!("{setup} · {summary}"), |ui| {
-                        ui.strong(a.action.label());
+                        if a.protected {
+                            ui.strong("Protected");
+                        } else {
+                            ui.strong(a.action.label());
+                        }
+                        if let Some((b, v)) = a.alternate {
+                            ui.label(format!("{} {v}", b.label()));
+                        }
                         if let Some(t) = &a.tier {
                             ui.label(format!("Tier {t}"));
                         }
@@ -842,13 +1052,7 @@ impl BrowseApp {
                     |ui| {
                         ui.push_id((&group.weapon_unique_name, row.index), |ui| {
                             changed |= row.details(ui, icons, &mut self.config.riven_advisor);
-                            comparison(
-                                ui,
-                                &row,
-                                &self.config.riven_advisor,
-                                self.rivens.catalogue.get_or_init(wf_relic::RivenCatalogue::local),
-                                sold.as_deref(),
-                            );
+                            comparison(ui, &row, &self.config.riven_advisor, &inventory, sold.as_deref());
                         });
                     },
                 ) {
@@ -912,6 +1116,7 @@ mod tests {
             value: 20.,
             is_non_percentage: false,
             is_multiplier: false,
+            deviation: None,
             is_positive: true,
         });
         g.rivens.push(second);
@@ -922,14 +1127,17 @@ mod tests {
             sort: RivenSort::Price,
             ..Default::default()
         };
+        let inventory = advisor::Inventory::local();
         let prefs = RivenSettings::default();
-        let rows = view.rows(&groups, &prefs, Some(&bulk), |_| (Lazy::Loading, false, false));
+        let rows = view.rows(&groups, &inventory, &prefs, Some(&bulk), |_| {
+            (Lazy::Loading, false, false)
+        });
         assert_eq!(rows[0].index, 1);
         assert_eq!(rows[0].price(), Some(80));
         assert_eq!(rows[1].price(), None);
         view.search = "multishot".into();
         assert_eq!(
-            view.rows(&groups, &prefs, None, |_| (Lazy::Loading, false, false))
+            view.rows(&groups, &inventory, &prefs, None, |_| (Lazy::Loading, false, false))
                 .len(),
             1
         );
@@ -944,6 +1152,7 @@ mod tests {
                 tag: tag.into(),
                 value: 10.,
                 is_multiplier: false,
+                deviation: None,
                 is_non_percentage: false,
                 is_positive: true,
             })
@@ -951,6 +1160,7 @@ mod tests {
         group.rivens.push(group.rivens[0].clone());
         group.rivens[1].rank = 8;
         let groups = [group];
+        let inventory = advisor::Inventory::local();
         let mut prefs = RivenSettings::default();
         let view = RivensView::default();
         let listing = RivenListings {
@@ -962,7 +1172,7 @@ mod tests {
             history: vec![(86400, 50), (172800, 80)],
             ceiling_low_confidence: false,
         };
-        let rows = view.rows(&groups, &prefs, None, |_| {
+        let rows = view.rows(&groups, &inventory, &prefs, None, |_| {
             (Lazy::Ready(Some(Arc::new(listing.clone()))), true, true)
         });
         assert_eq!(rows.len(), 2);
@@ -972,9 +1182,39 @@ mod tests {
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 ui.ctx().memory_mut(|m| m.set_everything_is_visible(true));
                 rows[0].details(ui, &icons, &mut prefs);
-                comparison(ui, &rows[0], &prefs, view.catalogue.get().unwrap(), None);
+                comparison(ui, &rows[0], &prefs, &inventory, None);
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn planner_skips_expensive_cycles_without_overspending() {
+        let mut g = test_group("strun", "Strun");
+        g.rivens[0].stats = ["WeaponZoomFovMod", "WeaponAmmoMaxMod"]
+            .into_iter()
+            .map(|tag| wf_relic::DecodedStat {
+                tag: tag.into(),
+                value: 3.,
+                is_multiplier: false,
+                is_non_percentage: false,
+                is_positive: true,
+                deviation: Some(0.),
+            })
+            .collect();
+        g.rivens.push(g.rivens[0].clone());
+        g.rivens[0].rerolls = 10;
+        let groups = [g];
+        let inv = advisor::Inventory {
+            catalogue: wf_relic::RivenCatalogue::empty(),
+            weapons: Default::default(),
+        };
+        let view = RivensView::default();
+        let rows = view.rows(&groups, &inv, &RivenSettings::default(), None, |_| {
+            (Lazy::Loading, false, false)
+        });
+        assert_eq!(plan(&rows, 4400, false), vec![(1, 900), (0, 3500)]);
+        assert_eq!(plan(&rows, 4400, true), vec![(1, 1800)]);
+        assert!(plan(&rows, 899, false).is_empty());
     }
 }

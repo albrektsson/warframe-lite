@@ -139,9 +139,15 @@ fn with_catalogue<C>(
 /// missing field as an empty one; here that would turn an error body or a
 /// changed API into "the player owns nothing".
 fn require_list(raw: &str, field: &str) -> Result<()> {
+    require_lists(raw, &[field])
+}
+
+fn require_lists(raw: &str, fields: &[&str]) -> Result<()> {
     let payload: serde_json::Value = serde_json::from_str(raw).context("inventory isn't valid JSON")?;
-    let present = payload.get(field).is_some_and(serde_json::Value::is_array);
-    anyhow::ensure!(present, "DE's inventory response has no {field} list");
+    for field in fields {
+        let present = payload.get(*field).is_some_and(serde_json::Value::is_array);
+        anyhow::ensure!(present, "DE's inventory response has no {field} list");
+    }
     Ok(())
 }
 
@@ -168,11 +174,26 @@ fn save_parts(raw: &str, quantities: &PartQuantities, inventory: &OwnedInventory
     Ok(Saved { written: snapshot.len(), undecoded, kept })
 }
 
+fn save_weapon_names(raw: &str, catalogue: &RivenCatalogue, inventory: &OwnedInventory) -> Result<()> {
+    require_lists(raw, &["LongGuns", "Pistols", "Melee"])?;
+    let equipment = crate::parse_owned_equipment(raw)?;
+    let names = equipment.items.into_iter()
+        .filter(|item| item.item_count > 0)
+        .filter_map(|item| catalogue.weapon(&item.item_type).map(|w| w.name))
+        .collect();
+    inventory.replace_known_weapons(&names)
+}
+
 fn save_rivens(raw: &str, catalogue: &RivenCatalogue, inventory: &OwnedInventory) -> Result<Saved> {
     require_list(raw, "Upgrades")?;
     let (snapshot, undecoded) = rivens_snapshot(&crate::parse_rivens(raw)?, catalogue);
     let written = snapshot.len();
     let kept = inventory.replace_rivens(snapshot, catalogue)?;
+    if !catalogue.is_empty() {
+        if let Err(error) = save_weapon_names(raw, catalogue, inventory) {
+            tracing::warn!("weapon preferences unchanged: {error:#}");
+        }
+    }
     Ok(Saved { written, undecoded, kept })
 }
 
@@ -308,4 +329,21 @@ mod tests {
         let report = SectionReport { section: Section::Relics, outcome, catalogue };
         assert_eq!(report.line(), "relics not updated: name catalogue unavailable: HTTP 503");
     }
+
+    #[test]
+    fn only_scanned_catalogue_weapons_are_saved_and_partial_payloads_preserve_them() {
+        let (dir, inventory) = scratch("weapon-names");
+        let catalogue = RivenCatalogue::from_parts_for_test(vec![("shotgun".into(), wf_relic::WeaponRivenInfo {
+            name: "Strun Prime".into(),
+            disposition: 4,
+            omega_attenuation: 1.2,
+            mod_category: wf_relic::RivenModCategory::Shotgun,
+        })], vec![]);
+        let raw = r#"{"LongGuns":[{"ItemType":"shotgun"},{"ItemType":"unknown"}],"Pistols":[],"Melee":[]}"#;
+        save_weapon_names(raw, &catalogue, &inventory).unwrap();
+        assert!(save_weapon_names("{}", &catalogue, &inventory).is_err());
+        assert_eq!(inventory.known_weapons(), ["Strun Prime".to_owned()].into());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }

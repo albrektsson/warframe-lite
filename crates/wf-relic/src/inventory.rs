@@ -31,6 +31,7 @@ use crate::riven_decode::DecodedRiven;
 
 const RELICS_FILE: &str = "owned-relics.json";
 const PARTS_FILE: &str = "owned-prime-parts.json";
+const WEAPONS_FILE: &str = "riven-weapons-v1.json";
 const RIVENS_FILE: &str = "rivens.json";
 
 /// Records that a mem-scan of Prime Parts has completed at least once — kept
@@ -42,7 +43,7 @@ const PARTS_MEM_SCANNED_FILE: &str = "owned-prime-parts-mem-scanned.json";
 #[derive(Debug, PartialEq, Eq)]
 pub struct InventoryRevision {
     relics: Option<(std::time::SystemTime, u64)>,
-    parts_and_rivens: [Option<(std::time::SystemTime, u64)>; 3],
+    parts_and_rivens: [Option<(std::time::SystemTime, u64)>; 4],
 }
 
 impl InventoryRevision {
@@ -75,7 +76,7 @@ impl OwnedInventory {
 
     /// Compare inventory files without parsing their contents on every tick.
     pub fn revision(&self) -> InventoryRevision {
-        let files = [PARTS_FILE, PARTS_MEM_SCANNED_FILE, RIVENS_FILE];
+        let files = [PARTS_FILE, PARTS_MEM_SCANNED_FILE, RIVENS_FILE, WEAPONS_FILE];
         InventoryRevision {
             relics: self.store.revision(RELICS_FILE),
             parts_and_rivens: files.map(|name| self.store.revision(name)),
@@ -94,6 +95,14 @@ impl OwnedInventory {
         owned_parts::rename_old_parts(&mut counts);
         let mem_scanned = self.store.load::<bool>(PARTS_MEM_SCANNED_FILE).is_some();
         OwnedParts::new(counts, mem_scanned)
+    }
+
+    pub fn known_weapons(&self) -> std::collections::BTreeSet<String> {
+        self.store.load(WEAPONS_FILE).map(|s| s.value).unwrap_or_default()
+    }
+
+    pub fn replace_known_weapons(&self, names: &std::collections::BTreeSet<String>) -> Result<()> {
+        self.store.save(WEAPONS_FILE, names)
     }
 
     /// Every Unveiled riven from the last mem-scan.

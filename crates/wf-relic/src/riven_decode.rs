@@ -77,6 +77,9 @@ pub struct DecodedStat {
     pub is_positive: bool,
     /// Faction damage uses a multiplier. Older scans also used one for Initial Combo.
     pub is_multiplier: bool,
+    /// Unrounded modifier deviation from nominal, in percentage points.
+    #[serde(default)]
+    pub deviation: Option<f64>,
     /// Flat units and multipliers.
     pub is_non_percentage: bool,
 }
@@ -199,6 +202,7 @@ fn decode_buff(
         return DecodedStat {
             tag: stat.tag.clone(),
             value: if is_multiplier { 1.0 } else { 0.0 },
+            deviation: None,
             is_positive: true,
             is_multiplier,
             is_non_percentage: is_non_pct,
@@ -224,6 +228,7 @@ fn decode_buff(
 
     DecodedStat {
         tag: stat.tag.clone(),
+        deviation: Some((roll_mul - 1.0) * 100.0),
         value,
         is_positive: true,
         is_multiplier,
@@ -249,6 +254,7 @@ fn decode_curse(
         return DecodedStat {
             tag: stat.tag.clone(),
             value: if is_multiplier { 1.0 } else { 0.0 },
+            deviation: None,
             is_positive: false,
             is_multiplier,
             is_non_percentage: is_non_pct,
@@ -276,6 +282,7 @@ fn decode_curse(
         let value = ((1.0 - magnitude) * 100.0).round() / 100.0;
         return DecodedStat {
             tag: stat.tag.clone(),
+            deviation: Some((roll_mul - 1.0) * 100.0),
             value,
             is_positive: false,
             is_multiplier,
@@ -288,6 +295,7 @@ fn decode_curse(
     // Recoil, where "more" is worse) shows positive.
     DecodedStat {
         tag: stat.tag.clone(),
+        deviation: Some((roll_mul - 1.0) * 100.0),
         value: if base_value > 0.0 { -magnitude } else { magnitude },
         is_positive: false,
         is_multiplier,
@@ -305,6 +313,12 @@ impl DecodedStat {
 }
 
 pub(crate) fn relative_strength(r: &DecodedRiven, stat: &DecodedStat, catalogue: &RivenCatalogue, buffs: usize, curses: usize) -> Option<f64> {
+    if let Some(value) = stat.deviation {
+        return (value.abs() <= 10.0001).then_some(value.clamp(-10.0, 10.0));
+    }
+    if buffs >= NUM_BUFFS_ATTEN.len() || curses >= NUM_BUFFS_ATTEN.len() || !(0..=8).contains(&r.rank) {
+        return None;
+    }
     let base = catalogue.base_value(r.mod_category, &stat.tag)?;
     let share = if stat.is_buff() {
         NUM_BUFFS_ATTEN[buffs] * CURSE_BONUS_BASE.powi(curses as i32)
@@ -314,7 +328,9 @@ pub(crate) fn relative_strength(r: &DecodedRiven, stat: &DecodedStat, catalogue:
     let nominal = base.abs() * ATTENUATION * share * (r.rank + 1) as f64;
     let actual = if stat.is_multiplier { stat.value - 1.0 } else if stat.is_non_percentage { stat.value } else { stat.value / 100.0 };
     let diff = (actual.abs() / nominal - 1.0) * 100.0;
-    (diff.abs() <= 11.0).then(|| diff.clamp(-10.0, 10.0))
+    let rounding = if stat.is_non_percentage { 0.005 } else { 0.0005 };
+    (nominal > 0.0 && diff.abs() <= 10.0 + 100.0 * rounding / nominal)
+        .then(|| diff.clamp(-10.0, 10.0))
 }
 
 #[cfg(test)]

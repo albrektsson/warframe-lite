@@ -6,9 +6,16 @@ The Rivens tab ranks each owned copy separately. This supersedes the original
 ## Choosing a build and comparing copies
 
 Expand a Riven and pick its setup and build. The choices apply to all copies
-in the family and persist in the local configuration. Auto selects the
-highest calculated potential and a build based on the weapon and attack.
-Check that the selected form and components match the weapon you use.
+in the family and persist in the local configuration. Auto prefers the
+highest potential ordinary attack among weapon variants identified by the
+last complete equipment scan. Without a match it uses the family maximum
+and labels ownership unconfirmed. Scans save recognized equipment names
+locally. Mastery cannot establish current ownership. Confirm Incarnon
+availability and modular components yourself.
+
+**Protect family** marks every copy as Keep and excludes them from
+Kuva, sale and disposal recommendations. This survives rescans and
+rerolls. The Protected filter finds those families.
 
 The build changes how the advisor scores bonuses and penalties. A melee
 combo build favors speed and duration, while heavy attacks favor initial
@@ -45,14 +52,19 @@ imported tier exists, the advisor first averages potential with its tier
 score (100, 85, 65, 45, 25 or 0). This ranks opportunities. It does not
 predict the number of cycles or Kuva needed to improve a roll.
 
+In **Kuva planner**, enter your budget. The plan allocates one cycle per
+filtered candidate, highest priority first, skipping unaffordable cycles.
+[Cycle costs](https://clan-warframe.fr/guide-du-kuva-farmroll/) start at 900
+and reach 3,500 on the tenth cycle. [Locking a trait](https://forums.warframe.com/topic/1523967-ios-update-44-iceblade-of-narin-the-icebind-hotfix-4413/)
+doubles the cost. Reassess after each cycle.
+
 ## Reading a grade
 
 Potential estimates how much a weapon can benefit from critical and status
 bonuses. For each known attack, divide crit chance in percentage points times
 (crit multiplier minus one) by 40. Divide status chance in percentage points by
 40. Clamp each result to 0–1. The higher result contributes up to 65 points
-and the other contributes up to 35. Auto selects the highest score in the
-family and can assume an Incarnon upgrade the player has yet to unlock.
+and the other contributes up to 35. Without ownership data Auto can assume an Incarnon upgrade.
 Expand any copy to pin a variant and attack for the whole family.
 
 Potential is a local heuristic independent of builds, community tiers and
@@ -73,6 +85,12 @@ The expanded row shows the individual contributions. Missing magnitudes
 or unsupported tags lead to Review. The grade boundaries are S at 90, A at
 75, B at 60, C at 40 and D below 40.
 
+Each modifier also has a strength grade independent of its usefulness.
+The S, A, B, C and D boundaries are +8%, +4%, 0%, −4% and −8% relative
+to nominal, with F below that. Smaller penalties receive a higher grade.
+New scans retain the unrounded deviation. Older scans estimate it from
+rounded values. Unreliable estimates are marked uncertain.
+
 [DE Hotfix 44.1.3](https://forums.warframe.com/topic/1529796-iceblade-of-narin-the-icebind-hotfix-4413/)
 standardized the multiplier at 1.2. The decoder and nominal roll calculations
 use that value even with older catalogues. Rank 8 estimates scale the stored
@@ -83,13 +101,21 @@ their original values. Scans from before the rework may need refreshing.
 
 - Excellent requires a roll of at least 90 and potential of at least 75.
   Keep requires a roll of at least 65.
-- A weaker roll with potential of at least 75 or an imported S or A gets Reroll. For other known
-  setups, Sell requires the historical median to reach the sale target
-  (100 platinum by default). Check the exact roll before trading.
+- Review flags weaker rolls that reach 65 with a different build or setup.
+  Check the alternative before spending Kuva.
+- Sell requires fresh, reliable comparable asks with a lower quartile
+  meeting the sale target (100 platinum by default). Check offers flags
+  weaker unrolled copies when the historical median, reliable weapon floor
+  or comparable median reaches the target.
+- Remaining weaker rolls with potential of at least 75 or an imported S or A
+  get Reroll. For other rolls, a historical median meeting the target earns
+  Check offers.
 - Dissolve candidates are opt-in. The roll must be below 35, every known
   setup below 40, and both the historical median and the listing median
   and 90th percentile below the low threshold (15 platinum by default).
-  The check needs fresh data, at least five listings, relative popularity
+  The check requires a rerolled copy with known modifier strengths,
+  no scanned ownership of the selected setup, no known Incarnon form,
+  fresh sales data, at least five reliable matching asks, relative popularity
   at most three, and no price conflict. A tier of C or higher or a comparable
   upper range reaching the threshold blocks this suggestion. Other cases get Review.
 
@@ -99,6 +125,17 @@ matches weapon, category and reroll state. DE describes
 [relative trade popularity](https://forums.warframe.com/topic/1077490-riven-trading-toolbuilders-phase-1/page/6/)
 separately from volume. The listing median combines recent direct asks and
 top bids from warframe.market.
+
+### Offline audit
+
+The dashboard adds only current, reliable matching asks for the filtered
+copies and shows the coverage. Run the following from the repository root
+to export the whole inventory as a private spreadsheet without network
+requests. The output contains personal inventory data.
+
+```sh
+cargo run --offline --locked -p wf-relic --example riven_audit > target/riven-audit.tsv
+```
 
 ### Estimates and local history
 

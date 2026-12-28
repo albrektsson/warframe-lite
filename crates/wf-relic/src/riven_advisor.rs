@@ -262,8 +262,11 @@ pub struct Estimate {
     pub exact: bool,
 }
 impl Estimate {
+    pub fn reliable(self) -> bool {
+        self.exact && self.count >= MIN_LISTINGS && self.high <= self.low.saturating_mul(2)
+    }
     pub fn confidence(self) -> &'static str {
-        if !self.exact || self.count < 5 || self.high > self.low.saturating_mul(2) {
+        if !self.reliable() {
             "Low"
         } else if self.count >= 10 && self.high <= self.low.saturating_add(self.low / 2) {
             "Higher"
@@ -326,6 +329,7 @@ pub enum Action {
     Keep,
     Reroll,
     Sell,
+    CheckOffers,
     Review,
     Dissolve,
 }
@@ -336,12 +340,80 @@ impl Action {
             Self::Keep => "Keep",
             Self::Reroll => "Reroll",
             Self::Sell => "Sell",
+            Self::CheckOffers => "Check offers",
             Self::Review => "Review",
             Self::Dissolve => "Dissolve candidate",
         }
     }
 }
+#[derive(Default, Clone, Copy)]
+pub struct Market<'a> {
+    pub bulk: Option<&'a RivenBulkStats>,
+    pub listings: Option<&'a RivenListings>,
+    pub listings_current: bool,
+    pub bulk_current: bool,
+}
+pub struct Inventory {
+    pub catalogue: RivenCatalogue,
+    pub weapons: std::collections::BTreeSet<String>,
+}
+impl Inventory {
+    pub fn local() -> Self {
+        Self {
+            catalogue: RivenCatalogue::local(),
+            weapons: crate::OwnedInventory::open().known_weapons(),
+        }
+    }
+    pub fn assess(&self, r: &DecodedRiven, prefs: &RivenSettings, market: Market<'_>) -> Advice {
+        evaluate(r, &self.catalogue, prefs, market, Some(&self.weapons))
+    }
+}
+pub fn cycle_cost(rerolls: i64, locked: bool) -> u32 {
+    let price =
+        [900, 1000, 1200, 1400, 1700, 2000, 2350, 2750, 3150, 3500][rerolls.clamp(0, 9) as usize];
+    if locked {
+        price * 2
+    } else {
+        price
+    }
+}
+pub fn stat_grade(deviation: f64, positive: bool) -> &'static str {
+    let benefit = if positive { deviation } else { -deviation };
+    if benefit >= 8. {
+        "S"
+    } else if benefit >= 4. {
+        "A"
+    } else if benefit >= 0. {
+        "B"
+    } else if benefit >= -4. {
+        "C"
+    } else if benefit >= -8. {
+        "D"
+    } else {
+        "F"
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Modifier {
+    pub deviation: Option<f64>,
+    pub points: f64,
+}
+impl Modifier {
+    pub fn grade(self, stat: &DecodedStat) -> &'static str {
+        self.deviation
+            .map_or("?", |v| stat_grade(v, stat.is_buff()))
+    }
+}
+
 pub struct Advice {
+    pub owned: bool,
+    pub pinned: bool,
+    pub alternate: Option<(Build, u8)>,
+    pub other_setup: Option<(&'static Profile, u8)>,
+    pub modifiers: Vec<Modifier>,
+    pub protected: bool,
+    pub cost: u32,
+    pub lock_cost: u32,
     pub build: Option<Build>,
     pub tier: Option<String>,
     pub priority: Option<u8>,
@@ -352,17 +424,16 @@ pub struct Advice {
     pub why: &'static str,
     pub sold: Option<u32>,
     pub popularity: Option<u32>,
-
     pub conflict: bool,
-    pub factors: Vec<String>,
+    pub synergy: bool,
 }
 fn score(
     r: &DecodedRiven,
     p: &Profile,
     build: Build,
     cat: &RivenCatalogue,
-    factors: &mut Vec<String>,
-) -> Option<u8> {
+    mut details: Option<&mut Vec<Modifier>>,
+) -> Option<(u8, bool)> {
     let buffs = r.stats.iter().filter(|s| s.is_buff()).count();
     let curses = r.stats.len() - buffs;
     if !(2..=3).contains(&buffs) || curses > 1 || !(0..=8).contains(&r.rank) || r.rerolls < 0 {
@@ -377,7 +448,7 @@ fn score(
             return None;
         }
         seen |= 1 << i;
-        let (tag, name, _, base) = STATS[i];
+        let (tag, _, _, base) = STATS[i];
         let weight = match tag {
             "WeaponCritDamageMod" | "WeaponCritChanceMod" => {
                 if s.is_buff() {
@@ -389,7 +460,9 @@ fn score(
             _ => base as f64,
         };
         let weight = build.weight(tag, weight, r, p);
-        let quality = crate::riven_decode::relative_strength(r, s, cat, buffs, curses);
+        let coarse = s.deviation.is_none() && s.is_non_percentage && delta(s).abs() < 0.125;
+        let quality =
+            crate::riven_decode::relative_strength(r, s, cat, buffs, curses).filter(|_| !coarse);
         let bonus = quality.unwrap_or_default() * 0.5;
         let change = if s.is_buff() {
             (weight + bonus) / buffs as f64
@@ -413,18 +486,22 @@ fn score(
             }
         };
         points += change;
-        let detail = quality
-            .map(|q| format!(" ({q:+.0}% vs nominal)"))
-            .unwrap_or_default();
-        factors.push(format!("{name} {change:+.1}{detail}"));
+        if let Some(v) = details.as_mut() {
+            v.push(Modifier {
+                deviation: quality,
+                points: change,
+            });
+        }
     }
-    if !matches!(build, Build::Attrition | Build::Status) && crit_buffs == 2 && p.critical() >= 0.5
-    {
+    let synergy = !matches!(build, Build::Attrition | Build::Status)
+        && crit_buffs == 2
+        && p.critical() >= 0.5;
+    if synergy {
         points += 6.;
-        factors.push("Critical chance and damage synergy +6".into());
     }
-    Some(points.round().clamp(0., 100.) as u8)
+    Some((points.round().clamp(0., 100.) as u8, synergy))
 }
+/// For callers supplying fresh snapshots. Use Inventory::assess with cached data.
 pub fn advise(
     r: &DecodedRiven,
     cat: &RivenCatalogue,
@@ -432,30 +509,91 @@ pub fn advise(
     bulk: Option<&RivenBulkStats>,
     listed: Option<&RivenListings>,
 ) -> Advice {
+    evaluate(
+        r,
+        cat,
+        settings,
+        Market {
+            bulk,
+            listings: listed,
+            bulk_current: true,
+            listings_current: true,
+        },
+        None,
+    )
+}
+fn evaluate(
+    r: &DecodedRiven,
+    cat: &RivenCatalogue,
+    settings: &RivenSettings,
+    market: Market<'_>,
+    weapons: Option<&std::collections::BTreeSet<String>>,
+) -> Advice {
+    let Market {
+        bulk,
+        listings: listed,
+        listings_current,
+        bulk_current,
+    } = market;
     let options = profiles(&r.weapon_name);
     let best = options.iter().max_by_key(|p| p.potential());
-    let profile = settings
+    let owned_variant = |p: &Profile| weapons.is_some_and(|names| names.contains(&p.name));
+    let preferred = options
+        .iter()
+        .filter(|p| owned_variant(p) && !p.mode.starts_with("Incarnon"))
+        .max_by_key(|p| p.potential());
+    let pinned_profile = settings
         .setups
         .get(&r.weapon_name)
-        .and_then(|key| options.iter().find(|p| p.title() == *key))
-        .or(best);
-    let mut factors = Vec::new();
+        .and_then(|key| options.iter().find(|p| p.title() == *key));
+    let pinned = pinned_profile.is_some();
+    let profile = pinned_profile.or(preferred).or(best);
+    let owned = profile.is_some_and(owned_variant);
+    let protected = settings.protected.contains(&r.weapon_unique_name);
+    let mut modifiers = Vec::new();
     let build = profile.map(|p| Build::select(r, p, settings.builds.get(&r.weapon_name)));
     let tier = profile
         .and_then(|p| settings.tiers.get(&p.name.to_lowercase()))
         .or_else(|| settings.tiers.get(&r.weapon_name.to_lowercase()))
         .cloned();
     let rank = tier.as_deref().and_then(tier_score);
-    let roll = profile
+    let scored = profile
         .zip(build)
-        .and_then(|(p, b)| score(r, p, b, cat, &mut factors));
+        .and_then(|(p, b)| score(r, p, b, cat, Some(&mut modifiers)));
+    let roll = scored.map(|s| s.0);
+    if roll.is_none() {
+        modifiers.clear();
+    }
+    let synergy = scored.is_some_and(|s| s.1);
+    let alternate = profile.zip(roll).and_then(|(p, base)| {
+        Build::options(r)
+            .iter()
+            .copied()
+            .filter(|b| Some(*b) != build)
+            .filter_map(|b| Some((b, score(r, p, b, cat, None)?.0)))
+            .filter(|(_, v)| *v >= 65 && *v > base && (base < 65 || *v >= base + 10))
+            .max_by_key(|(_, v)| *v)
+    });
+    let other_setup = roll
+        .filter(|&v| v < 65 && alternate.is_none())
+        .and_then(|_| {
+            let b = build?;
+            options
+                .iter()
+                .filter_map(|p| {
+                    let (v, _) = score(r, p, b, cat, None)?;
+                    (v >= 65).then_some((p, v))
+                })
+                .max_by_key(|(p, v)| (*v, owned_variant(p)))
+        });
     let sold = bulk.and_then(|b| b.median_plat(r.mod_category, &r.weapon_name, r.rerolls > 0));
     let popularity = bulk.and_then(|b| b.popularity(r.mod_category, &r.weapon_name, r.rerolls > 0));
     let estimate = roll.and_then(|_| listed.and_then(|l| estimate(r, l)));
     let keep = settings.keep_plat.clamp(1, 100);
     let conflict = listed.is_some_and(|l| {
         l.floor.is_some_and(|f| {
-            l.ceiling.is_some_and(|c| c > f.saturating_mul(10))
+            sold.is_some_and(|v| v > 0 && f > v.saturating_mul(5))
+                || l.ceiling.is_some_and(|c| c > f.saturating_mul(10))
                 || f < keep
                     && [sold, l.median, estimate.map(|s| s.median), l.ceiling]
                         .into_iter()
@@ -464,19 +602,52 @@ pub fn advise(
         })
     });
     let potential = profile.map(Profile::potential);
-    let weak_market = listed.is_some_and(|l| {
-        l.sample >= MIN_LISTINGS
-            && !l.ceiling_low_confidence
-            && l.ceiling.is_some_and(|c| c < keep)
-            && l.median.is_some_and(|m| m < keep)
-    }) && sold.is_some_and(|s| s > 0 && s < keep)
+    let comparable = estimate.filter(|e| listings_current && e.reliable());
+    let target = settings.sell_plat.max(keep);
+    let weak_market = bulk_current
+        && comparable.is_some_and(|e| e.high < keep)
+        && listed.is_some_and(|l| {
+            l.sample >= MIN_LISTINGS
+                && !l.ceiling_low_confidence
+                && l.ceiling.is_some_and(|c| c < keep)
+                && l.median.is_some_and(|m| m < keep)
+        })
+        && sold.is_some_and(|s| s > 0 && s < keep)
         && popularity.is_some_and(|p| p <= 3)
         && !conflict;
     use Action::*;
     let (action, why) = match (roll, potential) {
+        _ if protected => (
+            Keep,
+            "Protected family. Excluded from sale, reroll and disposal suggestions.",
+        ),
         (Some(90..), Some(75..)) => (Excellent, "Strong roll and strong weapon potential."),
         (Some(65..), _) => (Keep, "The bonuses work well on this setup."),
         (None, _) | (_, None) => (Review, "Missing weapon data or unsupported stats."),
+        _ if alternate.is_some() => (
+            Review,
+            "Another build suits these stats. Check it before spending Kuva.",
+        ),
+        _ if other_setup.is_some() => (
+            Review,
+            "This roll works on another setup. Check availability before cycling.",
+        ),
+        _ if comparable.is_some_and(|e| e.low >= target) => (
+            Sell,
+            "Comparable asking prices meet your target. Verify the individual offers.",
+        ),
+        _ if r.rerolls == 0
+            && (sold.is_some_and(|v| v >= target)
+                || listed.is_some_and(|l| {
+                    !l.ceiling_low_confidence && l.floor.is_some_and(|v| v >= target)
+                })
+                || estimate.is_some_and(|e| e.median >= target)) =>
+        {
+            (
+                CheckOffers,
+                "Check unrolled offers first. Cycling changes its market category.",
+            )
+        }
         _ if rank.is_some_and(|t| t >= 85) => (
             Reroll,
             "High imported tier and a weak roll. Check the build before spending Kuva.",
@@ -485,13 +656,16 @@ pub fn advise(
             Reroll,
             "Strong setup with room to improve this roll. Check trade data first.",
         ),
-        _ if sold.is_some_and(|v| v >= settings.sell_plat.max(keep)) => (
-            Sell,
-            "Historical sales meet your target. Check comparable offers.",
+        _ if sold.is_some_and(|v| v >= target) => (
+            CheckOffers,
+            "Historical sales meet your target. Comparable asks have not confirmed this roll.",
         ),
         (Some(0..=34), _)
             if rank.is_none_or(|t| t < 45)
-                && estimate.is_none_or(|e| e.high < keep)
+                && r.rerolls > 0
+                && !owned
+                && !options.iter().any(|p| p.mode.starts_with("Incarnon"))
+                && modifiers.iter().all(|m| m.deviation.is_some())
                 && settings.show_dissolve
                 && weak_market
                 && best.is_some_and(|p| p.potential() < 40) =>
@@ -501,7 +675,18 @@ pub fn advise(
                 "Weak roll, low potential across known setups and low prices. Verify in game.",
             )
         }
-        _ => (Review, "Check your build and the market before deciding."),
+        _ if conflict => (
+            Review,
+            "Prices disagree. Check similar rolls before trading.",
+        ),
+        (Some(50..), _) => (
+            Review,
+            "Marginal fit. Compare the weaker modifiers with the suggested targets.",
+        ),
+        _ => (
+            Review,
+            "Weak fit. Market evidence is insufficient for a sale or disposal.",
+        ),
     };
     Advice {
         profile,
@@ -515,7 +700,15 @@ pub fn advise(
         tier,
         priority: priority(action, roll, potential, rank),
         conflict,
-        factors,
+        synergy,
+        modifiers,
+        owned,
+        pinned,
+        alternate,
+        other_setup,
+        protected,
+        cost: cycle_cost(r.rerolls, false),
+        lock_cost: cycle_cost(r.rerolls, true),
     }
 }
 
@@ -529,6 +722,7 @@ mod tests {
             value,
             is_positive: value > 0.,
             is_multiplier: false,
+            deviation: None,
             is_non_percentage: false,
         }
     }
@@ -648,6 +842,12 @@ mod tests {
         };
         assert_eq!(action(&r, &prefs, &market), Action::Review);
         prefs.show_dissolve = true;
+        assert_eq!(action(&r, &prefs, &market), Action::Review);
+        for s in &mut r.stats {
+            s.deviation = Some(0.);
+        }
+        let key = signature(true, r.stats.iter().map(|s| (index(&s.tag), s.is_buff()))).unwrap();
+        market.rolls = vec![(key, 8); 5];
         assert_eq!(action(&r, &prefs, &market), Action::Dissolve);
         assert_eq!(
             advise(&r, &cat, &prefs, None, Some(&market)).action,
@@ -759,5 +959,86 @@ mod tests {
         l.rolls.extend([(exact, 125); 10]);
         let e = estimate(&strun(), &l).unwrap();
         assert_eq!((e.median, e.count, e.confidence()), (125, 10, "Higher"));
+    }
+
+    #[test]
+    fn owned_variants_precede_assumptions_and_explicit_setups_win() {
+        let inv = Inventory {
+            catalogue: RivenCatalogue::empty(),
+            weapons: ["Strun Prime".into()].into(),
+        };
+        let mut prefs = RivenSettings::default();
+        let r = strun();
+        let a = inv.assess(&r, &prefs, Market::default());
+        assert!(a.owned && !a.pinned);
+        assert_eq!(a.profile.unwrap().title(), "Strun Prime · Normal Attack");
+        assert!(a.other_setup.is_some());
+        prefs
+            .setups
+            .insert("Strun".into(), "Strun Wraith · Incarnon Form".into());
+        let b = inv.assess(&r, &prefs, Market::default());
+        assert!(b.pinned && !b.owned);
+        assert_eq!(b.action, Action::Keep);
+    }
+    #[test]
+    fn avoid_rerolling_a_negative_crit_felarx() {
+        let mut r = strun();
+        r.weapon_name = "Felarx".into();
+        r.stats = vec![
+            stat("WeaponStunChanceMod", 104.6),
+            stat("WeaponRecoilReductionMod", -94.),
+            stat("WeaponFireIterationsMod", 121.5),
+            stat("WeaponCritChanceMod", -74.5),
+        ];
+        let a = advise(
+            &r,
+            &RivenCatalogue::empty(),
+            &RivenSettings::default(),
+            None,
+            None,
+        );
+        assert_eq!(a.action, Action::Review);
+        assert_eq!(a.alternate.unwrap().0, Build::Attrition);
+        assert!(a.priority.is_none());
+    }
+    #[test]
+    fn protection_and_price_evidence_override_kuva() {
+        let inv = Inventory {
+            catalogue: RivenCatalogue::empty(),
+            weapons: Default::default(),
+        };
+        let mut prefs = RivenSettings::default();
+        let mut r = strun();
+        r.rerolls = 0;
+        r.stats = vec![stat("WeaponAmmoMaxMod", 1.), stat("WeaponZoomFovMod", 1.)];
+        let key = signature(false, r.stats.iter().map(|s| (index(&s.tag), s.is_buff()))).unwrap();
+        let mut l = crate::evaluate_riven_price(&[], time::OffsetDateTime::UNIX_EPOCH);
+        l.rolls = vec![(key, 125); 5];
+        let market = Market {
+            listings: Some(&l),
+            ..Default::default()
+        };
+        assert_eq!(inv.assess(&r, &prefs, market).action, Action::CheckOffers);
+        let current = Market {
+            listings_current: true,
+            ..market
+        };
+        assert_eq!(inv.assess(&r, &prefs, current).action, Action::Sell);
+        prefs.protected.insert(r.weapon_unique_name.clone());
+        for prices in [Market::default(), current] {
+            let a = inv.assess(&r, &prefs, prices);
+            assert_eq!(a.action, Action::Keep);
+            assert!(a.priority.is_none());
+        }
+    }
+    #[test]
+    fn strength_and_kuva_boundaries() {
+        assert_eq!(stat_grade(-9., false), "S");
+        assert_eq!(stat_grade(-9., true), "F");
+        assert_eq!(stat_grade(0., true), "B");
+        assert_eq!(cycle_cost(0, false), 900);
+        assert_eq!(cycle_cost(8, true), 6300);
+        assert_eq!(cycle_cost(9, false), 3500);
+        assert_eq!(cycle_cost(90, true), 7000);
     }
 }

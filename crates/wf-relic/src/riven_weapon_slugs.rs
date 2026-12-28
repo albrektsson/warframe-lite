@@ -16,6 +16,11 @@ use std::collections::HashMap;
 
 const CACHE_FILE: &str = "riven-market-weapon-slugs-v1.json";
 
+pub fn local(platform: &str) -> HashMap<String,String> {
+    let file = crate::market_file(platform, CACHE_FILE);
+    wf_data::cache::load_blob(&file).map(|entry| entry.value).unwrap_or_default()
+}
+
 async fn fetch(client: &reqwest::Client, platform: &str) -> anyhow::Result<HashMap<String, String>> {
     let weapons = wf_data::riven_market::weapon_catalogue(client, platform).await?;
     let weapons = crate::wfcd::non_empty("riven weapon slugs", weapons)?;
